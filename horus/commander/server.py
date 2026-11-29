@@ -820,6 +820,9 @@ class CommanderASGI:
         except ValueError as exc:
             await _send_json(send, 400, {"error": str(exc)})
             return
+        live = await self.studio.apply_live_settings()
+        if live is not None:
+            view = {**view, "live_applied": live}
         await _send_json(send, 200, view)
 
     async def _studio_ai_test(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:

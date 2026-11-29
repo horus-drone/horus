@@ -182,11 +182,17 @@ class HorusExecutor:
             self._worker = threading.Thread(target=self._run, name="horus-executor", daemon=True)
             self._worker.start()
 
+    def update_settings(self, new_settings: ExecutorSettings) -> None:
+        """Apply updated executor tuning live without restarting the Drone board."""
+        with self._lock:
+            self.settings = new_settings
+            self._skill_context = SkillContext(new_settings)
+
     def _run(self) -> None:
-        period = 1.0 / self.settings.control_hz
         while not self._stop.is_set():
             started = time.monotonic()
             self.tick()
+            period = 1.0 / self.settings.control_hz
             self._stop.wait(max(0.0, period - (time.monotonic() - started)))
 
     def close(self) -> None:

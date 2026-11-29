@@ -251,3 +251,115 @@ def test_manual_move_unwraps_taskgroup_exception_and_uses_udpin_gimbal(tmp_path:
         await supervisor.close()
 
     asyncio.run(run())
+
+
+def test_live_settings_apply_to_running_board_and_commander_without_restart(tmp_path: Path) -> None:
+    from horus.config import CommanderSettings, ExecutorSettings, HorusConfig
+    from horus.executor.core import HorusExecutor
+    from horus.mcp_server.context import ToolContext
+    from horus.mcp_server.server import BearerTokenASGI, _apply_live_settings
+    from horus.perception.factory import _NullDetector
+    from horus.perception.frame_buffer import FrameBuffer
+    from horus.perception.pipeline import PerceptionSystem
+    from horus.perception.tracker import PersistentTracker
+    from horus.perception.tracks import TrackerConfig
+    from tests.fakes import FakeFlight
+
+    class _FakeYolo:
+        model_id = "yolov8n.onnx"
+
+        def detect(self, image):
+            return ()
+
+    executor = HorusExecutor(FakeFlight(), ExecutorSettings(), autostart=False)
+    perception = PerceptionSystem(
+        _FakeYolo(),
+        PersistentTracker(TrackerConfig()),
+        buffer=FrameBuffer(max_seconds=5.0, max_frames=75),
+    )
+    ctx = ToolContext(
+        mcp=type("FakeMCP", (), {})(),
+        config=HorusConfig(),
+        executor=executor,
+        flight=FakeFlight(),
+        perception=perception,
+        perception_unavailable_reason=None,
+        event_log=None,
+        image_publisher=None,
+        event_bus=None,
+    )
+    board_app = BearerTokenASGI(
+        lambda s, r, se: None,
+        {"main": "board-tok", "planner": "planner-tok"},
+        settings_handler=lambda payload: _apply_live_settings(ctx, payload),
+    )
+
+    class _LiveCommander(_FakeCommander):
+        def __init__(self) -> None:
+            self.settings = CommanderSettings()
+            self.backend = type("Backend", (), {"settings": self.settings})()
+
+    async def run() -> None:
+        cmd = _LiveCommander()
+        supervisor = StudioSupervisor(
+            settings_store=StudioSettingsStore(tmp_path / "cfg"),
+            link_shaper=LinkShaper(),
+            runs_root=tmp_path / "runs",
+            commander=cmd,
+            display=_FakeDisplay(),
+        )
+        supervisor._http_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=board_app),
+            base_url="http://127.0.0.1:8000",
+        )
+        supervisor._state.lifecycle = "running"
+        supervisor._state.mode = "builtin_sim"
+        supervisor._state.scene = "indoor_sar"
+        supervisor._state.mcp_url = "http://127.0.0.1:8000/mcp"
+        supervisor._active_mcp_token = "board-tok"
+
+        app = create_app(cmd, "laptop-token", display=_FakeDisplay(), studio=supervisor)
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            res = await client.put(
+                "/api/studio/settings",
+                headers={"Authorization": "Bearer laptop-token"},
+                json={
+                    "flight_speed_m_s": 3.5,
+                    "executor_control_hz": 20.0,
+                    "perception_yolo_enabled": False,
+                    "perception_render_width_px": 480,
+                    "perception_ring_buffer_s": 9.0,
+                    "ai_max_turns": 25,
+                },
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["live_applied"]["ok"] is True
+
+        # Commander settings updated live
+        assert cmd.settings.max_turns == 25
+        assert cmd.backend.settings.max_turns == 25
+        # Executor settings updated live (indoor_sar speed capped at 2.0)
+        assert executor.settings.speed_m_s == 2.0
+        assert executor.settings.control_hz == 20.0
+        # Perception settings & YOLO toggle updated live
+        assert isinstance(perception.detector, _NullDetector)
+        assert ctx.config.perception.render_width_px == 480
+        assert perception.buffer.max_seconds == 9.0
+
+        # Toggling YOLO back on restores the original detector live
+        _apply_live_settings(ctx, {"perception": {"yolo_enabled": True}})
+        assert not isinstance(perception.detector, _NullDetector)
+
+        # Crew roles are forbidden from calling /horus/settings directly
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=board_app), base_url="http://test") as bclient:
+            denied = await bclient.post(
+                "/horus/settings",
+                headers={"Authorization": "Bearer planner-tok"},
+                json={"executor": {"control_hz": 12.0}},
+            )
+            assert denied.status_code == 403
+
+        await supervisor.close()
+
+    asyncio.run(run())

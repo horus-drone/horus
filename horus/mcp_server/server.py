@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import hmac
+import json
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from horus.config import HorusConfig
+from horus.config import ExecutorSettings, HorusConfig
 from horus.event_log import JsonlEventLog, event_log_path_from_environment
 from horus.events import EventBus
 from horus.executor import HorusExecutor
@@ -23,6 +25,7 @@ from horus.mcp_server import guidance, maps, scene, tasks
 from horus.mcp_server import perception as perception_tools
 from horus.mcp_server.context import ToolContext
 from horus.mcp_server.roles import (
+    MAIN_ROLE,
     ROLE_SCOPE_KEY,
     create_role_gated_mcp,
     policy_for,
@@ -35,11 +38,34 @@ class BearerTokenASGI:
     """Small ASGI gate that protects the MCP endpoint before request parsing and tells the
     request's role (``horus.mcp_server.roles``) from its bearer token."""
 
-    def __init__(self, app: Any, tokens: Mapping[str, str]):
+    def __init__(
+        self,
+        app: Any,
+        tokens: Mapping[str, str],
+        *,
+        settings_handler: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+    ):
         if not tokens or not all(tokens.values()):
             raise ValueError("MCP bearer tokens must not be empty")
         self.app = app
+        self._settings_handler = settings_handler
         self._expected = [(role, f"Bearer {token}".encode("utf-8")) for role, token in tokens.items()]
+
+    @staticmethod
+    async def _send_json(send: Any, status: int, payload: Mapping[str, Any], headers: list[tuple[bytes, bytes]] | None = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    *(headers or []),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -53,19 +79,40 @@ class BearerTokenASGI:
             if hmac.compare_digest(supplied, expected):
                 role = name
         if role is None:
-            body = b'{"error":"unauthorized"}'
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 401,
-                    "headers": [
-                        (b"content-type", b"application/json"),
-                        (b"content-length", str(len(body)).encode("ascii")),
-                        (b"www-authenticate", b"Bearer"),
-                    ],
-                }
-            )
-            await send({"type": "http.response.body", "body": body})
+            await self._send_json(send, 401, {"error": "unauthorized"}, [(b"www-authenticate", b"Bearer")])
+            return
+        if (
+            self._settings_handler is not None
+            and scope.get("path") == "/horus/settings"
+            and scope.get("method", "GET").upper() == "POST"
+        ):
+            if role != MAIN_ROLE:
+                await self._send_json(send, 403, {"error": "forbidden"})
+                return
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                msg = await receive()
+                if msg.get("type") == "http.request":
+                    part = msg.get("body", b"")
+                    total += len(part)
+                    if total > 65536:
+                        await self._send_json(send, 413, {"error": "payload too large"})
+                        return
+                    chunks.append(part)
+                    if not msg.get("more_body", False):
+                        break
+                elif msg.get("type") == "http.disconnect":
+                    return
+            try:
+                payload = json.loads(b"".join(chunks).decode("utf-8"))
+                if not isinstance(payload, Mapping):
+                    raise ValueError("settings payload must be a JSON object")
+                result = self._settings_handler(payload)
+            except ValueError as exc:
+                await self._send_json(send, 400, {"error": str(exc)})
+                return
+            await self._send_json(send, 200, result)
             return
         await self.app({**scope, ROLE_SCOPE_KEY: role}, receive, send)
 
@@ -108,9 +155,63 @@ def create_mcp(
     )
     # A call refused for its role reaches no tool, but the event log records it.
     mcp.on_refused = ctx.log_refused_call
+    mcp._tool_ctx = ctx
     for module in (guidance, flight_tools, perception_tools, scene, tasks, maps):
         module.register(mcp, ctx)
     return mcp
+
+
+def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Apply runtime executor and perception settings to the running Drone board."""
+    applied: list[str] = []
+
+    ex_patch = payload.get("executor")
+    if isinstance(ex_patch, Mapping) and ctx.executor is not None:
+        cur = ctx.executor.settings
+        allowed_ex = {
+            "control_hz",
+            "speed_m_s",
+            "vertical_speed_m_s",
+            "turn_rate_deg_s",
+            "arrival_tolerance_m",
+            "command_ttl_s",
+            "default_gimbal_pitch_deg",
+            "link_loss_rth_delay_s",
+            "telemetry_max_age_s",
+            "precision_landing_stall_s",
+        }
+        updates = {k: v for k, v in ex_patch.items() if k in allowed_ex and v is not None}
+        if updates:
+            new_ex = replace(cur, **updates)
+            if hasattr(ctx.executor, "update_settings"):
+                ctx.executor.update_settings(new_ex)
+            else:
+                ctx.executor.settings = new_ex
+            applied.extend(f"executor.{k}" for k in updates)
+
+    perc_patch = payload.get("perception")
+    if isinstance(perc_patch, Mapping):
+        cur_p = ctx.config.perception
+        cfg_updates: dict[str, Any] = {}
+        for key in ("point_compensation", "render_width_px", "max_fps", "open_vocab_hz", "ring_buffer_s"):
+            if key in perc_patch and perc_patch[key] is not None:
+                cfg_updates[key] = perc_patch[key]
+        new_p = replace(cur_p, **cfg_updates) if cfg_updates else cur_p
+        ctx.config = replace(ctx.config, perception=new_p)
+        if ctx.perception is not None:
+            if hasattr(ctx.perception, "update_runtime_settings"):
+                ctx.perception.update_runtime_settings(
+                    max_fps=perc_patch.get("max_fps"),
+                    open_vocab_hz=perc_patch.get("open_vocab_hz"),
+                    ring_buffer_s=perc_patch.get("ring_buffer_s"),
+                )
+            if "yolo_enabled" in perc_patch and perc_patch["yolo_enabled"] is not None:
+                if hasattr(ctx.perception, "set_yolo_enabled"):
+                    ctx.perception.set_yolo_enabled(bool(perc_patch["yolo_enabled"]))
+                applied.append("perception.yolo_enabled")
+        applied.extend(f"perception.{k}" for k in cfg_updates)
+
+    return {"ok": True, "applied": applied}
 
 
 def create_application(mcp: Any, token: str | None = None) -> Any:
@@ -133,7 +234,9 @@ def create_application(mcp: Any, token: str | None = None) -> Any:
     # The role gate reads who may fly and point from here (horus.mcp_server.roles).
     mcp.policy = policy
     app = mcp.streamable_http_app()
-    return BearerTokenASGI(app, tokens)
+    ctx = getattr(mcp, "_tool_ctx", None)
+    handler = (lambda payload: _apply_live_settings(ctx, payload)) if ctx is not None else None
+    return BearerTokenASGI(app, tokens, settings_handler=handler)
 
 
 def main(argv: list[str] | None = None) -> None:

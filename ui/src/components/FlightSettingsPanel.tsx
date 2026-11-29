@@ -181,7 +181,12 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
       setSaved(next);
       setDraft(next);
       onUpdated();
-      toast.success("Session settings saved", "Restart the session to apply hardware/board changes.");
+      toast.success(
+        running ? "Settings applied live" : "Settings saved",
+        running
+          ? "Motion, camera, and YOLO changes are active now (ReID model changes apply on restart)."
+          : "Values will apply when you start a session.",
+      );
     } catch (e: unknown) {
       toast.error("Failed to save settings", e instanceof Error ? e.message : String(e));
     } finally {
@@ -350,8 +355,8 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
                 label="YOLO Object Detection"
                 hint={
                   draft.yoloEnabled
-                    ? "Runs onboard YOLOv8n proposals on incoming camera frames (restart to apply)."
-                    : "Disabled — skips YOLO inference (detector_model: none; restart to apply)."
+                    ? "Runs onboard YOLOv8n proposals on incoming camera frames (applies live)."
+                    : "Disabled — skips YOLO inference (applies live)."
                 }
                 onChange={(v) => patch("yoloEnabled", v)}
               />
@@ -368,7 +373,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               <Switch
                 checked={draft.pointComp}
                 label="Point Compensation"
-                hint="Compensates target bearings for vehicle tilt during motion (restart to apply)."
+                hint="Compensates target bearings for vehicle tilt during motion."
                 onChange={(v) => patch("pointComp", v)}
               />
             </div>
@@ -437,7 +442,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
         {/* Flight & Safety */}
         <section className="flex flex-col gap-2">
           <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
-            Flight &amp; Safety · Restart to apply
+            Flight &amp; Safety
           </span>
           <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
             <RangeRow

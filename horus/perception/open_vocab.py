@@ -73,6 +73,14 @@ class OpenVocabSeeder:
         with self._status_lock:
             return dict(self._status)
 
+    def set_hz(self, hz: float) -> None:
+        """Update the open-vocabulary polling frequency live."""
+        value = float(hz)
+        if value <= 0.0:
+            raise ValueError("open_vocab_hz must be positive")
+        self._interval_s = 1.0 / value
+        self._wake.set()
+
     def set_vocabulary(self, terms: Sequence[str]) -> dict[str, Any]:
         """Replace the terms, publish ``vocabulary_changed`` on a change, and wake the loop."""
         vocabulary = normalize_vocabulary(terms)

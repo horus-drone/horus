@@ -602,7 +602,70 @@ class StudioSupervisor:
         secrets_patch = payload.get("secrets")
         if isinstance(secrets_patch, Mapping):
             self.settings_store.update_secrets(secrets_patch)
+        if self.commander is not None and hasattr(self.commander, "settings"):
+            from dataclasses import replace as _dc_replace
+
+            st = self.settings_store.load_settings()
+            try:
+                new_cs = _dc_replace(
+                    self.commander.settings,
+                    max_tokens=st.ai_max_tokens,
+                    timeout_s=st.ai_timeout_s,
+                    max_turns=st.ai_max_turns,
+                )
+                self.commander.settings = new_cs
+                backend = getattr(self.commander, "backend", None)
+                if backend is not None and hasattr(backend, "settings"):
+                    backend.settings = new_cs
+            except Exception as exc:
+                logger.debug("commander live settings note: %s", exc)
         return self.settings_store.public_view()
+
+    async def apply_live_settings(self) -> dict[str, Any] | None:
+        """Push updated executor & perception tuning to the active Drone board without restarting."""
+        if self._state.lifecycle != "running" or not self._state.mcp_url or not self._active_mcp_token:
+            return None
+        st = self.settings_store.load_settings()
+        speed = (
+            min(st.flight_speed_m_s, 2.0)
+            if (self._state.mode == "builtin_sim" and self._state.scene == "indoor_sar")
+            else st.flight_speed_m_s
+        )
+        body = {
+            "executor": {
+                "control_hz": st.executor_control_hz,
+                "speed_m_s": speed,
+                "vertical_speed_m_s": st.vertical_speed_m_s,
+                "turn_rate_deg_s": st.turn_rate_deg_s,
+                "arrival_tolerance_m": st.arrival_tolerance_m,
+                "command_ttl_s": st.command_ttl_s,
+                "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
+                "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
+                "telemetry_max_age_s": st.telemetry_max_age_s,
+                "precision_landing_stall_s": st.precision_landing_stall_s,
+            },
+            "perception": {
+                "point_compensation": "full" if st.perception_point_compensation else "none",
+                "render_width_px": st.perception_render_width_px,
+                "max_fps": st.camera_max_fps,
+                "open_vocab_hz": st.open_vocab_hz,
+                "ring_buffer_s": st.perception_ring_buffer_s,
+                "yolo_enabled": st.perception_yolo_enabled,
+            },
+        }
+        base = self._state.mcp_url.rstrip("/")
+        settings_url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/settings"
+        try:
+            resp = await self._http_client.post(
+                settings_url,
+                headers={"Authorization": f"Bearer {self._active_mcp_token}"},
+                json=body,
+            )
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception as exc:
+            logger.debug("live board settings push skipped: %s", exc)
+        return None
 
     async def test_ai(self) -> dict[str, Any]:
         return await asyncio.to_thread(test_ai_connection, self.settings_store)

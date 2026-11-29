@@ -56,8 +56,23 @@ def create_perception_system(
         pose_provider=current_pose,
     )
     detector: Any
+    yolo_detector: Any = None
     if settings.detector_model.strip().lower() == "none":
         detector = _NullDetector()
+        try:
+            from horus.bootstrap import resolve_model_paths
+
+            yolo_path = resolve_model_paths().get("yolov8n")
+            if yolo_path is not None:
+                yolo_detector = YOLODetector(
+                    DetectorConfig(
+                        model_name=str(yolo_path),
+                        onnx_intra_op_num_threads=settings.onnx_intra_op_num_threads,
+                        onnx_inter_op_num_threads=settings.onnx_inter_op_num_threads,
+                    )
+                )
+        except Exception:
+            yolo_detector = None
     else:
         detector = YOLODetector(
             DetectorConfig(
@@ -66,6 +81,7 @@ def create_perception_system(
                 onnx_inter_op_num_threads=settings.onnx_inter_op_num_threads,
             )
         )
+        yolo_detector = detector
     embedder = _create_embedder(
         settings.embedding_model,
         onnx_intra_op_num_threads=settings.onnx_intra_op_num_threads,
@@ -103,6 +119,7 @@ def create_perception_system(
         vocabulary=settings.vocabulary,
         event_bus=event_bus,
         ignore_regions=settings.ignore_regions,
+        yolo_detector=yolo_detector,
     )
 
 

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Sequence
+from dataclasses import replace
+import math
 import statistics
 import threading
 import time
@@ -52,8 +54,12 @@ class PerceptionSystem:
         vocabulary: Sequence[str] = (),
         event_bus: EventBus | None = None,
         ignore_regions: Sequence[Sequence[float]] = (),
+        yolo_detector: Any = None,
     ) -> None:
         self.detector = detector
+        self._enabled_detector = yolo_detector if yolo_detector is not None else (
+            None if type(detector).__name__ == "_NullDetector" else detector
+        )
         self.tracker = tracker
         self.ignore_regions = tuple(tuple(region) for region in ignore_regions)
         self.camera = camera
@@ -206,6 +212,38 @@ class PerceptionSystem:
             raise ValueError("mode must be active or paused")
         self.mode = selected
         return self.mode
+
+    def set_yolo_enabled(self, enabled: bool) -> bool:
+        """Toggle YOLO object detection live between the configured detector and a no-op detector."""
+        with self._lock:
+            if enabled:
+                if self._enabled_detector is not None:
+                    self.detector = self._enabled_detector
+                    return True
+                return False
+            from .factory import _NullDetector
+
+            self.detector = _NullDetector()
+            return True
+
+    def update_runtime_settings(
+        self,
+        *,
+        max_fps: float | None = None,
+        open_vocab_hz: float | None = None,
+        ring_buffer_s: float | None = None,
+    ) -> None:
+        """Apply camera/grounder/buffer settings live without restarting perception."""
+        with self._lock:
+            if max_fps is not None and self.camera is not None:
+                self.camera.config = replace(self.camera.config, fps_cap=float(max_fps))
+            if open_vocab_hz is not None:
+                self.open_vocab.set_hz(float(open_vocab_hz))
+            if ring_buffer_s is not None:
+                seconds = float(ring_buffer_s)
+                fps = float(self.camera.config.fps_cap) if self.camera is not None else 15.0
+                self.buffer.max_seconds = seconds
+                self.buffer.max_frames = max(1, math.ceil(fps * seconds))
 
     def start(
         self,
