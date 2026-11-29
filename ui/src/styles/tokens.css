@@ -109,6 +109,10 @@
     display: none;
   }
 
+  .chat-bottom-anchor {
+    scroll-initial-target: nearest;
+  }
+
   input[type="checkbox"].horus-switch {
     appearance: none;
     position: relative;

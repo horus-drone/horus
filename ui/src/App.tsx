@@ -5,7 +5,6 @@ import {
   Moon,
   PanelLeft,
   RotateCcw,
-  Send,
   Settings,
   Sliders,
   Square,
@@ -15,6 +14,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { horusApi, initToken, saveToken, subscribeEvents } from "./api";
 import { FlightSettingsPanel } from "./components/FlightSettingsPanel";
 import { ManualFlightPanel } from "./components/ManualFlightPanel";
+import { MissionChatPanel } from "./components/MissionChatPanel";
 import { PhoneView } from "./components/PhoneView";
 import { PreflightPanel } from "./components/PreflightPanel";
 import { BuiltinScenesGrid } from "./components/SceneGrid";
@@ -23,13 +23,12 @@ import { SystemLogsView } from "./components/SystemLogsView";
 import { TacticalMap } from "./components/TacticalMap";
 import { VisualStage } from "./components/VisualStage";
 import { WorldsView } from "./components/WorldsView";
-import { crewMember, eventHeading, eventText, shortTool } from "./feed";
 import { getAltitudeM, getBatteryPct, getGroundRangeM, getHorizontalSpeedMS } from "./telemetry";
 import { Button, StopSessionButton } from "./components/common/Button";
 import { CapabilityRequirements } from "./components/common/CapabilityRequirements";
 import { StatusBanner } from "./components/common/StatusBanner";
 import { StatusDot } from "./components/common/StatusDot";
-import { Input, Textarea } from "./components/common/Surface";
+import { Input } from "./components/common/Surface";
 import { useToast } from "./components/common/Toast";
 import { BottomTabBar } from "./components/layout/BottomTabBar";
 import type {
@@ -959,7 +958,6 @@ export function App() {
 
                     {flightPanelTab === "mission" && (
                       <div className="flex items-center gap-2">
-                        <span className="hidden font-mono text-[12px] text-muted sm:inline">{events.length} events</span>
                         <Button
                           size="sm"
                           variant="ghost"
@@ -973,97 +971,23 @@ export function App() {
                   </div>
 
                   {flightPanelTab === "mission" && (
-                    <>
-                      <div className="min-h-0 flex-1 divide-y divide-border overflow-y-auto">
-                        {events
-                          .slice(-60)
-                          .reverse()
-                          .map((ev) => (
-                            <div key={ev.id} className="px-4 py-3 text-[14px]">
-                              <div
-                                className={`mb-1 font-mono text-[11.5px] uppercase tracking-wide ${
-                                  ev.kind === "emergency" || ev.kind === "crew_error"
-                                    ? "text-danger"
-                                    : crewMember(ev)
-                                      ? "text-crew"
-                                      : "text-muted"
-                                }`}
-                              >
-                                #{ev.id} · {eventHeading(ev)}
-                              </div>
-                              {ev.kind === "tool_use" || ev.kind === "tool_result" ? (
-                                <details>
-                                  <summary className="cursor-pointer font-medium text-secondary">
-                                    {String(ev.summary || shortTool(ev.tool) || ev.kind)}
-                                  </summary>
-                                  <pre className="mt-2 overflow-x-auto font-mono text-[12px] text-muted">
-                                    {JSON.stringify(ev, null, 2)}
-                                  </pre>
-                                </details>
-                              ) : (
-                                <span className="leading-relaxed text-primary">
-                                  {eventText(ev)}
-                                </span>
-                              )}
-                            </div>
-                          ))}
-                        {events.length === 0 && (
-                          <div className="px-5 py-10 text-center text-[14px] text-muted">
-                            Send a natural-language mission below, pick a quick instruction, or switch to the Manual tab.
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex shrink-0 flex-col gap-3 border-t border-border bg-canvas p-4">
-                        <div className="flex flex-wrap gap-1.5">
-                          {(
-                            activeScene?.prompts || [
-                              "Take off to 2 m, look around, and report what you see.",
-                              "Return home and land on the AprilTag pad.",
-                            ]
-                          ).map((prompt) => (
-                            <button
-                              key={prompt}
-                              type="button"
-                              onClick={() => void sendMission(prompt)}
-                              className="select-none rounded-[6px] border border-border bg-surface px-2.5 py-1.5 text-left text-[12.5px] text-secondary transition-colors duration-75 hover:border-border-strong hover:text-primary active:bg-hover cursor-pointer"
-                            >
-                              {prompt}
-                            </button>
-                          ))}
-                        </div>
-                        <Textarea
-                          rows={2}
-                          value={missionText}
-                          onChange={(e) => setMissionText(e.target.value)}
-                          onKeyDown={(e) => {
-                            if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && missionText.trim()) {
-                              void sendMission(missionText.trim());
-                            }
-                          }}
-                          placeholder="Give the AI pilot a mission (Ctrl/Cmd + Enter to send)…"
-                        />
-                        <div className="flex items-center justify-between gap-2">
-                          <button
-                            type="button"
-                            onClick={() => openSettings("ai")}
-                            className="text-[12.5px] text-secondary hover:text-primary hover:underline cursor-pointer"
-                          >
-                            {studioStatus?.ai_status.configured
-                              ? `${studioStatus.ai_status.provider} (${studioStatus.ai_status.model})`
-                              : "AI unconfigured: click to configure →"}
-                          </button>
-                          <Button
-                            variant="primary"
-                            disabled={!missionText.trim() || !running}
-                            loading={sendingMission}
-                            onClick={() => void sendMission(missionText.trim())}
-                          >
-                            {!sendingMission && <Send size={14} />} {sendingMission ? "Sending…" : "Send Mission"}
-                          </Button>
-                        </div>
-                      </div>
-                    </>
+                    <MissionChatPanel
+                      events={events}
+                      missionText={missionText}
+                      onMissionTextChange={setMissionText}
+                      onSendMission={sendMission}
+                      sendingMission={sendingMission}
+                      running={running}
+                      prompts={
+                        activeScene?.prompts || [
+                          "Take off to 2 m, look around, and report what you see.",
+                          "Return home and land on the AprilTag pad.",
+                        ]
+                      }
+                      aiStatus={studioStatus?.ai_status}
+                      onOpenSettings={openSettings}
+                      onOpenAiViews={() => setStageTab("aiviews")}
+                    />
                   )}
 
                   {flightPanelTab === "manual" && (
