@@ -51,6 +51,7 @@ def builtin_sim_config(
         "flight": {"connection": f"tcp:127.0.0.1:{mavlink_port}"},
         "gimbal": {"connection": f"udpin:127.0.0.1:{gimbal_port}"},
         "executor": {
+            "control_hz": st.executor_control_hz,
             "speed_m_s": st.flight_speed_m_s if scene != "indoor_sar" else min(st.flight_speed_m_s, 2.0),
             "vertical_speed_m_s": st.vertical_speed_m_s,
             "turn_rate_deg_s": st.turn_rate_deg_s,
@@ -58,6 +59,8 @@ def builtin_sim_config(
             "command_ttl_s": st.command_ttl_s,
             "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
             "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
+            "telemetry_max_age_s": st.telemetry_max_age_s,
+            "precision_landing_stall_s": st.precision_landing_stall_s,
         },
         "perception": {
             "enabled": True,
@@ -68,6 +71,7 @@ def builtin_sim_config(
             "embedding_model": reid_path,
             "max_fps": st.camera_max_fps,
             "open_vocab_hz": st.open_vocab_hz,
+            "ring_buffer_s": st.perception_ring_buffer_s,
             "render_width_px": st.perception_render_width_px,
             "grounder_url": st.grounder_url or None,
         },
@@ -207,17 +211,20 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
             "ArduCopter SITL",
         )
 
+        st = ctx.settings_store.load_settings()
         models = resolve_model_paths()
+        yolo_path = str(models["yolov8n"]) if (st.perception_yolo_enabled and models["yolov8n"]) else "none"
+        reid_path = str(models["reid"]) if (st.perception_reid_enabled and models["reid"]) else "color_histogram"
         cfg_data = builtin_sim_config(
-            ctx.settings_store.load_settings(),
+            st,
             scene=scene,
             mavlink_port=mavlink_port,
             gimbal_port=gimbal_port,
             camera_port=camera_port,
             mcp_port=mcp_port,
             map_dir=map_dir,
-            yolo_path=str(models["yolov8n"]) if models["yolov8n"] else "none",
-            reid_path=str(models["reid"]) if models["reid"] else "color_histogram",
+            yolo_path=yolo_path,
+            reid_path=reid_path,
         )
         cfg_path = ctx.run_dir / "horus_studio.yaml"
         cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")

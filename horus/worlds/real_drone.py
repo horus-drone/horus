@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 import yaml
 
+from horus.bootstrap import resolve_model_paths
 from horus.world.sitl import wait_for_tcp_port
 from horus.worlds.base import (
     WorldAdapter,
@@ -66,10 +67,37 @@ class RealDroneAdapter(WorldAdapter):
             mcp_port = resolve_mcp_port(params)
             mcp_token = resolve_mcp_token(ctx, params)
             ctx.run_dir.mkdir(parents=True, exist_ok=True)
+            st = ctx.settings_store.load_settings()
+            models = resolve_model_paths()
+            yolo_path = str(models["yolov8n"]) if (st.perception_yolo_enabled and models["yolov8n"]) else "none"
+            reid_path = str(models["reid"]) if (st.perception_reid_enabled and models["reid"]) else "color_histogram"
             cfg_data: dict[str, Any] = {
                 "flight": {"connection": endpoint, "baud": baud},
                 "gimbal": {"connection": gimbal_conn},
-                "perception": {"enabled": bool(camera_source), "source": str(camera_source or "0")},
+                "executor": {
+                    "control_hz": st.executor_control_hz,
+                    "speed_m_s": st.flight_speed_m_s,
+                    "vertical_speed_m_s": st.vertical_speed_m_s,
+                    "turn_rate_deg_s": st.turn_rate_deg_s,
+                    "arrival_tolerance_m": st.arrival_tolerance_m,
+                    "command_ttl_s": st.command_ttl_s,
+                    "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
+                    "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
+                    "telemetry_max_age_s": st.telemetry_max_age_s,
+                    "precision_landing_stall_s": st.precision_landing_stall_s,
+                },
+                "perception": {
+                    "enabled": bool(camera_source),
+                    "point_compensation": "full" if st.perception_point_compensation else "none",
+                    "source": str(camera_source or "0"),
+                    "detector_model": yolo_path,
+                    "embedding_model": reid_path,
+                    "max_fps": st.camera_max_fps,
+                    "open_vocab_hz": st.open_vocab_hz,
+                    "ring_buffer_s": st.perception_ring_buffer_s,
+                    "render_width_px": st.perception_render_width_px,
+                    "grounder_url": st.grounder_url or None,
+                },
                 "server": {"host": "127.0.0.1", "port": mcp_port, "auth_token_env": "HORUS_MCP_TOKEN"},
             }
             cfg_path = ctx.run_dir / "horus_real.yaml"

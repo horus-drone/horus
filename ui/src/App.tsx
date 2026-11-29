@@ -1086,7 +1086,9 @@ export function App() {
                   {flightPanelTab === "settings" && (
                     <FlightSettingsPanel
                       token={token}
+                      running={running}
                       studioStatus={studioStatus}
+                      onManualMove={manualMove}
                       onUpdated={refreshStudio}
                     />
                   )}

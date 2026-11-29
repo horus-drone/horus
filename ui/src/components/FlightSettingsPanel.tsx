@@ -9,7 +9,9 @@ import { useToast } from "./common/Toast";
 
 interface Props {
   token: string;
+  running: boolean;
   studioStatus: StudioStatus | null;
+  onManualMove: (action: string, params: Record<string, unknown>) => Promise<boolean>;
   onUpdated: () => void;
 }
 
@@ -20,11 +22,20 @@ interface FlightDraft {
   arrivalTolerance: number;
   commandTtl: number;
   rthDelay: number;
+  controlHz: number;
+  telemetryMaxAge: number;
+  landingStallS: number;
   gimbalPitch: number;
   maxFps: number;
   openVocabHz: number;
   renderWidthPx: number;
+  ringBufferS: number;
   pointComp: boolean;
+  yoloEnabled: boolean;
+  reidEnabled: boolean;
+  aiMaxTurns: number;
+  aiTimeoutS: number;
+  aiMaxTokens: number;
 }
 
 function draftFromSettings(s?: Partial<StudioSettingsData>): FlightDraft {
@@ -35,11 +46,20 @@ function draftFromSettings(s?: Partial<StudioSettingsData>): FlightDraft {
     arrivalTolerance: s?.arrival_tolerance_m ?? 0.25,
     commandTtl: s?.command_ttl_s ?? 30,
     rthDelay: s?.link_loss_rth_delay_s ?? 30,
+    controlHz: s?.executor_control_hz ?? 15,
+    telemetryMaxAge: s?.telemetry_max_age_s ?? 1.5,
+    landingStallS: s?.precision_landing_stall_s ?? 12,
     gimbalPitch: s?.default_gimbal_pitch_deg ?? -15,
     maxFps: s?.camera_max_fps ?? 15,
     openVocabHz: s?.open_vocab_hz ?? 0.5,
     renderWidthPx: s?.perception_render_width_px ?? 640,
+    ringBufferS: s?.perception_ring_buffer_s ?? 5.0,
     pointComp: s?.perception_point_compensation ?? true,
+    yoloEnabled: s?.perception_yolo_enabled ?? true,
+    reidEnabled: s?.perception_reid_enabled ?? true,
+    aiMaxTurns: s?.ai_max_turns ?? 40,
+    aiTimeoutS: s?.ai_timeout_s ?? 180,
+    aiMaxTokens: s?.ai_max_tokens ?? 8000,
   };
 }
 
@@ -84,7 +104,7 @@ function RangeRow({
   );
 }
 
-export function FlightSettingsPanel({ token, studioStatus, onUpdated }: Props) {
+export function FlightSettingsPanel({ token, running, studioStatus, onManualMove, onUpdated }: Props) {
   const toast = useToast();
 
   const [saved, setSaved] = useState<FlightDraft>(() => draftFromSettings());
@@ -94,6 +114,9 @@ export function FlightSettingsPanel({ token, studioStatus, onUpdated }: Props) {
   const [delayMs, setDelayMs] = useState(studioStatus?.link_shaper.delay_ms ?? 0);
   const [linkCut, setLinkCut] = useState(studioStatus?.link_shaper.link_cut ?? false);
   const [applyingShaper, setApplyingShaper] = useState(false);
+
+  const [perceptionMode, setPerceptionMode] = useState<"active" | "paused">("active");
+  const [applyingMode, setApplyingMode] = useState(false);
 
   useEffect(() => {
     setDelayMs(studioStatus?.link_shaper.delay_ms ?? 0);
@@ -132,17 +155,26 @@ export function FlightSettingsPanel({ token, studioStatus, onUpdated }: Props) {
         arrival_tolerance_m: draft.arrivalTolerance,
         command_ttl_s: draft.commandTtl,
         link_loss_rth_delay_s: draft.rthDelay,
+        executor_control_hz: draft.controlHz,
+        telemetry_max_age_s: draft.telemetryMaxAge,
+        precision_landing_stall_s: draft.landingStallS,
         default_gimbal_pitch_deg: draft.gimbalPitch,
         camera_max_fps: draft.maxFps,
         open_vocab_hz: draft.openVocabHz,
         perception_render_width_px: draft.renderWidthPx,
+        perception_ring_buffer_s: draft.ringBufferS,
         perception_point_compensation: draft.pointComp,
+        perception_yolo_enabled: draft.yoloEnabled,
+        perception_reid_enabled: draft.reidEnabled,
+        ai_max_turns: draft.aiMaxTurns,
+        ai_timeout_s: draft.aiTimeoutS,
+        ai_max_tokens: draft.aiMaxTokens,
       });
       const next = draftFromSettings(updated.settings);
       setSaved(next);
       setDraft(next);
       onUpdated();
-      toast.success("Session settings saved", "Restart the session to apply changes.");
+      toast.success("Session settings saved", "Restart the session to apply hardware/board changes.");
     } catch (e: unknown) {
       toast.error("Failed to save settings", e instanceof Error ? e.message : String(e));
     } finally {
@@ -166,6 +198,20 @@ export function FlightSettingsPanel({ token, studioStatus, onUpdated }: Props) {
       toast.error("Link shaper failed", e instanceof Error ? e.message : String(e));
     } finally {
       setApplyingShaper(false);
+    }
+  };
+
+  const applyPerceptionMode = async (mode: "active" | "paused") => {
+    if (!running || applyingMode) return;
+    setApplyingMode(true);
+    setPerceptionMode(mode);
+    try {
+      const ok = await onManualMove("set_mode", { name: mode });
+      if (ok) {
+        toast.info(mode === "active" ? "Live detection active" : "Live detection paused");
+      }
+    } finally {
+      setApplyingMode(false);
     }
   };
 
@@ -258,6 +304,125 @@ export function FlightSettingsPanel({ token, studioStatus, onUpdated }: Props) {
           </div>
         </section>
 
+        {/* Camera & Vision */}
+        <section className="flex flex-col gap-2">
+          <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
+            Camera &amp; Vision
+          </span>
+          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-[13px] font-medium text-primary">Live Perception Mode</span>
+                <span className="text-[11.5px] text-muted">Applies immediately to the running board.</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1 rounded-[9px] border border-border bg-surface p-1">
+                {(["active", "paused"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    disabled={!running || applyingMode}
+                    onClick={() => void applyPerceptionMode(mode)}
+                    className={`h-7 rounded-[7px] px-2.5 text-[12px] font-medium capitalize transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
+                      perceptionMode === mode
+                        ? "bg-accent text-on-accent"
+                        : "text-secondary hover:bg-hover hover:text-primary"
+                    }`}
+                  >
+                    {mode}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="px-4 py-3">
+              <Switch
+                checked={draft.yoloEnabled}
+                label="YOLO Object Detection"
+                hint={
+                  draft.yoloEnabled
+                    ? "Runs onboard YOLOv8n proposals on incoming camera frames (restart to apply)."
+                    : "Disabled — skips YOLO inference (detector_model: none; restart to apply)."
+                }
+                onChange={(v) => patch("yoloEnabled", v)}
+              />
+            </div>
+            <div className="px-4 py-3">
+              <Switch
+                checked={draft.reidEnabled}
+                label="Neural ReID Tracking"
+                hint="Uses OSNet ONNX embeddings when installed, else color histogram (restart to apply)."
+                onChange={(v) => patch("reidEnabled", v)}
+              />
+            </div>
+            <div className="px-4 py-3">
+              <Switch
+                checked={draft.pointComp}
+                label="Point Compensation"
+                hint="Compensates target bearings for vehicle tilt during motion (restart to apply)."
+                onChange={(v) => patch("pointComp", v)}
+              />
+            </div>
+            <RangeRow
+              label="Default Gimbal Pitch"
+              value={draft.gimbalPitch}
+              valueLabel={`${Math.round(draft.gimbalPitch)}°`}
+              min={-90}
+              max={15}
+              step={5}
+              onChange={(v) => patch("gimbalPitch", v)}
+            />
+            <RangeRow
+              label="Perception Max FPS"
+              value={draft.maxFps}
+              valueLabel={`${Math.round(draft.maxFps)} fps`}
+              min={1}
+              max={30}
+              step={1}
+              onChange={(v) => patch("maxFps", v)}
+            />
+            <RangeRow
+              label="Open-Vocab Grounding Rate"
+              value={draft.openVocabHz}
+              valueLabel={`${draft.openVocabHz.toFixed(1)} Hz`}
+              min={0.1}
+              max={5.0}
+              step={0.1}
+              onChange={(v) => patch("openVocabHz", v)}
+            />
+            <RangeRow
+              label="Frame Ring Buffer"
+              value={draft.ringBufferS}
+              valueLabel={`${draft.ringBufferS.toFixed(1)} s`}
+              min={1.0}
+              max={15.0}
+              step={0.5}
+              hint="How long recent frames stay addressable by frame_id for point()."
+              onChange={(v) => patch("ringBufferS", v)}
+            />
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-[13px] font-medium text-primary">AI Render Width</span>
+                <span className="text-[11.5px] text-muted">Sharper frames use more tokens &amp; CPU.</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1 rounded-[9px] border border-border bg-surface p-1">
+                {[320, 480, 640].map((px) => (
+                  <button
+                    key={px}
+                    type="button"
+                    onClick={() => patch("renderWidthPx", px)}
+                    className={`h-7 rounded-[7px] px-2.5 font-mono text-[12px] font-medium transition-colors cursor-pointer ${
+                      draft.renderWidthPx === px
+                        ? "bg-accent text-on-accent"
+                        : "text-secondary hover:bg-hover hover:text-primary"
+                    }`}
+                  >
+                    {px}px
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* Flight & Safety */}
         <section className="flex flex-col gap-2">
           <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
@@ -269,7 +434,7 @@ export function FlightSettingsPanel({ token, studioStatus, onUpdated }: Props) {
               value={draft.flightSpeed}
               valueLabel={`${draft.flightSpeed.toFixed(1)} m/s`}
               min={0.3}
-              max={5.0}
+              max={12.0}
               step={0.1}
               hint="Indoor scenes cap automatically at 2.0 m/s."
               onChange={(v) => patch("flightSpeed", v)}
@@ -296,85 +461,19 @@ export function FlightSettingsPanel({ token, studioStatus, onUpdated }: Props) {
               label="Link-Loss Auto-RTH Delay"
               value={draft.rthDelay}
               valueLabel={`${Math.round(draft.rthDelay)} s`}
-              min={5}
-              max={120}
-              step={5}
+              min={3}
+              max={300}
+              step={3}
               hint="Hold duration before returning home when AI stops responding."
               onChange={(v) => patch("rthDelay", v)}
             />
           </div>
         </section>
 
-        {/* Camera & Vision */}
-        <section className="flex flex-col gap-2">
-          <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
-            Camera &amp; Vision · Restart to apply
-          </span>
-          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
-            <RangeRow
-              label="Default Gimbal Pitch"
-              value={draft.gimbalPitch}
-              valueLabel={`${Math.round(draft.gimbalPitch)}°`}
-              min={-90}
-              max={15}
-              step={5}
-              onChange={(v) => patch("gimbalPitch", v)}
-            />
-            <RangeRow
-              label="Perception Max FPS"
-              value={draft.maxFps}
-              valueLabel={`${Math.round(draft.maxFps)} fps`}
-              min={1}
-              max={15}
-              step={1}
-              onChange={(v) => patch("maxFps", v)}
-            />
-            <RangeRow
-              label="Open-Vocab Grounding Rate"
-              value={draft.openVocabHz}
-              valueLabel={`${draft.openVocabHz.toFixed(1)} Hz`}
-              min={0.1}
-              max={2.0}
-              step={0.1}
-              onChange={(v) => patch("openVocabHz", v)}
-            />
-            <div className="flex items-center justify-between gap-3 px-4 py-3">
-              <div className="flex flex-col gap-0.5">
-                <span className="text-[13px] font-medium text-primary">AI Render Width</span>
-                <span className="text-[11.5px] text-muted">Sharper frames use more tokens &amp; CPU.</span>
-              </div>
-              <div className="grid grid-cols-3 gap-1 rounded-[9px] border border-border bg-surface p-1">
-                {[320, 480, 640].map((px) => (
-                  <button
-                    key={px}
-                    type="button"
-                    onClick={() => patch("renderWidthPx", px)}
-                    className={`h-7 rounded-[7px] px-2.5 font-mono text-[12px] font-medium transition-colors cursor-pointer ${
-                      draft.renderWidthPx === px
-                        ? "bg-accent text-on-accent"
-                        : "text-secondary hover:bg-hover hover:text-primary"
-                    }`}
-                  >
-                    {px}px
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="px-4 py-3">
-              <Switch
-                checked={draft.pointComp}
-                label="Point Compensation"
-                hint="Compensates target bearings for vehicle tilt during motion."
-                onChange={(v) => patch("pointComp", v)}
-              />
-            </div>
-          </div>
-        </section>
-
-        {/* Advanced limits */}
+        {/* Advanced Flight & Executor Limits */}
         <details className="horus-accordion rounded-[12px] border border-border bg-canvas">
           <summary className="px-4 py-3 text-[13px] font-medium text-primary">
-            Advanced Motion Limits
+            Advanced Executor &amp; Failsafe Limits
           </summary>
           <div className="divide-y divide-border border-t border-border">
             <RangeRow
@@ -394,6 +493,72 @@ export function FlightSettingsPanel({ token, studioStatus, onUpdated }: Props) {
               max={120}
               step={5}
               onChange={(v) => patch("commandTtl", v)}
+            />
+            <RangeRow
+              label="Control Loop Rate"
+              value={draft.controlHz}
+              valueLabel={`${Math.round(draft.controlHz)} Hz`}
+              min={10}
+              max={20}
+              step={1}
+              hint="Velocity setpoint loop frequency sent to ArduPilot."
+              onChange={(v) => patch("controlHz", v)}
+            />
+            <RangeRow
+              label="Telemetry Freshness Limit"
+              value={draft.telemetryMaxAge}
+              valueLabel={`${draft.telemetryMaxAge.toFixed(1)} s`}
+              min={0.5}
+              max={10.0}
+              step={0.5}
+              hint="Maximum sample age before motion pauses for stale telemetry."
+              onChange={(v) => patch("telemetryMaxAge", v)}
+            />
+            <RangeRow
+              label="Precision Landing Stall Timeout"
+              value={draft.landingStallS}
+              valueLabel={`${Math.round(draft.landingStallS)} s`}
+              min={3}
+              max={60}
+              step={1}
+              hint="Hands back to ArduPilot LAND if AprilTag descent stalls."
+              onChange={(v) => patch("landingStallS", v)}
+            />
+          </div>
+        </details>
+
+        {/* AI Pilot Limits */}
+        <details className="horus-accordion rounded-[12px] border border-border bg-canvas">
+          <summary className="px-4 py-3 text-[13px] font-medium text-primary">
+            AI Pilot Turn &amp; Token Limits
+          </summary>
+          <div className="divide-y divide-border border-t border-border">
+            <RangeRow
+              label="Max Turns per Mission"
+              value={draft.aiMaxTurns}
+              valueLabel={`${Math.round(draft.aiMaxTurns)}`}
+              min={5}
+              max={100}
+              step={5}
+              onChange={(v) => patch("aiMaxTurns", v)}
+            />
+            <RangeRow
+              label="Turn Timeout"
+              value={draft.aiTimeoutS}
+              valueLabel={`${Math.round(draft.aiTimeoutS)} s`}
+              min={30}
+              max={600}
+              step={30}
+              onChange={(v) => patch("aiTimeoutS", v)}
+            />
+            <RangeRow
+              label="Max Output Tokens"
+              value={draft.aiMaxTokens}
+              valueLabel={`${Math.round(draft.aiMaxTokens)}`}
+              min={1000}
+              max={32000}
+              step={1000}
+              onChange={(v) => patch("aiMaxTokens", v)}
             />
           </div>
         </details>

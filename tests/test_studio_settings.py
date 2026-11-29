@@ -101,3 +101,28 @@ def test_mcp_token_persists_with_0600_and_respects_env_override(tmp_path: Path, 
 
     monkeypatch.delenv("HORUS_MCP_TOKEN", raising=False)
     assert reloaded.get_or_create_mcp_token() == tok1
+
+
+def test_flight_and_perception_settings_roundtrip_and_clamp(tmp_path: Path) -> None:
+    store = StudioSettingsStore(tmp_path)
+    st = StudioSettings.from_dict(
+        {
+            "perception_yolo_enabled": False,
+            "perception_reid_enabled": False,
+            "perception_ring_buffer_s": 99.0,
+            "executor_control_hz": 5.0,
+            "telemetry_max_age_s": 0.0,
+            "precision_landing_stall_s": 200.0,
+        }
+    )
+    assert st.perception_yolo_enabled is False
+    assert st.perception_reid_enabled is False
+    assert st.perception_ring_buffer_s == 15.0
+    assert st.executor_control_hz == 10.0
+    assert st.telemetry_max_age_s == 0.5
+    assert st.precision_landing_stall_s == 60.0
+    store.save_settings(st)
+    reloaded = store.load_settings()
+    assert reloaded.perception_yolo_enabled is False
+    assert reloaded.perception_reid_enabled is False
+    assert reloaded.perception_ring_buffer_s == 15.0

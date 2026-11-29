@@ -490,6 +490,34 @@ def test_builtin_and_direct_real_drone_reuse_stable_mcp_url_and_token(tmp_path: 
         cfg3 = yaml.safe_load((ctx3.run_dir / "horus_real.yaml").read_text(encoding="utf-8"))
         assert cfg3["server"]["port"] == fixed_port
 
+        # Disabling YOLO and ReID writes detector_model="none" and embedding_model="color_histogram".
+        from horus.studio.settings import StudioSettings
+
+        store.save_settings(
+            StudioSettings(perception_yolo_enabled=False, perception_reid_enabled=False)
+        )
+        monkeypatch.setattr(
+            "horus.worlds.builtin.resolve_model_paths",
+            lambda: {"yolov8n": tmp_path / "yolov8n.onnx", "reid": tmp_path / "reid.onnx"},
+        )
+        monkeypatch.setattr(
+            "horus.worlds.real_drone.resolve_model_paths",
+            lambda: {"yolov8n": tmp_path / "yolov8n.onnx", "reid": tmp_path / "reid.onnx"},
+        )
+        procs4 = ProcessGroup()
+        monkeypatch.setattr(procs4, "spawn", fake_spawn)
+        ctx4 = WorldContext(
+            run_id="run_4",
+            run_dir=tmp_path / "run_4",
+            procs=procs4,
+            settings_store=store,
+            cwd=tmp_path,
+        )
+        await BuiltinMuJoCoAdapter().start(ctx4, {"scene": "indoor_sar"})
+        cfg4 = yaml.safe_load((ctx4.run_dir / "horus_studio.yaml").read_text(encoding="utf-8"))
+        assert cfg4["perception"]["detector_model"] == "none"
+        assert cfg4["perception"]["embedding_model"] == "color_histogram"
+
     asyncio.run(run())
 
 

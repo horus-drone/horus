@@ -136,6 +136,12 @@ export interface StudioSettingsData {
   open_vocab_hz: number;
   perception_render_width_px?: number;
   perception_point_compensation?: boolean;
+  perception_yolo_enabled?: boolean;
+  perception_reid_enabled?: boolean;
+  perception_ring_buffer_s?: number;
+  executor_control_hz?: number;
+  telemetry_max_age_s?: number;
+  precision_landing_stall_s?: number;
   ai_max_tokens?: number;
   ai_timeout_s?: number;
   ai_max_turns?: number;

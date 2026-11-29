@@ -78,6 +78,12 @@ class StudioSettings:
     open_vocab_hz: float = 0.5
     perception_render_width_px: int = 640
     perception_point_compensation: bool = True
+    perception_yolo_enabled: bool = True
+    perception_reid_enabled: bool = True
+    perception_ring_buffer_s: float = 5.0
+    executor_control_hz: float = 15.0
+    telemetry_max_age_s: float = 1.5
+    precision_landing_stall_s: float = 12.0
     ai_max_tokens: int = 8000
     ai_timeout_s: float = 180.0
     ai_max_turns: int = 40
@@ -134,6 +140,12 @@ class StudioSettings:
             open_vocab_hz=_num("open_vocab_hz", 0.5, 0.1, 5.0),
             perception_render_width_px=_int("perception_render_width_px", 640, 160, 640),
             perception_point_compensation=bool(data.get("perception_point_compensation", True)),
+            perception_yolo_enabled=bool(data.get("perception_yolo_enabled", True)),
+            perception_reid_enabled=bool(data.get("perception_reid_enabled", True)),
+            perception_ring_buffer_s=_num("perception_ring_buffer_s", 5.0, 1.0, 15.0),
+            executor_control_hz=_num("executor_control_hz", 15.0, 10.0, 20.0),
+            telemetry_max_age_s=_num("telemetry_max_age_s", 1.5, 0.5, 10.0),
+            precision_landing_stall_s=_num("precision_landing_stall_s", 12.0, 3.0, 60.0),
             ai_max_tokens=_int("ai_max_tokens", 8000, 1000, 32000),
             ai_timeout_s=_num("ai_timeout_s", 180.0, 30.0, 600.0),
             ai_max_turns=_int("ai_max_turns", 40, 5, 100),

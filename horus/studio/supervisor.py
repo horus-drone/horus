@@ -499,7 +499,7 @@ class StudioSupervisor:
 
     async def manual_move(self, action: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Execute an authenticated operator manual move or vision command (never waits on AI)."""
-        allowed = {"take_off", "move", "turn", "look", "goto", "set_vocabulary", "point"}
+        allowed = {"take_off", "move", "turn", "look", "goto", "set_vocabulary", "point", "set_mode"}
         if action not in allowed:
             raise ValueError(f"manual action must be one of {sorted(allowed)}")
         if not self._state.mcp_url or not self._active_mcp_token:
@@ -576,6 +576,20 @@ class StudioSupervisor:
             ),
             "perception_point_compensation": payload.get(
                 "perception_point_compensation", current.perception_point_compensation
+            ),
+            "perception_yolo_enabled": payload.get(
+                "perception_yolo_enabled", current.perception_yolo_enabled
+            ),
+            "perception_reid_enabled": payload.get(
+                "perception_reid_enabled", current.perception_reid_enabled
+            ),
+            "perception_ring_buffer_s": payload.get(
+                "perception_ring_buffer_s", current.perception_ring_buffer_s
+            ),
+            "executor_control_hz": payload.get("executor_control_hz", current.executor_control_hz),
+            "telemetry_max_age_s": payload.get("telemetry_max_age_s", current.telemetry_max_age_s),
+            "precision_landing_stall_s": payload.get(
+                "precision_landing_stall_s", current.precision_landing_stall_s
             ),
             "ai_max_tokens": payload.get("ai_max_tokens", current.ai_max_tokens),
             "ai_timeout_s": payload.get("ai_timeout_s", current.ai_timeout_s),
