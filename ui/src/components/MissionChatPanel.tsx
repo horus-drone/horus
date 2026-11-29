@@ -457,7 +457,7 @@ export function MissionChatPanel({
         <form
           ref={formRef}
           onSubmit={handleSubmit}
-          className="flex flex-col rounded-[14px] border border-border bg-canvas px-3 pt-2.5 pb-2 transition-colors focus-within:border-accent"
+          className="flex flex-col rounded-[14px] border border-border bg-canvas px-3 pt-2.5 pb-2 transition-[border-color,box-shadow] duration-150 focus-within:border-border-strong focus-within:shadow-[0_0_0_3px_rgb(var(--ch-accent)/0.08)]"
         >
           <label htmlFor={inputId} className="sr-only">
             Mission prompt
@@ -469,7 +469,7 @@ export function MissionChatPanel({
             onChange={(e) => onMissionTextChange(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder="Message HORUS AI pilot… (Enter to send, Shift+Enter for newline)"
-            className="max-h-36 w-full resize-none border-0 bg-transparent p-0 text-[13.5px] leading-relaxed text-primary placeholder:text-muted focus:outline-none"
+            className="max-h-36 w-full resize-none border-0 bg-transparent p-0 text-[13.5px] leading-relaxed text-primary placeholder:text-muted focus:outline-none focus-visible:!outline-none"
           />
           <div className="mt-2 flex items-center justify-between gap-2 pt-1">
             <div className="flex min-w-0 items-center gap-2">
