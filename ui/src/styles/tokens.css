@@ -108,6 +108,102 @@
   dialog.horus-sheet::backdrop {
     display: none;
   }
+
+  input[type="checkbox"].horus-switch {
+    appearance: none;
+    position: relative;
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    width: 36px;
+    height: 20px;
+    margin: 0;
+    border-radius: 9999px;
+    border: 1px solid rgb(var(--ch-border-strong));
+    background-color: rgb(var(--ch-hover));
+    accent-color: rgb(var(--ch-accent));
+    cursor: pointer;
+    transition: background-color 150ms ease, border-color 150ms ease;
+  }
+
+  input[type="checkbox"].horus-switch::after {
+    content: "";
+    position: absolute;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 9999px;
+    background-color: rgb(var(--ch-text-secondary));
+    transition: transform 150ms ease, background-color 150ms ease;
+  }
+
+  input[type="checkbox"].horus-switch:checked {
+    background-color: rgb(var(--ch-accent));
+    border-color: rgb(var(--ch-accent));
+  }
+
+  input[type="checkbox"].horus-switch:checked::after {
+    transform: translateX(16px);
+    background-color: rgb(var(--ch-on-accent));
+  }
+
+  input[type="checkbox"].horus-switch:focus-visible {
+    outline: 2px solid rgb(var(--ch-accent));
+    outline-offset: 3px;
+  }
+
+  input[type="checkbox"].horus-switch:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .horus-accordion > summary {
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    cursor: pointer;
+    user-select: none;
+  }
+
+  .horus-accordion > summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .horus-accordion > summary::before {
+    content: "";
+    inline-size: 0.95em;
+    block-size: 0.95em;
+    flex-shrink: 0;
+    background-color: currentColor;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E") no-repeat center / contain;
+    rotate: -90deg;
+  }
+
+  .horus-accordion[open] > summary::before {
+    rotate: 0deg;
+  }
+
+  .horus-accordion::details-content {
+    interpolate-size: allow-keywords;
+    overflow: clip;
+    contain: layout;
+  }
+
+  .horus-accordion:not([open])::details-content {
+    block-size: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .horus-accordion > summary::before {
+      transition: rotate 0.2s ease;
+    }
+
+    .horus-accordion::details-content {
+      transition: block-size 0.24s ease-in-out, content-visibility 0.24s ease-in-out, display 0.24s ease-in-out;
+      transition-behavior: allow-discrete;
+    }
+  }
 }
 
 @keyframes horus-toast-in {

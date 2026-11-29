@@ -1,9 +1,10 @@
 import clsx from "clsx";
-import type {
-  InputHTMLAttributes,
-  ReactNode,
-  SelectHTMLAttributes,
-  TextareaHTMLAttributes,
+import {
+  useId,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type SelectHTMLAttributes,
+  type TextareaHTMLAttributes,
 } from "react";
 import { StatusDot, type DotStatus } from "./StatusDot";
 
@@ -157,4 +158,40 @@ export function Select({ className, children, ...props }: SelectHTMLAttributes<H
 
 export function Textarea({ className, ...props }: TextareaHTMLAttributes<HTMLTextAreaElement>) {
   return <textarea className={clsx(CONTROL_BASE, "resize-y py-2.5", className)} {...props} />;
+}
+
+export function Switch({
+  checked,
+  onChange,
+  label,
+  hint,
+  disabled = false,
+  className,
+}: {
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  label: string;
+  hint?: string;
+  disabled?: boolean;
+  className?: string;
+}) {
+  const id = useId();
+  return (
+    <div className={clsx("flex items-center justify-between gap-4", className)}>
+      <label htmlFor={id} className={clsx("flex min-w-0 flex-1 flex-col gap-0.5", disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer")}>
+        <span className="text-[13px] font-medium text-primary">{label}</span>
+        {hint && <span className="text-[12px] text-muted">{hint}</span>}
+      </label>
+      <input
+        id={id}
+        type="checkbox"
+        role="switch"
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onChange(e.target.checked)}
+        className="horus-switch"
+        {...({ switch: "" } as Record<string, string>)}
+      />
+    </div>
+  );
 }
