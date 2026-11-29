@@ -48,6 +48,20 @@ type StageTab = "camera" | "3d" | "map" | "aiviews";
 type FlightPanelTab = "mission" | "manual" | "preflight" | "settings";
 type ThemeMode = "system" | "dark" | "light";
 
+/** Avoid re-rendering the checklist when a silent refresh returns identical data. */
+function preflightEqual(a: PreflightItem[], b: PreflightItem[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((item, i) => {
+    const next = b[i];
+    return (
+      item.id === next.id &&
+      item.label === next.label &&
+      item.status === next.status &&
+      item.detail === next.detail
+    );
+  });
+}
+
 const NAV_GROUPS: Array<{
   heading: string;
   items: Array<{ id: NavId; label: string; icon: ReactNode }>;
@@ -154,17 +168,18 @@ export function App() {
   };
 
   const loadPreflight = useCallback(
-    async (notify = false) => {
+    async (opts: { notify?: boolean; silent?: boolean } = {}) => {
       if (!token) return;
-      setLoadingPreflight(true);
+      const { notify = false, silent = false } = opts;
+      if (!silent) setLoadingPreflight(true);
       try {
         const r = await horusApi.getPreflight(token);
-        setPreflight(r.items);
-        if (notify) toast.success("Pre-flight checks refreshed");
+        setPreflight((prev) => (preflightEqual(prev, r.items) ? prev : r.items));
+        if (notify) toast.success("Status checks refreshed");
       } catch (e: unknown) {
-        if (notify) toast.error("Pre-flight check failed", e instanceof Error ? e.message : String(e));
+        if (notify) toast.error("Status check failed", e instanceof Error ? e.message : String(e));
       } finally {
-        setLoadingPreflight(false);
+        if (!silent) setLoadingPreflight(false);
       }
     },
     [token, toast],
@@ -211,7 +226,7 @@ export function App() {
       setPreflight([]);
       return;
     }
-    void loadPreflight(false);
+    void loadPreflight({ silent: true });
     let cancelled = false;
     let timerId = 0;
     const pollFast = async () => {
@@ -243,6 +258,24 @@ export function App() {
       window.clearTimeout(timerId);
     };
   }, [token, sseState, studioStatus?.lifecycle, isPhone, loadPreflight]);
+
+  // Keep the Pre-Flight checklist live while its tab is open. Polling is cheap
+  // (the endpoint only reads the in-memory display snapshot) and pauses when the
+  // browser tab is hidden, so the operator never has to press Refresh.
+  useEffect(() => {
+    if (flightPanelTab !== "preflight") return;
+    if (!token || sseState !== "live" || studioStatus?.lifecycle !== "running") return;
+    const tick = () => {
+      if (document.visibilityState === "visible") void loadPreflight({ silent: true });
+    };
+    void loadPreflight({ silent: true });
+    const timerId = window.setInterval(tick, 2000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timerId);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [flightPanelTab, token, sseState, studioStatus?.lifecycle, loadPreflight]);
 
   if (!token || sseState === "unauthorized") {
     return (
@@ -893,7 +926,7 @@ export function App() {
                   )}
                 </div>
 
-                {/* Right Flight Control Panel: Mission | Manual | Pre-Flight | Settings */}
+                {/* Right Flight Control Panel: Mission | Manual | Status | Settings */}
                 <div className="flex min-h-[440px] flex-col bg-surface lg:min-h-0 lg:overflow-hidden">
                   <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4">
                     <div className="flex gap-5" role="tablist" aria-label="Flight control panel">
@@ -927,17 +960,14 @@ export function App() {
                         type="button"
                         role="tab"
                         aria-selected={flightPanelTab === "preflight"}
-                        onClick={() => {
-                          setFlightPanelTab("preflight");
-                          if (preflight.length === 0) void loadPreflight(false);
-                        }}
+                        onClick={() => setFlightPanelTab("preflight")}
                         className={`inline-flex items-center gap-1.5 border-b-2 py-3 text-[13.5px] font-medium transition-colors cursor-pointer ${
                           flightPanelTab === "preflight"
                             ? "border-primary text-primary"
                             : "border-transparent text-secondary hover:text-primary"
                         }`}
                       >
-                        <span>Pre-Flight</span>
+                        <span>Status</span>
                         {preflightWorstStatus !== "idle" && <StatusDot status={preflightWorstStatus} />}
                       </button>
                       <button
@@ -1003,7 +1033,8 @@ export function App() {
                     <PreflightPanel
                       items={preflight}
                       loading={loadingPreflight}
-                      onRefresh={() => void loadPreflight(true)}
+                      live={running}
+                      onRefresh={() => void loadPreflight({ notify: true })}
                     />
                   )}
 

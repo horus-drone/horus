@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 
 def list_serial_ports() -> list[dict[str, str]]:
@@ -63,7 +64,9 @@ def run_preflight(
         "detail": "Local NED pose active" if ekf_ok else "Waiting for EKF3 convergence",
     })
 
-    battery = vehicle.get("battery_pct")
+    battery = vehicle.get("battery_remaining_pct")
+    if not isinstance(battery, (int, float)):
+        battery = vehicle.get("battery_pct")
     if isinstance(battery, (int, float)):
         bat_status = "pass" if battery >= 25 else "warn" if battery >= 15 else "fail"
         bat_detail = f"{battery:.0f}%"
@@ -72,7 +75,10 @@ def run_preflight(
         bat_detail = "Battery telemetry unavailable"
     items.append({"id": "battery", "label": "Battery level", "status": bat_status, "detail": bat_detail})
 
-    rng_m = vehicle.get("ground_range_m")
+    ground = vehicle.get("ground_distance")
+    rng_m = ground.get("distance_m") if isinstance(ground, Mapping) else None
+    if not isinstance(rng_m, (int, float)):
+        rng_m = vehicle.get("ground_range_m")
     items.append({
         "id": "rangefinder",
         "label": "Downward rangefinder",

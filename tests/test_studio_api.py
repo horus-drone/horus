@@ -50,8 +50,8 @@ class _FakeDisplay:
             "vehicle": {
                 "observation_age_s": 0.1,
                 "pose": {"north_m": 0.0, "east_m": 0.0, "up_m": 1.2},
-                "battery_pct": 98.0,
-                "ground_range_m": 1.2,
+                "battery_remaining_pct": 98,
+                "ground_distance": {"distance_m": 1.2},
                 "proximity": {"front_m": 3.5},
                 "pilot_override": False,
             },
@@ -166,6 +166,8 @@ def test_studio_api_auth_token_scoping_settings_shaper_preflight_and_manual_move
             assert preflight_res.status_code == 200
             items = {item["id"]: item["status"] for item in preflight_res.json()["items"]}
             assert items["telemetry"] == "pass"
+            assert items["battery"] == "pass"
+            assert items["rangefinder"] == "pass"
             assert items["camera"] == "pass"
 
             runs_res = await client.get("/api/studio/runs", headers=laptop_headers)

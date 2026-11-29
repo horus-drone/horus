@@ -32,6 +32,10 @@ import { useToast } from "./common/Toast";
 
 type ThemeMode = "system" | "dark" | "light";
 
+function scrollToSettingsSection(id: string) {
+  document.getElementById(`settings-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
 interface Props {
   focusSection?: SettingsTab;
   focusNonce?: number;
@@ -90,8 +94,7 @@ export function SettingsView({
 
   useEffect(() => {
     if (!focusSection || focusNonce <= 0) return;
-    const target = document.getElementById(`settings-${focusSection}`);
-    target?.scrollIntoView({ behavior: "smooth", block: "start" });
+    scrollToSettingsSection(focusSection);
   }, [focusSection, focusNonce]);
 
   useEffect(() => {
@@ -259,6 +262,19 @@ export function SettingsView({
         >
           <div className="flex flex-col gap-5 rounded-[10px] border border-border bg-surface p-5">
             {agentsCap && <CapabilityRequirements cap={agentsCap} mode="inline" />}
+
+            <div className="rounded-[8px] border border-border bg-canvas px-3.5 py-3 text-[13px] text-secondary">
+              Prefer your own AI agent? You can also navigate to the{" "}
+              <button
+                type="button"
+                onClick={() => scrollToSettingsSection("mcp")}
+                className="font-medium text-blue-600 underline-offset-2 hover:underline cursor-pointer dark:text-blue-400"
+              >
+                Connect External Agents (MCP)
+              </button>{" "}
+              section below and set up MCP for your agents too — then Claude Code, Codex, Cursor, or any
+              MCP-capable harness can fly the drone alongside the built-in pilot.
+            </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Provider" hint="where the AI runs">

@@ -504,11 +504,11 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
         </section>
 
         {/* Advanced Flight & Executor Limits */}
-        <details className="horus-accordion rounded-[12px] border border-border bg-canvas">
-          <summary className="px-4 py-3 text-[13px] font-medium text-primary">
+        <section className="flex flex-col gap-2">
+          <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
             Advanced Executor &amp; Failsafe Limits
-          </summary>
-          <div className="divide-y divide-border border-t border-border">
+          </span>
+          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
             <RangeRow
               label="Waypoint Arrival Tolerance"
               hint="How close the drone must get to a target point before it counts as arrived. Smaller is more precise."
@@ -560,14 +560,14 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               onChange={(v) => patch("landingStallS", v)}
             />
           </div>
-        </details>
+        </section>
 
         {/* AI Pilot Limits */}
-        <details className="horus-accordion rounded-[12px] border border-border bg-canvas">
-          <summary className="px-4 py-3 text-[13px] font-medium text-primary">
+        <section className="flex flex-col gap-2">
+          <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
             AI Pilot Turn &amp; Token Limits
-          </summary>
-          <div className="divide-y divide-border border-t border-border">
+          </span>
+          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
             <RangeRow
               label="Max Turns per Mission"
               hint="Most tool-call rounds the built-in AI may use for one mission before it must stop."
@@ -599,7 +599,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               onChange={(v) => patch("aiMaxTokens", v)}
             />
           </div>
-        </details>
+        </section>
       </div>
     </div>
   );
