@@ -1,10 +1,10 @@
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Eye, LocateFixed } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { horusApi } from "../api";
-import { type MjpegMeta, streamMjpeg } from "../mjpeg";
-import type { CameraFrame, Candidate, StudioStatus, TimelineEvent } from "../types";
+import { streamMjpeg } from "../mjpeg";
+import type { CameraFrame, StudioStatus, TimelineEvent } from "../types";
 import { Button } from "./common/Button";
-import { Select, StatusBadge } from "./common/Surface";
+import { Select } from "./common/Surface";
 
 interface Props {
   token: string;
@@ -29,7 +29,6 @@ export function VisualStage({
   const [showTof, setShowTof] = useState(true);
   const [aiThumbUrls, setAiThumbUrls] = useState<Record<string, string>>({});
   const [selectedAiViewId, setSelectedAiViewId] = useState<string | null>(null);
-  const [streamCandidates, setStreamCandidates] = useState<Candidate[] | null>(null);
   const [hasCanvasFrame, setHasCanvasFrame] = useState(false);
   const [streamFps, setStreamFps] = useState<number | null>(null);
   const [pitch, setPitch] = useState(-15);
@@ -51,9 +50,6 @@ export function VisualStage({
   useEffect(() => {
     setHasCanvasFrame(false);
     setStreamFps(null);
-    if (mode !== "camera") {
-      setStreamCandidates(null);
-    }
     if (!token || !isRunning) return;
 
     let streamUrl = "";
@@ -67,9 +63,8 @@ export function VisualStage({
 
     let frameCounter = 0;
     let windowStart = performance.now();
-    let lastMetaUpdate = 0;
 
-    const drawBitmap = (bitmap: ImageBitmap, meta: MjpegMeta | null) => {
+    const drawBitmap = (bitmap: ImageBitmap) => {
       const canvas = canvasRef.current;
       if (!canvas) {
         bitmap.close();
@@ -93,19 +88,6 @@ export function VisualStage({
         setStreamFps(Math.round((frameCounter * 1000) / elapsed));
         frameCounter = 0;
         windowStart = now;
-      }
-
-      if (meta?.candidates && now - lastMetaUpdate >= 180) {
-        lastMetaUpdate = now;
-        setStreamCandidates(
-          meta.candidates.map((c) => ({
-            id: c.id,
-            label: c.label || c.class_name || "object",
-            confidence: c.confidence,
-            distance_m: c.distance_m,
-            bearing_deg: c.bearing_deg,
-          })),
-        );
       }
     };
 
@@ -147,8 +129,6 @@ export function VisualStage({
     setYaw(ny);
     onManualMove("look", { pitch_deg: np, yaw_deg: ny });
   };
-
-  const activeCandidates = streamCandidates ?? frame?.candidates ?? [];
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -217,18 +197,6 @@ export function VisualStage({
           </div>
         )}
       </div>
-
-      {mode === "camera" && activeCandidates.length > 0 && (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-surface px-4 py-2.5">
-          <span className="text-[12.5px] font-medium text-muted">Detected:</span>
-          {activeCandidates.map((c) => (
-            <StatusBadge key={c.id} tone="ok" className="tabular-nums">
-              #{c.id} {c.label || c.class_name || "object"}
-              {typeof c.distance_m === "number" ? ` · ${c.distance_m.toFixed(1)}m` : ""}
-            </StatusBadge>
-          ))}
-        </div>
-      )}
 
       {mode === "aiviews" && aiViews.length > 1 && (
         <div className="flex shrink-0 flex-wrap gap-2 border-t border-border bg-surface px-4 py-2.5">
