@@ -95,6 +95,20 @@ def _wait_for_process_port(
         time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
 
 
+# Same container name and override as sim/run.sh.
+_SIM_CONTAINER = os.environ.get("HORUS_SIM_CONTAINER_NAME", "horus-sim")
+_SIM_START_TIMEOUT_S = 900.0
+_SIM_STOP_TIMEOUT_S = 120.0
+
+
+def _wait_for_exit(proc: ManagedProcess, timeout_s: float) -> int | None:
+    """Wait for a short-lived child to exit; ``None`` when it is still running at the deadline."""
+    deadline = time.monotonic() + timeout_s
+    while (code := proc.poll()) is None and time.monotonic() < deadline:
+        time.sleep(0.5)
+    return code
+
+
 def builtin_sim_config(
     st: StudioSettings,
     *,
@@ -553,37 +567,21 @@ class StudioSupervisor:
             raise ValueError(f"unsupported external sim action {action!r}")
 
         if mode == "gazebo":
-            run_sh = Path.cwd() / "sim" / "run.sh"
-            if not run_sh.is_file():
-                raise RuntimeError("sim/run.sh not found; run HORUS from the repo checkout or use Attach mode.")
-            if shutil.which("docker") is None:
-                raise RuntimeError("Docker CLI not found on PATH; cannot launch local Gazebo container.")
-            argv = ["bash", str(run_sh), "start"]
+            run_args: list[str] = []
             if params.get("gui"):
-                argv.append("--gui")
+                run_args.append("--gui")
             if params.get("procedural"):
-                argv.append("--procedural")
+                run_args.append("--procedural")
                 if params.get("kind") in {"forest", "urban"}:
-                    argv.extend(["--kind", str(params["kind"])])
+                    run_args.extend(["--kind", str(params["kind"])])
                 if params.get("seed") is not None:
-                    argv.extend(["--seed", str(int(params["seed"]))])
+                    run_args.extend(["--seed", str(int(params["seed"]))])
             elif params.get("world"):
-                argv.append(str(params["world"]))
-
-            run_id = self._state.run_id or uuid4().hex[:8]
-            run_dir = (self.runs_root / "studio" / run_id).resolve()
-            run_dir.mkdir(parents=True, exist_ok=True)
+                run_args.append(str(params["world"]))
             mcp_token = str(params.get("mcp_token") or os.environ.get("HORUS_MCP_TOKEN") or secrets.token_urlsafe(24))
-            env = {**os.environ, "HORUS_MCP_TOKEN": mcp_token}
-            self._external_sim_stop_cmd = ["bash", str(run_sh), "stop"]
-            self._procs.spawn("gazebo_sim", argv, cwd=str(Path.cwd()), env=env, log_path=str(run_dir / "gazebo.log"))
-            if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 60.0):
-                raise RuntimeError("Gazebo Drone board did not open tcp:127.0.0.1:8000 within 60s (check gazebo.log)")
-            mcp_url = "http://127.0.0.1:8000/mcp"
-            self._active_mcp_token = mcp_token
-            self._state.mcp_url = mcp_url
+            await self._launch_sim_container(run_args, mcp_token, camera_stream=True)
             self._state.target_label = f"Gazebo · {params.get('world') or 'default'}"
-            await self._rebind_clients(mcp_url, mcp_token)
+            await self._rebind_clients(self._state.mcp_url, mcp_token)
             return
 
         if mode == "gta":
@@ -635,14 +633,9 @@ class StudioSupervisor:
                 if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 30.0):
                     raise RuntimeError("GTA Drone board did not open tcp:127.0.0.1:8000")
             else:
-                run_sh = Path.cwd() / "sim" / "run.sh"
-                if not run_sh.is_file() or shutil.which("docker") is None:
-                    raise RuntimeError("Linux GTA launch requires Docker + sim/run.sh (or use Attach mode).")
-                env = {**os.environ, "HORUS_MCP_TOKEN": mcp_token}
-                self._external_sim_stop_cmd = ["bash", str(run_sh), "stop"]
-                self._procs.spawn("gta_sim", ["bash", str(run_sh), "start", "--gta"], cwd=str(Path.cwd()), env=env, log_path=str(run_dir / "gta.log"))
-                if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 60.0):
-                    raise RuntimeError("GTA Drone board did not open tcp:127.0.0.1:8000 within 60s")
+                # Linux: GTA runs on this host (Koko) and the container holds SITL and the bridges;
+                # the camera comes from HorusGta.dll, so there is no Gazebo stream to enable.
+                await self._launch_sim_container(["--gta"], mcp_token, camera_stream=False)
             mcp_url = "http://127.0.0.1:8000/mcp"
             self._active_mcp_token = mcp_token
             self._state.mcp_url = mcp_url
@@ -651,6 +644,56 @@ class StudioSupervisor:
             return
 
         raise ValueError(f"cannot launch external sim mode {mode!r}")
+
+    async def _launch_sim_container(self, run_args: list[str], mcp_token: str, *, camera_stream: bool) -> None:
+        """Start the ``horus-sim`` world with ``sim/run.sh start``, then its Drone board.
+
+        ``run.sh start`` brings up the world and SITL only: the board is a separate
+        ``docker exec ... horus-mcp`` with the session token (as ``scripts/demo.sh`` does). The
+        Gazebo camera stream starts once the board holds SITL's link, since the lockstep world
+        only runs then.
+        """
+        run_sh = Path.cwd() / "sim" / "run.sh"
+        if not run_sh.is_file():
+            raise RuntimeError("sim/run.sh not found; run HORUS from the repo checkout or use Attach mode.")
+        if shutil.which("docker") is None:
+            raise RuntimeError("Docker CLI not found on PATH; build the image with ./sim/run.sh build or use Attach mode.")
+        run_dir = (self.runs_root / "studio" / (self._state.run_id or uuid4().hex[:8])).resolve()
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self._external_sim_stop_cmd = ["bash", str(run_sh), "stop"]
+        start_log = run_dir / "sim_start.log"
+        start = self._procs.spawn(
+            "sim_start", ["bash", str(run_sh), "start", *run_args], cwd=str(Path.cwd()), log_path=str(start_log)
+        )
+        # A generated 1.2 km world takes minutes before run.sh returns.
+        code = await asyncio.to_thread(_wait_for_exit, start, _SIM_START_TIMEOUT_S)
+        if code is None:
+            raise RuntimeError(f"sim/run.sh start did not finish within {_SIM_START_TIMEOUT_S:.0f}s\n{_tail_log_lines(start_log)}")
+        if code != 0:
+            raise RuntimeError(f"sim/run.sh start exited with code {code}\n{_tail_log_lines(start_log)}")
+        # The token reaches the container through the environment, never the command line.
+        board_log = run_dir / "mcp.log"
+        board = self._procs.spawn(
+            "sim_mcp",
+            # PYTHONPATH=/horus runs the mounted checkout, not the copy baked into the image.
+            ["docker", "exec", "--workdir", "/horus", "--env", "PYTHONPATH=/horus", "--env", "PYTHONDONTWRITEBYTECODE=1",
+             "--env", "HORUS_MCP_TOKEN", _SIM_CONTAINER, "/opt/horus-venv/bin/horus-mcp"],
+            cwd=str(Path.cwd()),
+            env={**os.environ, "HORUS_MCP_TOKEN": mcp_token},
+            log_path=str(board_log),
+        )
+        await asyncio.to_thread(
+            _wait_for_process_port, board, "127.0.0.1", 8000, 120.0, board_log, f"Drone board (horus-mcp in {_SIM_CONTAINER})"
+        )
+        if camera_stream:
+            self._procs.spawn(
+                "sim_camera",
+                ["bash", str(Path.cwd() / "sim" / "scripts" / "enable_camera_stream.sh"), _SIM_CONTAINER],
+                cwd=str(Path.cwd()),
+                log_path=str(run_dir / "camera_stream.log"),
+            )
+        self._active_mcp_token = mcp_token
+        self._state.mcp_url = "http://127.0.0.1:8000/mcp"
 
     async def _rebind_clients(self, mcp_url: str, token: str) -> None:
         if self.display is not None and hasattr(self.display, "rebind"):
@@ -688,14 +731,19 @@ class StudioSupervisor:
         await asyncio.to_thread(self._procs.stop_all)
         if self._external_sim_stop_cmd is not None:
             stop_cmd, self._external_sim_stop_cmd = self._external_sim_stop_cmd, None
+            # run.sh stop waits up to 20 s in `docker stop` alone (10.7 s on Koko with the board
+            # connected); cutting it short leaves an exited horus-sim that blocks the next launch.
             try:
                 import subprocess
 
-                await asyncio.to_thread(
-                    subprocess.run, stop_cmd, cwd=str(Path.cwd()), stdin=subprocess.DEVNULL, capture_output=True, timeout=15
+                res = await asyncio.to_thread(
+                    subprocess.run, stop_cmd, cwd=str(Path.cwd()), stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, timeout=_SIM_STOP_TIMEOUT_S,
                 )
+                if res.returncode != 0:
+                    logger.warning("sim/run.sh stop exited with code %s: %s", res.returncode, (res.stdout + res.stderr)[-800:])
             except Exception as exc:
-                logger.debug("external sim stop note: %s", exc)
+                logger.warning("sim/run.sh stop failed: %s", exc)
         self._active_mcp_token = None
         self._state = StudioState(
             lifecycle="error" if keep_error else "idle",
