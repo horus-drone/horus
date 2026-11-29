@@ -50,7 +50,11 @@ commander:
   # default 40 tool-call turns twice). timeout_s is how long the model may write nothing.
   max_turns: 200
   timeout_s: 900.0
-  # Branch `deepseek-omp`: every model in the commander and its crew runs DeepSeek 4.1 Flash at max
+  crew:
+    # The pilot flies one leg per ask; a kilometre here is minutes, so its bound is longer than the
+    # 150 s default while staying below commander.timeout_s.
+    pilot_timeout_s: 600.0
+  # Shipped profiles: every model in the commander and its crew runs DeepSeek 4.1 Flash at max
   # thinking through omp (oh-my-pi), using the user's existing omp login and no API key.
   provider: omp
   omp_model: opencode-go/deepseek-v4.1-flash
@@ -62,3 +66,7 @@ commander:
 map:
   provider: gta
   data_path: data/maps/gta/tiles
+  # The 5 m top-surface height map plan_route searches (HorusGta's survey, built with
+  # scripts/maps/build_gta_heights.py; gta/horus_mod/README.md "Survey"). Like the tiles it stays
+  # out of rsync. Without its index.json the server still starts and plan_route says so.
+  heights_path: data/maps/gta/heights

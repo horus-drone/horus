@@ -66,3 +66,14 @@ Gazebo simulation clock, so motion duration is unaffected by real-time factor.
 On startup the driver waits up to 120 wall-clock seconds for the selected
 world's `/world/<world>/stats` topic and exits with that topic in the error if
 no statistics arrive.
+
+## HORUS-Bench actors
+
+`sim/scripts/bench_world.py` spawns the actors from a [bench instance](../../bench/README.md)
+and generates a strict civilian scenario for moving actors. It uses the
+Test world's ground and `group: bench`. The harness selects `--group bench`
+and passes `--trace <trial>/actors.jsonl`. The default `ambient` selection
+does not animate the bench actors.
+
+The instance specifies each actor's target, distractor or ambient role. These
+are scoring labels, not civilian scenario fields; the schema above is unchanged.

@@ -34,6 +34,7 @@ export default defineConfig({
             { label: "Architecture", slug: "concepts/architecture" },
             { label: "Safety Model", slug: "concepts/safety-model" },
             { label: "Vision & Latency", slug: "concepts/vision-and-latency" },
+            { label: "Crew", slug: "concepts/crew" },
           ],
         },
         {
@@ -58,6 +59,7 @@ export default defineConfig({
             { label: "MCP Drone Board Tools", slug: "reference/mcp-tools" },
             { label: "CLI & Configuration", slug: "reference/cli-and-config" },
             { label: "Experiments & Logs", slug: "reference/experiments" },
+            { label: "HORUS-Bench", slug: "reference/horus-bench" },
             { label: "Credits & Licenses", slug: "reference/credits-and-licenses" },
           ],
         },

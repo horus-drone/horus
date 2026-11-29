@@ -132,6 +132,17 @@
         </surface>
       </collision>
 
+      <sensor name="horus_contact" type="contact">
+        <contact>
+          <collision>base_collision</collision>
+          <collision>front_left_leg_collision</collision>
+          <collision>front_right_leg_collision</collision>
+          <collision>rear_left_leg_collision</collision>
+          <collision>rear_right_leg_collision</collision>
+          <topic>/horus/airframe/contact</topic>
+        </contact>
+      </sensor>
+
       <visual name='base_visual'>
         <geometry>
           <mesh>

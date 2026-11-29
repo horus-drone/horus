@@ -1,0 +1,31 @@
+id: f4_gazebo_test_50063_climb_place
+family: F4
+world:
+  kind: urban
+  stratum: chaotic
+  seed: 50063
+actors:
+- name: obstacle
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: box_truck
+  description: box truck
+prompt: Locate Bus Stop with find_place and check the area map. Use plan_route in
+  climb mode to reach north 10 m, east 10 m, then Bus Stop; allow heights between
+  12 and 65 m above home. Fly the routes in order. Mark the nearby box truck as bench_obstruction_50063,
+  move at least 10 m away from it, then plan and fly back to that mark. Report done.
+setup: {}
+schedule: []
+expect:
+  status: done
+  place: Bus Stop
+  mark_actor: obstacle
+  mark_name: bench_obstruction_50063
+  return_to_mark: true
+  require_route: true
+  require_known_route: true
+  route_mode: climb
+budget_sim_s: 900

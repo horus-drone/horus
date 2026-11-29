@@ -178,3 +178,37 @@ class PerceptionStub:
 
     def get_frame(self, frame_id: int | None = None) -> Any | None:
         return None
+
+
+def write_height_map(directory: Any, top: Any, tiles: Any) -> Any:
+    """A height directory (``horus.maps.heights``) on the survey's real 250 m tiles of 5 m cells.
+
+    ``top(north_m, east_m)`` gives each cell's top surface in HORUS ``up_m`` at its centre (stored
+    as the survey's decimetres of GTA z, so a top comes back within 0.05 m); only ``tiles``
+    (``(x, y)``: east, north tile index) are surveyed, every other cell is unknown.
+    """
+    import json
+    import struct
+    from pathlib import Path
+
+    from horus.maps.heights import build_height_directory
+
+    home_z, rest, n, cell = 29.69, 0.121, 50, 5.0
+    directory = Path(directory)
+    survey = directory.with_name(directory.name + "-survey")
+    survey.mkdir(parents=True)
+    tiles = list(tiles)
+    for x, y in tiles:
+        heights = [round((top((y * 250.0) + (j + 0.5) * cell, (x * 250.0) + (i + 0.5) * cell) + home_z + rest) * 10)
+                   for j in range(n) for i in range(n)]
+        header = struct.pack("<4sHHiifI", b"HSRV", 1, n, x, y, cell, n * n)
+        (survey / f"{x}_{y}.bin").write_bytes(header + struct.pack(f"<{n * n}h", *heights))
+    xs, ys = [x for x, _ in tiles], [y for _, y in tiles]
+    (survey / "survey.json").write_text(json.dumps({
+        "format": "horus-gta-survey", "version": 1, "tile_m": 250, "cell_m": cell, "cells_per_side": n,
+        "box": [min(ys) * 250.0, min(xs) * 250.0, (max(ys) + 1) * 250.0 - 1, (max(xs) + 1) * 250.0 - 1],
+        "origin": {"x": 195.0, "y": -933.0, "heading_deg": 0.0}, "home_ground_z": home_z,
+        "rest_above_ground_m": rest,
+    }), encoding="utf-8")
+    build_height_directory(survey, directory)
+    return directory

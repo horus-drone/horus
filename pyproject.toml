@@ -83,6 +83,7 @@ horus-gz-gimbal = "horus.gimbal.gazebo:main"
 horus-gta-gimbal = "horus.gimbal.gta:main"
 horus-tof-bridge = "horus.tof_bridge.cli:main"
 horus-grounder = "horus.grounder.server:main"
+horus-bench = "horus.bench.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["horus*"]

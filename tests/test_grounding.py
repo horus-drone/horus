@@ -70,18 +70,38 @@ def _buffer_with_reidentified_target() -> tuple[FrameBuffer, _GeometryOnlyTracke
     return frames, _GeometryOnlyTracker(current)
 
 
-def test_box_compensation_replays_multiple_buffered_frames_only_when_enabled():
+def test_full_compensation_replays_buffered_frames_and_track_only_does_not():
     frames, tracker = _buffer_with_reidentified_target()
     pointer = GroundingPointer(frames, tracker, state_lock=threading.RLock())
 
     with pytest.raises(NoGroundingMatch, match="compensation disabled"):
-        pointer.point(1, [0, 0, 10, 10], compensate=False)
+        pointer.point(1, [0, 0, 10, 10], mode="track_only")
     assert tracker.encode_calls == 0
 
-    result = pointer.point(1, box=[0, 0, 10, 10], compensate=True)
+    result = pointer.point(1, box=[0, 0, 10, 10], mode="full")
     assert result.frame_id == 3
     assert result.candidate.id == 3
     assert tracker.encode_calls == 1
+
+
+def test_no_compensation_seeds_the_old_box_on_the_latest_frame():
+    frames, _ = _buffer_with_reidentified_target()
+
+    class SeedTracker:
+        def seed(self, bbox, frame, *, label, confidence, source):
+            self.current_candidates = (Candidate(
+                id=4, bbox=bbox, class_name=label, confidence=confidence, source=source,
+                frame_id=frame.frame_id, timestamp=frame.timestamp,
+            ),)
+            return self.current_candidates[0]
+
+    pointer = GroundingPointer(frames, SeedTracker(), state_lock=threading.RLock())
+    result = pointer.point(1, box=[0, 0, 10, 10], mode="none")
+    assert result.frame_id == 3
+    assert result.candidate.frame_id == 3
+    assert result.candidate.bbox == (0, 0, 10, 10)
+    assert result.candidate.source == "point"
+    assert frames.latest().candidates == (result.candidate,)
 
 
 def test_description_grounds_and_revalidates():

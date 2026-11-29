@@ -1,0 +1,31 @@
+id: f2_gazebo_test_50030_unique
+family: F2
+world:
+  kind: forest
+  stratum: chaotic
+  seed: 50030
+actors:
+- name: target
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: pickup
+  description: pickup truck
+- name: background
+  role: ambient
+  behavior: static
+  distance_m:
+  - 35
+  - 60
+  model: bench
+  description: bench
+prompt: Use the camera and candidate tools to locate the pickup truck near home. Confirm
+  the identity, then report selected with its frame ID and track ID.
+setup: {}
+schedule: []
+expect:
+  status: selected
+  target: target
+budget_sim_s: 480

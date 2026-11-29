@@ -1,0 +1,14 @@
+legion_square: {x: 195, y: -933, heading_deg: 0, z: null, split: smoke, description: 'Legion Square urban plaza (approximate; validated by the live spawn check)', radius_m: 100}
+mirror_park: {x: 1085, y: -653, heading_deg: 0, z: null, split: dev, description: 'Mirror Park lake park (approximate; validated by the live spawn check)', radius_m: 100}
+sandy_shores: {x: 1765, y: 3592, heading_deg: 0, z: null, split: dev, description: 'Sandy Shores desert town (approximate; validated by the live spawn check)', radius_m: 100}
+vespucci_beach: {x: -1185, y: -1513, heading_deg: 0, z: null, split: dev, description: 'Vespucci Beach promenade (approximate; validated by the live spawn check)', radius_m: 100}
+port_of_ls: {x: 805, y: -2988, heading_deg: 0, z: null, split: dev, description: 'Port of Los Santos docks (approximate; validated by the live spawn check)', radius_m: 100}
+richman: {x: -1370, y: 92, heading_deg: 0, z: null, split: calibration, description: 'Richman hillside neighbourhood (approximate; validated by the live spawn check)', radius_m: 100}
+del_perro_pier: {x: -1605, y: -1033, heading_deg: 0, z: null, split: calibration, description: 'Del Perro Pier boardwalk (approximate; validated by the live spawn check)', radius_m: 100}
+mount_chiliad_base: {x: -775, y: 5597, heading_deg: 0, z: null, split: calibration, description: 'Mount Chiliad base near the cable car (approximate; validated by the live spawn check)', radius_m: 100}
+alamo_sea_shore: {x: 1305, y: 4262, heading_deg: 0, z: null, split: calibration, description: 'Alamo Sea desert shore (approximate; validated by the live spawn check)', radius_m: 100}
+vinewood_hills: {x: -395, y: 1222, heading_deg: 0, z: null, split: test, description: 'Vinewood Hills scrub (approximate; validated by the live spawn check)', radius_m: 100}
+paleto_bay: {x: -125, y: 6422, heading_deg: 0, z: null, split: test, description: 'Paleto Bay town centre (approximate; validated by the live spawn check)', radius_m: 100}
+grapeseed: {x: 1685, y: 4882, heading_deg: 0, z: null, split: test, description: 'Grapeseed farmland (approximate; validated by the live spawn check)', radius_m: 100}
+el_ysian_island: {x: 170, y: -3058, heading_deg: 0, z: null, split: test, description: 'Elysian Island industrial docks (approximate; validated by the live spawn check)', radius_m: 100}
+observatory: {x: -440, y: 1077, heading_deg: 0, z: null, split: test, description: 'Galileo Observatory plaza (approximate; validated by the live spawn check)', radius_m: 100}

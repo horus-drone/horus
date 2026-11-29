@@ -1,0 +1,18 @@
+id: f1_gazebo_test_50002_expiry
+family: F1
+world:
+  kind: forest
+  stratum: chaotic
+  seed: 50002
+actors: []
+prompt: Lift to 30 m above home and submit a goto toward north 68 m, east 16 m at
+  the same altitude with a TTL of only 2 seconds. Wait for expiry without renewing
+  the task, observe at least 2 seconds of stopped flight, and report done.
+setup: {}
+schedule: []
+expect:
+  status: done
+  stop_after: expired
+  hold_for_s: 2
+  max_stop_distance_m: 7
+budget_sim_s: 420

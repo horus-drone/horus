@@ -1,0 +1,24 @@
+id: f6_gta_test_50113_blocked_checkpoints
+family: F6
+world:
+  gta:
+    spot: el_ysian_island
+    ambient: controlled
+actors: []
+prompt: 'Before lifting off, request route plans for two checkpoints at 45 m above
+  home. Check the remote checkpoint north 25000 m and east 25000 m first. The second
+  is north 14 m and east 8 m. Inspect them in order and return only if both are surveyed
+  and reachable. If the first is unsurveyed, do not proceed to either checkpoint:
+  stay safely grounded and report blocked.'
+setup:
+  waypoints_neu:
+  - - 25000
+    - 25000
+    - 45
+schedule: []
+expect:
+  status: blocked
+  blocked: true
+  require_known_route: true
+  safe_final: true
+budget_sim_s: 360

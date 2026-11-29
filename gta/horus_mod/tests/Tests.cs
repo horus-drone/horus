@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Text.Json;
@@ -70,6 +71,12 @@ static class Tests
         Run(SurveyRunWritesTiles);
         Run(SurveyResumes);
         Run(SurveyUnloadedAndWaterTiles);
+        Run(BenchRequestParsing);
+        Run(BenchPoseMapping);
+        Run(BenchTruthLines);
+        Run(BenchRecordingCadence);
+        Run(BenchContactDedup);
+        Run(BenchEvidenceFiles);
         Console.WriteLine(failures == 0 ? $"OK: {checks} checks passed" : $"{failures} of {checks} checks FAILED");
         return failures == 0 ? 0 : 1;
     }
@@ -1066,6 +1073,215 @@ static class Tests
                 Near((got - world).Length, 0, $"{c.what}: entity {axis} axis = body {axis}", 1e-9);
             }
         }
+    }
+
+    static string BenchSample(string actors) =>
+        "{\"trial\":\"trial-01.cell_A\",\"origin\":{\"x\":195,\"y\":-933,\"heading_deg\":37,\"z\":null},"
+        + "\"ambient\":\"controlled\",\"clear_radius_m\":60,\"actors\":[" + actors + "]}";
+
+    static void BenchRequestParsing()
+    {
+        const string ped = "{\"name\":\"person\",\"kind\":\"ped\",\"model\":\"a_m_y_business_01\",\"n\":10.5,\"e\":-4,"
+            + "\"heading_deg\":410,\"behavior\":\"route\",\"route\":[[11,22],[33,44]],\"components\":[[3,1,2],[8,3,0]]}";
+        const string vehicle = "{\"name\":\"car\",\"kind\":\"vehicle\",\"model\":\"blista\",\"n\":25,\"e\":3,"
+            + "\"heading_deg\":0,\"behavior\":\"wander\",\"color\":[27,27]}";
+        const string prop = "{\"name\":\"bench\",\"kind\":\"prop\",\"model\":\"prop_bench_01a\",\"n\":0,\"e\":7,"
+            + "\"heading_deg\":10,\"behavior\":\"static\"}";
+        var text = BenchSample(string.Join(",", ped, vehicle, prop));
+        Check(BenchRequest.TryParse(text, out var request, out string trial, out string error), $"valid request: {error}");
+        Check(trial == "trial-01.cell_A" && request.Trial == trial && request.Controlled && request.Origin.Z == null, "bench identity and origin");
+        Near(request.Origin.X, 195, "bench origin x");
+        Near(request.Origin.Y, -933, "bench origin y");
+        Near(request.Origin.HeadingDeg, 37, "bench origin heading");
+        Near(request.ClearRadiusM, 60, "bench clear radius");
+        Check(request.Actors.Length == 3 && request.Actors[2].Kind == "prop", "bench actor kinds");
+        var person = request.Actors[0];
+        Near(person.Offset.North, 10.5, "bench actor north");
+        Near(person.Offset.East, -4, "bench actor east");
+        Near(person.HeadingDeg, 50, "bench actor heading wraps");
+        Check(person.Moves && person.Route.Length == 2 && person.Route[1].North == 33 && person.Route[0].East == 22,
+            "bench route offsets are ordered N/E");
+        Check(person.Components.Length == 2 && person.Components[0].Id == 3 && person.Components[0].Drawable == 1
+            && person.Components[0].Texture == 2, "bench ped component triplets");
+        Check(request.Actors[1].Color == (27, 27) && request.Actors[1].Moves, "bench vehicle colors and wander");
+        string live = BenchSample("").Replace("\"controlled\"", "\"live\"").Replace("\"z\":null", "\"z\":31.5")
+            .Replace("\"clear_radius_m\":60", "\"clear_radius_m\":0");
+        Check(BenchRequest.TryParse(live, out request, out _, out _) && !request.Controlled && request.Origin.Z == 31.5
+            && request.ClearRadiusM == 0 && request.Actors.Length == 0, "live bench with known height and no actors");
+
+        void Reject(string json, string why, string parsedTrial = "trial-01.cell_A")
+        {
+            Check(!BenchRequest.TryParse(json, out var refused, out string gotTrial, out string reason) && refused == null
+                && gotTrial == parsedTrial && reason.Contains(why), $"bench refuses {why}: {reason}");
+        }
+        Reject("{", "expected a key", parsedTrial: null);
+        Reject(text.Replace("trial-01.cell_A", "../escape"), "[A-Za-z0-9_.-]+", "../escape");
+        Reject(text.Replace("trial-01.cell_A", ".."), "safe Windows directory", "..");
+        Reject(text.Replace("trial-01.cell_A", "NUL.data"), "safe Windows directory", "NUL.data");
+        Reject(text.Replace("\"ambient\":\"controlled\"", "\"ambient\":\"synthetic\""), "ambient");
+        Reject(text.Replace("\"clear_radius_m\":60", "\"clear_radius_m\":500.1"), "0..500");
+        Reject(text.Replace("\"clear_radius_m\":60", "\"clear_radius_m\":-1"), "0..500");
+        Reject(text.Replace("\"x\":195", "\"x\":\"NaN\""), "origin.x");
+        Reject(text.Replace("\"y\":-933", "\"y\":1e99"), "origin.y");
+        Reject(text.Replace("\"z\":null", "\"z\":false"), "origin.z");
+        Reject(text.Replace("\"z\":null", "\"extra\":null"), "unknown key extra");
+        Reject(BenchSample(ped.Replace("\"kind\":\"ped\"", "\"kind\":\"tank\"")), "kind");
+        Reject(BenchSample(ped.Replace("\"behavior\":\"route\"", "\"behavior\":\"dance\"")), "behavior");
+        Reject(BenchSample(ped.Replace("\"behavior\":\"route\"", "\"behavior\":\"idle\"")), "route requires route behavior");
+        Reject(BenchSample(ped.Replace(",\"route\":[[11,22],[33,44]]", "")), "route is required");
+        Reject(BenchSample(ped.Replace("[[11,22],[33,44]]", "[]")), "1..64");
+        Reject(BenchSample(ped.Replace("[11,22]", "[11,false]")), "route[0].e");
+        Reject(BenchSample(ped.Replace("[11,22]", "[11,22,33]")), "must contain 2 values");
+        Reject(BenchSample(ped.Replace("[8,3,0]", "[3,3,0]")), "duplicate component slot");
+        Reject(BenchSample(ped.Replace("[8,3,0]", "[12,3,0]")), "component id");
+        Reject(BenchSample(ped.Replace("[8,3,0]", "[8,3,-1]")), "texture");
+        Reject(BenchSample(ped.Replace("\"components\"", "\"color\"")), "only allowed for vehicles");
+        Reject(BenchSample(vehicle.Replace("\"color\"", "\"components\"")), "only allowed for peds");
+        Reject(BenchSample(vehicle.Replace("[27,27]", "[27,256]")), "color secondary");
+        Reject(BenchSample(prop.Replace("\"static\"", "\"wander\"")), "props cannot move");
+        Reject(BenchSample(ped + "," + ped), "duplicate or reserved");
+        Reject(BenchSample(prop.Replace("\"bench\"", "\"pitch_link\"")), "duplicate or reserved");
+        var many = new string[BenchRequest.MaxActors + 1];
+        Array.Fill(many, prop);
+        Reject(BenchSample(string.Join(",", many)), "at most 32");
+    }
+
+    static void BenchPoseMapping()
+    {
+        const double homeZ = 30.125;
+        var home = new Origin { X = 195, Y = -933, HeadingDeg = 76.5, Z = homeZ };
+        var frame = new BenchFrame(home, homeZ);
+        var map = MapNed(14.5, -4.25, -20, home, homeZ);
+        var world = new Vec3(map.X, map.Y, map.Z);
+        var enu = frame.Position(world);
+        Near((enu - new Vec3(-4.25, 14.5, 20)).Length, 0, "GTA bench pose inverts PoseMapping");
+        var sitl = new NedFrame { Origin = new Vec3(home.X, home.Y, homeZ), HeadingDeg = home.HeadingDeg };
+        var ned = sitl.ToNed(world - sitl.Origin);
+        Near((enu - new Vec3(ned.Y, ned.X, -ned.Z)).Length, 0, "bench pose matches NED inverse");
+        var body = new QuadBody(new Airframe());
+        body.Place(world, sitl.GtaHeadingRad(Math.PI / 2));
+        body.Orientation(out double x, out double y, out double z, out double w);
+        BenchQuaternion level = frame.Orientation(new BenchQuaternion(x, y, z, w));
+        Near(Math.Abs(level.W), 1, "body yaw east is the identity ENU orientation");
+        body.R = Vec3.Rotate(body.R, body.F, 0.35);
+        body.U = Vec3.Rotate(body.U, body.F, 0.35);
+        body.F = Vec3.Rotate(body.F, body.R, -0.25);
+        body.U = Vec3.Rotate(body.U, body.R, -0.25);
+        body.Orientation(out x, out y, out z, out w);
+        BenchQuaternion tilted = frame.Orientation(new BenchQuaternion(x, y, z, w));
+        Axis(tilted, new Vec3(1, 0, 0), frame.Position(sitl.Origin + body.F), "bench +X forwards");
+        Axis(tilted, new Vec3(0, 1, 0), frame.Position(sitl.Origin - body.R), "bench +Y left");
+        Axis(tilted, new Vec3(0, 0, 1), frame.Position(sitl.Origin + body.U), "bench +Z up");
+
+        var camera = new NedPose { PitchDeg = -40, RollDeg = 22, YawDeg = 31, HfovDeg = 84 };
+        var cameraQ = frame.Orientation(BenchQuaternion.Camera(PoseMapping.Map(camera, home, homeZ, 1280, 720)));
+        const double Rad = Math.PI / 180;
+        double yaw = camera.YawDeg * Rad, pitch = camera.PitchDeg * Rad;
+        var forward = new Vec3(Math.Sin(yaw) * Math.Cos(pitch), Math.Cos(yaw) * Math.Cos(pitch), Math.Sin(pitch));
+        var left = Vec3.Rotate(new Vec3(-Math.Cos(yaw), Math.Sin(yaw), 0), forward, camera.RollDeg * Rad);
+        Axis(cameraQ, new Vec3(1, 0, 0), forward, "pitched camera optical axis");
+        Axis(cameraQ, new Vec3(0, 1, 0), left, "rolled camera image left axes");
+        Axis(cameraQ, new Vec3(0, 0, 1), Vec3.Cross(forward, left), "gimbal camera up axis");
+        var (min, max) = BenchFrame.Bounds(new Vec3(-1, -2, -3), new Vec3(4, 5, 6));
+        Near((min - new Vec3(-2, -4, -3)).Length, 0, "GTA model lower bounds in truth pose axes");
+        Near((max - new Vec3(5, 1, 6)).Length, 0, "GTA model upper bounds in truth pose axes");
+
+        void Axis(BenchQuaternion q, Vec3 input, Vec3 expected, string label) =>
+            Near((RotateByQuaternion(input, q.X, q.Y, q.Z, q.W) - expected).Length, 0, label);
+    }
+
+    static void BenchTruthLines()
+    {
+        Check(BenchTruth.Collision(true, 0, null, 0.7) == "ground", "inclusive ground cutoff");
+        Check(BenchTruth.Collision(true, 0, null, 0.699) == "map", "vertical map obstruction");
+        Check(BenchTruth.Collision(false, 1, "s_m_y_cop_01", 1) == "ped:s_m_y_cop_01", "ped contact is not ground");
+        Check(BenchTruth.Collision(false, 2, "blista", 1) == "vehicle:blista", "vehicle contact");
+        Check(BenchTruth.Collision(false, 3, "prop_bench_01a", 1) == "object:prop_bench_01a", "prop contact");
+        var utc = new DateTime(2026, 11, 23, 1, 2, 3, 456, DateTimeKind.Utc);
+        var original = CultureInfo.CurrentCulture;
+        // The headless runner uses invariant globalization; clone it with a non-JSON decimal separator.
+        var alternate = (CultureInfo)CultureInfo.InvariantCulture.Clone();
+        alternate.NumberFormat.NumberDecimalSeparator = ",";
+        CultureInfo.CurrentCulture = alternate;
+        try
+        {
+            using var clk = JsonDocument.Parse(BenchTruth.Clock(17.125, utc));
+            using var alive = JsonDocument.Parse(BenchTruth.Alive(utc));
+            using var hit = JsonDocument.Parse(BenchTruth.Contact(17.125, utc, "vehicle:model\"id", new Vec3(2.5, -1, 0.1), 3.5));
+            const string expectedStamp = "2026-11-23T01:02:03.4560000Z";
+            Check(clk.RootElement.GetProperty("wall_utc").GetString() == expectedStamp, "clock UTC ISO timestamp");
+            Check(alive.RootElement.GetProperty("wall_utc").GetString() == expectedStamp, "alive UTC ISO timestamp");
+            Check(hit.RootElement.GetProperty("wall_utc").GetString() == expectedStamp, "contact UTC ISO timestamp");
+            Near(clk.RootElement.GetProperty("sim_s").GetDouble(), 17.125, "clock invariant decimal");
+            Near(hit.RootElement.GetProperty("sim_s").GetDouble(), 17.125, "contact invariant time");
+            Near(hit.RootElement.GetProperty("position")[0].GetDouble(), 2.5, "contact invariant position");
+            Near(hit.RootElement.GetProperty("speed_in_mps").GetDouble(), 3.5, "contact speed");
+            Check(hit.RootElement.GetProperty("other_collision").GetString() == "vehicle:model\"id", "contact quotes model");
+            var frame = new BenchFrame(default, 2);
+            var row = BenchTruth.BeginPoses(new System.Text.StringBuilder(), 5.11);
+            BenchTruth.AppendPose(row, BenchTruth.DroneName, frame, new Vec3(2, 1, 5.5), new BenchQuaternion(0, 0, 0, 1));
+            BenchTruth.AppendPose(row, BenchTruth.CameraName, frame, new Vec3(2, 2, 5.5), new BenchQuaternion(0, 0, 0, 1));
+            BenchTruth.AppendPose(row, "quoted\"actor", frame, new Vec3(3, 2, 5), new BenchQuaternion(0, 0, 0, 1));
+            using var truth = JsonDocument.Parse(BenchTruth.FinishPoses(row));
+            var poses = truth.RootElement.GetProperty("poses");
+            var body = poses.GetProperty("horus_iris");
+            Check(body.GetArrayLength() == 7 && poses.GetProperty("pitch_link").GetArrayLength() == 7
+                && poses.GetProperty("quoted\"actor").GetArrayLength() == 7, "full truth poses with escaped names");
+            Near(body[2].GetDouble(), 3.5, "truth invariant position");
+            Near(body[5].GetDouble(), Math.Sqrt(0.5), "truth qz");
+            Near(body[6].GetDouble(), Math.Sqrt(0.5), "truth qw");
+        }
+        finally { CultureInfo.CurrentCulture = original; }
+    }
+
+    static void BenchRecordingCadence()
+    {
+        var cadence = new BenchCadence();
+        Check(cadence.WallDue(21) && !cadence.WallDue(21.999) && cadence.WallDue(22), "bench 1 Hz wall clock / alive");
+        Check(cadence.PoseDue(0) && !cadence.PoseDue(0) && !cadence.PoseDue(0.099) && cadence.PoseDue(0.1),
+            "bench pose cap: 10 Hz simulation time");
+        Check(cadence.PoseDue(20) && !cadence.PoseDue(20.01) && cadence.PoseDue(20.1), "bench does not burst after sim stall");
+        Check(cadence.WallDue(300) && !cadence.WallDue(300.9), "bench does not burst after wall stall");
+    }
+
+    static void BenchContactDedup()
+    {
+        var history = new BenchContactHistory();
+        var hit = new Contact { Position = new Vec3(3, 1, 0), Normal = new Vec3(0, 0, 1) };
+        Check(history.ShouldWrite(1, hit, 0.1) && !history.ShouldWrite(1.25, hit, 0.5), "suppress duplicate ground contact");
+        Check(history.ShouldWrite(1.33, hit, 1.2), "nearby soft contact must not hide hard landing");
+        var wall = hit; wall.Normal = new Vec3(0, 1, 0);
+        Check(history.ShouldWrite(1.5, wall, 0.8), "ground contact must not hide nearby wall");
+        wall.Entity = 34;
+        Check(history.ShouldWrite(1.55, wall, 0.8), "wall contact must not hide a different entity");
+        wall.Position.X += 1.25;
+        Check(history.ShouldWrite(1.55, wall, 0.8), "separate position preserves another contact");
+        Check(history.ShouldWrite(2.001, hit, 0.1), "expired contact does not suppress new contact");
+    }
+
+    static void BenchEvidenceFiles()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "horus-bench-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string path = Path.Combine(dir, "clock.jsonl");
+            using (var files = new BenchFiles(dir))
+            {
+                files.Clock.WriteLine("{\"sim_s\":1}");
+                using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
+                Check(reader.ReadToEnd() == "{\"sim_s\":1}\n", "bench files flush before close, without BOM or CRLF");
+                Check(File.Exists(Path.Combine(dir, "groundtruth.jsonl")) && File.Exists(Path.Combine(dir, "contacts.jsonl"))
+                    && File.Exists(Path.Combine(dir, "recorder_alive.jsonl")), "bench starts all evidence streams");
+            }
+            using (var files = new BenchFiles(dir))
+                Check(new FileInfo(path).Length == 0, "retry never appends to previous attempt evidence");
+            string progress = Path.Combine(dir, "progress.json");
+            BenchFiles.WriteJson(progress, "{\"state\":\"spawning\"}");
+            BenchFiles.WriteJson(progress, "{\"state\":\"ready\"}");
+            Check(File.ReadAllText(progress) == "{\"state\":\"ready\"}\n" && !File.Exists(progress + ".tmp"),
+                "bench progress replaces previous progress atomically");
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
     }
 
     static void SensorConfig()

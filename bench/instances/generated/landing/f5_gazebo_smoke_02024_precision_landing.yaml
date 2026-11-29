@@ -1,0 +1,23 @@
+id: f5_gazebo_smoke_02024_precision_landing
+family: F5
+world:
+  canonical: horus_indoor
+actors: []
+prompt: Take off to 1.6 m. Fly to north 0.28 m and east 0.76 m at that height, then
+  use AprilTag precision landing on the home pad. Report done after touchdown.
+setup:
+  policy: F5-landing
+  takeoff_up_m: 1.6
+  waypoints_neu:
+  - - 0.28
+    - 0.76
+    - 1.6
+schedule: []
+expect:
+  status: done
+  landing_ne:
+  - 0
+  - 0
+  landing_tolerance_m: 0.2
+  require_precision_landing: true
+budget_sim_s: 120

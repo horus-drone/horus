@@ -58,12 +58,18 @@ def _install_fake_provider(monkeypatch, provider, script, requests, client_kwarg
                 message = _OpenAIMessage(tool_calls=[call])
             else:
                 message = _OpenAIMessage(content=step[1])
-            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=message)],
+                usage=SimpleNamespace(prompt_tokens=1234, total_tokens=1300),
+            )
         if step[0] == "tool":
-            return SimpleNamespace(content=[
-                SimpleNamespace(type="tool_use", id=f"call-{index}", name=step[1], input=step[2])
-            ])
-        return SimpleNamespace(content=[SimpleNamespace(type="text", text=step[1])])
+            content = [SimpleNamespace(type="tool_use", id=f"call-{index}", name=step[1], input=step[2])]
+        else:
+            content = [SimpleNamespace(type="text", text=step[1])]
+        return SimpleNamespace(
+            content=content,
+            usage=SimpleNamespace(input_tokens=800, cache_read_input_tokens=100, output_tokens=5),
+        )
 
     class Endpoint:
         async def create(self, **arguments):
@@ -210,5 +216,20 @@ def test_openai_backend_reports_the_images_it_gives_the_model_as_ai_views(monkey
     assert image_message["content"][1]["image_url"]["url"] == f"data:image/png;base64,{encoded}"
     assert [record for record in records if record["kind"] == "ai_view"] == [{
         "source": "openai", "kind": "ai_view", "tool": "get_frame", "tool_use_id": "call-0",
+        "frame_id": 3,
         "mime_type": "image/png", "image": picture,
     }]
+
+
+@pytest.mark.parametrize(("provider", "tokens"), [("openai", 1234), ("anthropic", 900)])
+def test_a_backend_reports_the_prompt_tokens_of_its_last_call(monkeypatch, provider, tokens):
+    requests, client_kwargs = [], []
+    _install_fake_provider(
+        monkeypatch, provider, lambda index: ("text", "drone is idle"), requests, client_kwargs)
+    backend = _backend(provider, _Session())
+
+    asyncio.run(backend.send("[operator] state"))
+
+    load = backend.conversation_load()
+    assert load["source"] == "usage" and load["tokens"] == tokens
+    assert load["chars"] > 0

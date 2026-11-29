@@ -95,6 +95,28 @@ def _replace_once(text: str, old: str, new: str) -> str:
 # proximity timeout is 500 ms of sim time, and HORUS's 1.5 s telemetry age holds at low RTF.
 SENSOR_RATE_HZ = 5
 
+_CONTACT_PARAMS = re.compile(
+    r"\n      <experimental:params>\n(        <sensor [^\n]*name=\"horus_contact\"[^\n]*>"
+    r".*?</sensor>)\n      </experimental:params>", re.S,
+)
+
+
+def _move_contact_sensor(airframe: str, iris: str) -> tuple[str, str]:
+    """Copy the outdoor include's contact sensor directly into the procedural base link."""
+    matches = list(_CONTACT_PARAMS.finditer(airframe))
+    if len(matches) != 1:
+        raise ValueError(f"expected one outdoor contact sensor patch, found {len(matches)}")
+    match = matches[0]
+    sensor = match[1].replace(' element_id="base_link"', "").replace(' action="add"', "")
+    sensor = "\n".join(line[2:] for line in sensor.splitlines())
+    visual = "      <visual name='base_visual'>"
+    iris = _replace_once(iris, visual, sensor + "\n\n" + visual)
+    airframe = airframe[:match.start()] + airframe[match.end():]
+    airframe = _replace_once(
+        airframe, ' xmlns:experimental="http://sdformat.org/schemas/experimental"', "",
+    )
+    return airframe, iris
+
 
 def _sensor_rate(text: str, rate_hz: int) -> str:
     """Set ``<update_rate>`` of every ``<sensor>`` in ``text``; plugin/model rates are untouched."""
@@ -162,12 +184,15 @@ def main() -> int:
     iris = (UPSTREAM / "iris_with_standoffs" / "model.sdf").read_text(encoding="utf-8")
     iris = _boxify(iris, "base_collision",
                    _stl_points(UPSTREAM / "iris_with_standoffs" / "meshes" / "iris_collision.stl"))
+    airframe = (MODELS / "horus_iris_with_gimbal_outdoor" / "model.sdf").read_text(encoding="utf-8")
+    airframe, iris = _move_contact_sensor(airframe, iris)
     _write("horus_iris_standoffs_procedural", iris,
            "Iris with Standoffs with a box body collision (visuals reference model://iris_with_standoffs).",
            "Derived by sim/scripts/derive_procedural_airframe.py from ardupilot_gazebo's\n"
            "models/iris_with_standoffs/model.sdf (the RotorS/OpenRobotics 'Iris with Standoffs' model,\n"
            "published on Gazebo Fuel under CC0 1.0). Change: base_collision mesh replaced by its\n"
-           "mesh-bound box; the model name, links, joints and visuals are unchanged.\n")
+           "mesh-bound box and the HORUS contact sensor added to base_link; the model name,\n"
+           "links, joints and visuals are unchanged.\n")
 
     gimbal = (MODELS / "horus_gimbal_small_3d_outdoor" / "model.sdf").read_text(encoding="utf-8")
     meshes = UPSTREAM / "gimbal_small_3d" / "meshes"
@@ -181,7 +206,6 @@ def main() -> int:
            "Change: yaw/roll/pitch arm mesh collisions replaced by their mesh-bound boxes; camera\n"
            f"update rate {SENSOR_RATE_HZ} Hz (generated-world render budget).\n")
 
-    airframe = (MODELS / "horus_iris_with_gimbal_outdoor" / "model.sdf").read_text(encoding="utf-8")
     for old, new in (("model://iris_with_standoffs<", "model://horus_iris_standoffs_procedural<"),
                      ("model://horus_gimbal_small_3d_outdoor<", "model://horus_gimbal_small_3d_procedural<"),
                      ("model://horus_sensor_payload<", "model://horus_sensor_payload_procedural<")):

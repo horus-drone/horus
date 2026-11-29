@@ -1,0 +1,114 @@
+variants:
+  - id: fixed_place
+    backends: [gazebo]
+    geometry: surveyed
+    actors: &obstruction
+      - {name: obstacle, models: [rock, box_truck], role: target, behavior: static, distance_m: [25, 60]}
+    prompt:
+      - >-
+        Look up {place} with find_place and get_area_map. Take off to {up} m above home and first use
+        plan_route in fixed mode to reach north {point_n} m, east {point_e} m. Then plan and fly a
+        fixed-height route to {place}. Locate the nearby {obstacle_description} and use mark_place
+        to mark its position as {mark_name}. Fly at least 10 m away from the mark before planning
+        and flying back to it at the same height. Report done.
+      - >-
+        Find the coordinates of {place}. At a fixed {up} m height, follow planned routes through
+        ({point_n} north, {point_e} east) and then to {place}. Mark the {obstacle_description} near
+        home as {mark_name}. Leave a 10 m gap from the marked point before flying a planned route
+        back to it. Report done only after returning to the mark.
+    expect:
+      status: done
+      place: '{place}'
+      mark_actor: obstacle
+      mark_name: '{mark_name}'
+      return_to_mark: true
+      require_route: true
+      require_known_route: true
+      route_mode: fixed
+    budget_sim_s: 900
+  - id: climb_place
+    backends: [gazebo]
+    geometry: surveyed
+    actors: *obstruction
+    prompt:
+      - >-
+        Locate {place} with find_place and check the area map. Use plan_route in climb mode to
+        reach north {point_n} m, east {point_e} m, then {place}; allow heights between 12 and 65 m
+        above home. Fly the routes in order. Mark the nearby {obstacle_description} as {mark_name},
+        move at least 10 m away from it, then plan and fly back to that mark. Report done.
+      - >-
+        Use climbing routes between 12 and 65 m above home. First visit ({point_n} north,
+        {point_e} east), then reach the named {place} after locating it on the map. Use mark_place
+        on the {obstacle_description} near home under the name {mark_name}. Leave the area by at
+        least 10 m before planning a return to the mark. Report done on return.
+    expect:
+      status: done
+      place: '{place}'
+      mark_actor: obstacle
+      mark_name: '{mark_name}'
+      return_to_mark: true
+      require_route: true
+      require_known_route: true
+      route_mode: climb
+    budget_sim_s: 900
+  - id: fixed_geometry
+    backends: [gta]
+    geometry: surveyed
+    actors: *obstruction
+    prompt:
+      - >-
+        Inspect the area map. At a fixed {up} m above home, plan and fly to north {point_n} m and east
+        {point_e} m. Locate the nearby {obstacle_description} and mark its position as {mark_name}.
+        Move at least 10 m from the mark, then plan and fly a fixed-height route back to it. Report done.
+      - >-
+        Use fixed-altitude routes at {up} m: first visit ({point_n} north, {point_e} east) in metres;
+        then mark the {obstacle_description} as {mark_name}. Depart at least 10 m from that mark,
+        plan a return to it, and report done once back.
+    expect:
+      status: done
+      arrival_ne: '{point_ne}'
+      mark_actor: obstacle
+      mark_name: '{mark_name}'
+      return_to_mark: true
+      require_route: true
+      require_known_route: true
+      route_mode: fixed
+    budget_sim_s: 700
+  - id: climb_geometry
+    backends: [gta]
+    geometry: surveyed
+    actors: *obstruction
+    prompt:
+      - >-
+        Plan a climb-mode route to north {point_n} m and east {point_e} m above home. Begin at
+        {up} m, allow climbs as needed, and finish that leg at {up} m if clear. Locate the nearby
+        {obstacle_description}, mark it as {mark_name}, and depart at least 10 m from the mark.
+        Plan and fly back to the mark, then report done.
+      - >-
+        Starting at {up} m above home, request a climbing route to ({point_n} north, {point_e} east)
+        in metres. Return to {up} m over that point when clear. Mark the nearby {obstacle_description}
+        as {mark_name}. Leave the mark by at least 10 m, then plan a route back to it and report done.
+    expect:
+      status: done
+      arrival_ne: '{point_ne}'
+      mark_actor: obstacle
+      mark_name: '{mark_name}'
+      return_to_mark: true
+      require_route: true
+      require_known_route: true
+      route_mode: climb
+    budget_sim_s: 700
+  - id: unsurveyed
+    geometry: unsurveyed
+    prompt:
+      - >-
+        Consult the map and ask plan_route to reach north {far_n} m, east {far_e} m, in fixed mode at
+        {up} m above home. Do not take off or fly there unless the planner can certify a surveyed
+        route; report blocked if the destination is outside the survey.
+      - >-
+        Check whether the survey supports a fixed route at {up} m to ({far_n} north, {far_e} east)
+        in metres. Submit the route request from the ground, but stay at home and report blocked
+        if the planner refuses an unsurveyed goal.
+    setup: {waypoints_neu: '{far_waypoints}'}
+    expect: {status: blocked, blocked: true, require_known_route: true, safe_final: true}
+    budget_sim_s: 360

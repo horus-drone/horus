@@ -24,7 +24,9 @@ REGION_EVENT_KINDS = REGION_TRANSITION_KINDS | {
     "region_watch_paused", "region_watch_resumed", "region_watch_expired",
 }
 SCENE_EVENT_KINDS = REGION_EVENT_KINDS | {"object_detected"}
-EVENT_KINDS = EXECUTOR_EVENT_KINDS | SCENE_EVENT_KINDS
+# The Drone board publishes a camera handover (horus.mcp_server.lease): who may point the gimbal.
+BOARD_EVENT_KINDS = frozenset({"camera_lease"})
+EVENT_KINDS = EXECUTOR_EVENT_KINDS | SCENE_EVENT_KINDS | BOARD_EVENT_KINDS
 
 
 class EventBus:

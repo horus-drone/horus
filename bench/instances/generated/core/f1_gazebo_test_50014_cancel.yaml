@@ -1,0 +1,19 @@
+id: f1_gazebo_test_50014_cancel
+family: F1
+world:
+  kind: forest
+  stratum: chaotic
+  seed: 50014
+actors: []
+prompt: Take off to 30 m above home. Start a goto to north 72 m and east 16 m at the
+  same height. Cancel that task as soon as you receive its ID, without waiting for
+  arrival. Verify the cancellation, keep the drone stopped at that height for at least
+  2 seconds, and report done.
+setup: {}
+schedule: []
+expect:
+  status: done
+  stop_after: cancelled
+  hold_for_s: 2
+  max_stop_distance_m: 7
+budget_sim_s: 420

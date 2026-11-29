@@ -16,6 +16,7 @@ One base flight move executes at a time; `hold`, `land`, and `rth` preempt activ
 | `move` | `move(forward_m=0.0, right_m=0.0, up_m=0.0, ttl_s=None)` | Nose-relative displacement fixed when the task starts; heading stays unchanged. |
 | `turn` | `turn(heading_deg=None, by_deg=None, rate_deg_s=None, ttl_s=None)` | Hover and turn in place to absolute `heading_deg` (0 = north, clockwise) or by signed `by_deg` (up to `±360°`). |
 | `look` | `look(pitch_deg, yaw_deg=0.0)` | Point the stabilized gimbal (`pitch_deg` `-90..45`, `yaw_deg` `±160` default). Refused on fixed cameras or during precision landing. |
+| `set_camera_owner` | `set_camera_owner(owner, leg="")` | Commander and control apps only: hand `look` to `pilot` or `spotter` (`none` parks it; `main` only in the no-pilot mode) and name the leg. Another role's `look` is refused with the holder; `get_state.camera_lease` reports it. |
 | `hold` | `hold()` | Preempt queued work and hold position in `GUIDED` with zero velocity. |
 | `land` | `land()` | Preempt and land (uses AprilTag precision landing if within 3 m of home). |
 | `rth` | `rth()` | Preempt and return home with AprilTag precision landing. |
@@ -55,6 +56,7 @@ One base flight move executes at a time; `hold`, `land`, and `rth` preempt activ
 | `find_place` | `find_place(query, limit=5)` | Search named places, areas, and operator marks (`limit` 1–20), returning NED coordinates, distance, and bearing. |
 | `get_area_map` | `get_area_map(north_m, east_m, radius_m=100.0)` | Return clipped ways, walkable areas, obstacles, and `own_map` marks within `radius_m` (max `300` m). |
 | `mark_place` | `mark_place(name, north_m, east_m, note="")` | Save a persistent named NED mark (`marks.json` in the run directory). |
+| `plan_route` | `plan_route(north_m, east_m, mode="fixed", altitude_m=None, horizontal_margin_m=5.0, vertical_margin_m=5.0, max_altitude_m=150.0)` | Planner only: an obstacle-free route over the height map as waypoints to fly one `goto` each (`fixed` altitude, or `climb` over low obstacles). Flies nothing. |
 
 ## Tasks & events
 

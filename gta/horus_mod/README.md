@@ -396,6 +396,68 @@ python scripts/maps/build_gta_heights.py DEST_DIR         # -> data/maps/gta/hei
   ends the run as `stopped`. A finished run (`done`, or `error`) deletes its request.
   `gta_mods.sh` does not list the survey files, so reinstalling the mod keeps them.
 
+## Bench channel
+
+The GTA Test world exposes a local file channel for HORUS-Bench. No `[bench]` settings
+are required. In single-player, before starting SITL, atomically rename a complete
+request into `scripts/HorusGtaBench.request.json`:
+
+```json
+{
+  "trial": "f2-smoke.01",
+  "origin": {"x": 195, "y": -933, "heading_deg": 0, "z": null},
+  "ambient": "controlled",
+  "clear_radius_m": 75,
+  "actors": [
+    {
+      "name": "target", "kind": "ped", "model": "a_m_y_business_01",
+      "n": 30, "e": 12, "heading_deg": 90, "behavior": "route",
+      "route": [[30, 20], [36, 20]]
+    }
+  ]
+}
+```
+
+`trial` is a safe Windows directory name using letters, digits, `_`, `.` and `-`.
+Set `origin.z` to `null` to probe the home ground, or specify a GTA world height.
+Origin heading turns counter-clockwise from GTA `+Y`; actor heading is clockwise from
+that origin's north. Actor offsets and route pairs are `[north, east]` metres from home.
+Up to 32 uniquely named actors are allowed; `horus_iris` and `pitch_link` are reserved.
+
+| Kind | Optional appearance | Behaviors |
+| --- | --- | --- |
+| `ped` | `components`: `[[slot, drawable, texture], ...]` | `static` freezes, `idle` stands still, `wander` roams near spawn, `route` follows ordered GTA navmesh waypoints. |
+| `vehicle` | `color`: `[primary, secondary]` GTA paint indices | `static` freezes, `idle` parks, `wander` cruises around spawn, `route` follows ordered driving waypoints. Moving vehicles get a mission driver. |
+| `prop` | None | `static` or `idle` keeps the prop fixed. |
+
+Set `route` only for `route` behavior (1–64 waypoints). Movers wait for SITL before
+starting. GTA's own pathfinding controls them; choose reachable waypoints for the model
+and spot. `controlled` clears pedestrians and vehicles once within `clear_radius_m`
+(0–500 m; zero disables clearing) and suppresses new ambient population each frame.
+`live` leaves the game's population alone.
+
+Wait for matching `trial` and `state: "ready"` in `scripts/HorusGtaBench.progress.json`
+before launching SITL. Progress also reports `spawning`, `error` or `stopped`, an
+`error` reason or `null`, and per-actor `pending`, `spawned` or `failed:<reason>`.
+An origin request is refused while SITL is connected. After stopping SITL, remove the
+request and wait for `stopped` before submitting the next trial. Removal and mod abort
+delete the mission entities, stop density overrides and close the files; the mod
+restores its configured origin once the old SITL link is quiet.
+
+The mod flushes evidence under `scripts/HorusGtaBench/<trial>/` as it is recorded:
+
+- `groundtruth.jsonl`: `sim_s` and `poses` for `horus_iris`, `pitch_link` (the
+  gimbal camera) and each actor, capped at 10 Hz simulation time. Each pose is
+  `[east, north, up, qx, qy, qz, qw]` from home ground, with local `+X` forward.
+- `clock.jsonl` and `recorder_alive.jsonl`: 1 Hz wall-clock `wall_utc` timestamps
+  in ISO 8601 UTC, with `sim_s` on clock rows. The clock is zero until SITL starts.
+- `contacts.jsonl`: airframe hits with `sim_s`, `wall_utc`, `other_collision`,
+  ENU `position` and `speed_in_mps`. A map hit with an upward normal of at least
+  0.7 is `ground`, otherwise `map`. Entity hits are `ped:<model>`,
+  `vehicle:<model>` or `object:<model>` (model hashes for ambient entities).
+- `actors.json`: each actor's kind, model and local model bounds in the same
+  forward/left/up axes as the truth poses.
+
 ## Drone physics source: Los Santos FPV
 
 HorusGta flies a physical quad (see "Physics"). ArduPilot SITL runs its

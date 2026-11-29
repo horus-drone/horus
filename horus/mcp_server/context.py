@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import inspect
 import json
 import logging
@@ -11,14 +13,24 @@ from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from functools import update_wrapper
+from pathlib import Path
 from typing import Any, Mapping
 
-from horus.config import HorusConfig
+from horus.config import HorusConfig, MapSettings
 from horus.event_log import JsonlEventLog
 from horus.events import EventBus
 from horus.executor import HorusExecutor
 from horus.flight import FlightLink
 from horus.maps import create_map_provider
+from horus.maps.heights import HeightMap
+from horus.mcp_server.lease import CameraLease
+from horus.mcp_server.roles import (
+    RolePolicy,
+    agent_path,
+    caller_role,
+    counts_as_contact,
+    crew_role,
+)
 from horus.own_map import Marks
 
 _LOG = logging.getLogger(__name__)
@@ -81,23 +93,69 @@ def candidate_result(candidate: Any) -> dict[str, Any]:
     return data
 
 
-def _short_result(result: Any) -> Any:
+def _block_type(item: Any) -> str | None:
+    if type(item).__name__ == "Image":
+        return "image"
+    return item.get("type") if isinstance(item, Mapping) else getattr(item, "type", None)
+
+
+def _image_summary(item: Any) -> dict[str, str]:
+    mime = item.get("mimeType") if isinstance(item, Mapping) else getattr(item, "mimeType", None)
+    return {"type": "image", "mimeType": mime or "image/jpeg"}
+
+
+def _short_result(result: Any, full: bool) -> Any:
     """Summarize a tool result without ever copying image content into the log."""
+    if _block_type(result) == "image":
+        return _image_summary(result)
     if isinstance(result, (list, tuple)):
         summary = []
         for item in result:
-            if type(item).__name__ == "Image" or getattr(item, "type", None) == "image":
-                summary.append({"type": "image", "mimeType": getattr(item, "mimeType", "image/jpeg")})
-            elif isinstance(item, str):
-                summary.append({"type": "text", "text": item[:500]})
-            elif getattr(item, "type", None) == "text":
-                summary.append({"type": "text", "text": str(getattr(item, "text", ""))[:500]})
+            kind = _block_type(item)
+            if kind == "image":
+                summary.append(_image_summary(item))
+            elif kind == "text" or isinstance(item, str):
+                if isinstance(item, str):
+                    text = item
+                else:
+                    text = str(item.get("text", "") if isinstance(item, Mapping) else item.text)
+                summary.append({"type": "text", "text": text if full else text[:500]})
             else:
-                summary.append(str(item)[:200])
+                text = str(item)
+                summary.append(text if full else text[:200])
         return summary
     if isinstance(result, str):
-        return result[:500]
+        return result if full else result[:500]
     return plain(result)
+
+
+def _evidence_jpeg(item: Any) -> bytes | None:
+    if _block_type(item) != "image":
+        return None
+    if isinstance(item, Mapping):
+        data = item.get("data")
+    else:
+        data = item.data
+        if data is None and item.path is not None:
+            data = item.path.read_bytes()
+    if isinstance(data, str):
+        data = base64.b64decode(data, validate=True)
+    # The Drone board's camera tools return JPEG bytes, unchanged in the archive.
+    return data if isinstance(data, bytes) and data.startswith(b"\xff\xd8\xff") else None
+
+
+def _height_map(settings: MapSettings) -> tuple[HeightMap | None, str | None]:
+    """The configured height map, or ``None`` and why: the world has none, or its directory holds
+    no index yet (the survey has not been built). A malformed index stops the server."""
+    if settings.heights_path is None:
+        return None, "no height map for this world (map.heights_path is not set)"
+    directory = Path(settings.heights_path)
+    if not (directory / "index.json").is_file():
+        reason = (f"no height map for this world: {directory} has no index.json (survey the map and "
+                  "build it with scripts/maps/build_gta_heights.py)")
+        _LOG.warning("plan_route unavailable: %s", reason)
+        return None, reason
+    return HeightMap(directory), None
 
 
 class ToolContext:
@@ -123,6 +181,7 @@ class ToolContext:
         self.perception = perception
         self.perception_unavailable_reason = perception_unavailable_reason
         self.event_log = event_log
+        self._evidence_seq: int | None = None
         self.image_publisher = image_publisher
         self.event_bus = event_bus
         # The drone's own marks persist next to the run's event log (horus.own_map).
@@ -130,26 +189,37 @@ class ToolContext:
         self.maps = create_map_provider(
             config.map, (config.flight.global_origin_latitude_deg, config.flight.global_origin_longitude_deg)
         )
+        # The height map plan_route searches (map.heights_path); None with the reason when absent.
+        self.heights, self.heights_unavailable_reason = _height_map(config.map)
+        # Who may point the gimbal: one owner at a time, handed over by the commander
+        # (horus.mcp_server.lease).
+        self.camera_lease = CameraLease()
+
+    @property
+    def policy(self) -> RolePolicy:
+        """The board's authority and configured roles (server.create_application sets it)."""
+        return getattr(self.mcp, "policy", RolePolicy())
 
     def tool(self, function: Callable[..., Any], **options: Any) -> None:
         """Register ``function(ctx, **arguments)`` as an event-logged MCP tool.
 
         ``options`` go to ``mcp.tool()``. A call with ``passive=True`` (read-only GUI telemetry)
         is neither logged nor counted as supervisory-link contact, so a display polling state can
-        never keep link-loss RTH from firing; every other call counts at its start and end.
+        never keep link-loss RTH from firing; every other call counts at its start and end. A
+        crew member's call (``horus.mcp_server.roles``) is logged with its ``role``.
         """
         if inspect.iscoroutinefunction(function):
             async def call(*args: Any, **kwargs: Any) -> Any:
                 if kwargs.get("passive") is True:
                     return await function(self, *args, **kwargs)
-                with self._supervised(function.__name__, args, kwargs) as outcome:
+                with self._supervised(function.__name__, args, kwargs, caller_role(self.mcp)) as outcome:
                     outcome["result"] = await function(self, *args, **kwargs)
                 return outcome["result"]
         else:
             def call(*args: Any, **kwargs: Any) -> Any:
                 if kwargs.get("passive") is True:
                     return function(self, *args, **kwargs)
-                with self._supervised(function.__name__, args, kwargs) as outcome:
+                with self._supervised(function.__name__, args, kwargs, caller_role(self.mcp)) as outcome:
                     outcome["result"] = function(self, *args, **kwargs)
                 return outcome["result"]
 
@@ -165,43 +235,98 @@ class ToolContext:
         self.mcp.tool(**options)(call)
 
     @contextmanager
-    def _supervised(self, name: str, args: Any, kwargs: Any) -> Iterator[dict[str, Any]]:
-        self.executor.note_supervisor_contact()
+    def _supervised(self, name: str, args: Any, kwargs: Any, role: str | None) -> Iterator[dict[str, Any]]:
+        # A helper's calls (design document, "Crew command chain") are not AI contact: only the
+        # main token and a member's own calls keep the link-loss failsafe off.
+        contact = counts_as_contact(role)
+        if contact:
+            self.executor.note_supervisor_contact()
         started_at = datetime.now(timezone.utc).isoformat()
         started = time.monotonic()
         outcome: dict[str, Any] = {"result": None}
         try:
             yield outcome
         except Exception as exc:
-            self._log_tool_event(name, args, kwargs, started_at, started, None, exc)
+            self._log_tool_event(name, args, kwargs, started_at, started, None, exc, role)
             raise
         else:
-            self._log_tool_event(name, args, kwargs, started_at, started, outcome["result"], None)
+            self._log_tool_event(name, args, kwargs, started_at, started, outcome["result"], None, role)
         finally:
-            self.executor.note_supervisor_contact()
+            if contact:
+                self.executor.note_supervisor_contact()
+
+    def log_refused_call(self, role: str | None, name: str, arguments: Any, error: Exception) -> None:
+        """Record a call its role may not make (``RoleGatedMCP.on_refused``). It reached no tool
+        and is not supervisory-link contact."""
+        self._log_tool_event(name, (), arguments, datetime.now(timezone.utc).isoformat(), time.monotonic(),
+                             None, error, role)
 
     def _log_tool_event(
         self, name: str, args: Any, kwargs: Any, started_at: str, started: float, result: Any,
-        error: Exception | None,
+        error: Exception | None, role: str | None,
     ) -> None:
-        if self.event_log is None:
+        log = self.event_log
+        if log is None:
             return
+        full = self.config.server.evidence_log
         event: dict[str, Any] = {
             "timestamp": started_at,
+            "monotonic_s": started,
             "tool": name,
             "args": {"positional": args, "named": kwargs},
             "result": (
-                _short_result(result)
+                _short_result(result, full)
                 if error is None
                 else {"error_type": type(error).__name__, "error": str(error)[:500]}
             ),
             "latency_ms": (time.monotonic() - started) * 1000.0,
             "state_snapshot": self._state_snapshot(),
         }
+        # Main-token records keep their old shape; a crew member's or helper's say whose they are.
+        member = crew_role(role)
+        if member is not None:
+            event["role"] = member
+            path = agent_path(role)
+            if path is not None:
+                event["agent"] = path
+        if full and error is None:
+            images = self._archive_images(log.path.parent, name, result)
+            if images:
+                event["evidence_images"] = images
         try:
-            self.event_log.append(event)
+            log.append(event)
         except Exception:
             _LOG.exception("Failed to append HORUS MCP event")
+
+    def _archive_images(self, directory: Path, tool: str, result: Any) -> list[str]:
+        paths: list[str] = []
+        if isinstance(result, (list, tuple)):
+            items = result
+        elif _block_type(result) == "image":
+            items = (result,)
+        else:
+            return paths
+        frames = directory / "frames"
+        for item in items:
+            try:
+                data = _evidence_jpeg(item)
+                if data is None:
+                    continue
+                if self._evidence_seq is None:
+                    frames.mkdir(exist_ok=True, parents=True)
+                    self._evidence_seq = max(
+                        (int(prefix) for path in frames.glob("*.jpg")
+                         if (prefix := path.stem.partition("_")[0]).isascii() and prefix.isdecimal()),
+                        default=0,
+                    )
+                self._evidence_seq += 1
+                path = frames / f"{self._evidence_seq:06d}_{tool}.jpg"
+                with path.open("xb") as stream:
+                    stream.write(data)
+                paths.append(path.relative_to(directory).as_posix())
+            except (OSError, binascii.Error):
+                _LOG.exception("Failed to archive HORUS MCP evidence image for %s", tool)
+        return paths
 
     def _state_snapshot(self) -> dict[str, Any]:
         try:

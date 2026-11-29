@@ -26,6 +26,7 @@ usage() {
   printf '%s\n' 'Default: visible laptop GUI with simulation and perception on Koko.'
   printf '%s\n' 'Missions go through the HORUS control app, a page served by horus-commander-serve at HORUS_COMMANDER_URL (default http://127.0.0.1:8765; set e.g. HORUS_COMMANDER_URL=http://127.0.0.1:8766 when that port is taken).'
   printf '%s\n' '--terminal opens the horus terminal instead of the control app; never both, each has its own AI pilot.'
+  printf '%s\n' 'With the control app the AI pilot has a crew: its planner (ask_planner), pilot (ask_pilot), spotter (ask_spotter) and safety officer (ask_safety_officer), each with its own drone board role token (HORUS_MCP_PLANNER_TOKEN, HORUS_MCP_PILOT_TOKEN, HORUS_MCP_SPOTTER_TOKEN, HORUS_MCP_SAFETY_OFFICER_TOKEN) passed to the drone board start and the AI pilot service. In this mode the demo always runs the four roles, generating every token it finds unset or empty, so unsetting HORUS_MCP_PILOT_TOKEN does not opt out of its pilot; the pilot is the only AI flight writer and the commander asks it. The no-pilot mode (the main token flies) takes a by-hand drone board and AI pilot start with no pilot token. The horus terminal has no crew and gets no crew tokens.'
   printf '%s\n' '--phone also publishes the control app on your tailnet (scripts/phone_serve.sh) with its own phone token and prints the phone address; needs HTTPS certificates enabled for the tailnet.'
   printf '%s\n' '--procedural starts a generated outdoor world instead of the indoor demo; in remote mode it is generated here and synced to the remote.'
 }
@@ -191,11 +192,36 @@ if [[ -z "${HORUS_MCP_TOKEN:-}" ]]; then
   HORUS_MCP_TOKEN="$("${host_python}" -c 'import secrets; print(secrets.token_urlsafe(32))')"
 fi
 export HORUS_MCP_TOKEN
+# The crew's members ask the drone board with their own role tokens (planner: maps and routes;
+# pilot: the flight tools; spotter: the camera; safety officer: reads only). The drone board and
+# the AI pilot service both get each one. The control-app demo always has all four: each is
+# generated below when unset or empty, so leaving HORUS_MCP_PILOT_TOKEN unset does not turn the
+# demo's pilot off. A pilot token makes the pilot the only AI flight writer and the commander asks
+# it. The no-pilot mode (the main token flies) is a by-hand drone board and AI pilot start with no
+# pilot token; --terminal unsets all four because its AI has no crew.
+crew_token_vars=(
+  HORUS_MCP_PLANNER_TOKEN HORUS_MCP_PILOT_TOKEN
+  HORUS_MCP_SPOTTER_TOKEN HORUS_MCP_SAFETY_OFFICER_TOKEN
+)
+if (( terminal_mode == 1 )); then
+  # The terminal has no crew. A stale pilot token would leave its AI with no flight tool at all
+  # (the pilot is the only flight writer when one is configured), so the board must not get one.
+  unset HORUS_MCP_PLANNER_TOKEN HORUS_MCP_PILOT_TOKEN \
+    HORUS_MCP_SPOTTER_TOKEN HORUS_MCP_SAFETY_OFFICER_TOKEN
+  crew_token_vars=()
+fi
 if (( terminal_mode == 0 )); then
   if [[ -z "${HORUS_COMMANDER_TOKEN:-}" ]]; then
     HORUS_COMMANDER_TOKEN="$("${host_python}" -c 'import secrets; print(secrets.token_urlsafe(32))')"
   fi
   export HORUS_COMMANDER_TOKEN
+  for crew_token_var in "${crew_token_vars[@]}"; do
+    if [[ -z "${!crew_token_var:-}" ]]; then
+      printf -v "${crew_token_var}" '%s' \
+        "$("${host_python}" -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    fi
+    export "${crew_token_var}"
+  done
   if (( phone_mode == 1 )) && [[ -z "${HORUS_COMMANDER_PHONE_TOKEN:-}" ]]; then
     HORUS_COMMANDER_PHONE_TOKEN="$("${host_python}" -c 'import secrets; print(secrets.token_urlsafe(32))')"
   fi
@@ -388,6 +414,11 @@ else
   fi
   "${SIM_DIR}/run.sh" "${run_args[@]}"
   mcp_env_args=(--env "HORUS_MCP_TOKEN=${HORUS_MCP_TOKEN}")
+  for crew_token_var in "${crew_token_vars[@]}"; do
+    if [[ -n "${!crew_token_var:-}" ]]; then
+      mcp_env_args+=(--env "${crew_token_var}=${!crew_token_var}")
+    fi
+  done
   if [[ -n "${mcp_config:-}" ]]; then
     mcp_env_args+=(--env "HORUS_CONFIG=${mcp_config}")
   fi

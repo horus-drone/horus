@@ -57,6 +57,8 @@ def _is_sensitive_key(key: str) -> bool:
 
 def _is_image_key(key: str) -> bool:
     normalized = _normalized_key(key)
+    if normalized == "evidence_images":
+        return False  # References to separate evidence files, not embedded image bytes.
     return (
         "image" in normalized
         or "jpeg" in normalized

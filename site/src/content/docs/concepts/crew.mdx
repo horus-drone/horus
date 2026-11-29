@@ -1,0 +1,98 @@
+---
+title: Crew
+description: The planner, pilot, spotter and safety officer under the commander, their helpers, and the Drone board role tokens that scope each one.
+---
+
+The **Crew** adds four members under the commander, each a separate mission-long chat with the
+commander's provider and model (unless `commander.crew.<role>_model` overrides it) and its own Drone
+board role token and prompt: the **planner** (`ask_planner`), the **pilot** (`ask_pilot`), the
+**spotter** (`ask_spotter`) and the **safety officer** (`ask_safety_officer`). Only the commander
+talks to the operator; a member is woken only by an ask (or by its own helpers) and never runs a
+polling loop. `planner_timeout_s` (180 s), `pilot_timeout_s` (150 s), `spotter_timeout_s` (90 s) and
+`safety_officer_timeout_s` (60 s) bound one question each and must stay below
+`commander.timeout_s`; a mission reset ends their chats and an operator emergency interrupts them.
+
+**One AI flight writer.** With `HORUS_MCP_PILOT_TOKEN` set and given to the Drone board, the pilot is
+the only role with the flight tools — `take_off`, `goto`, `move`, `turn`, `look`, `hold`, `rth`,
+`land` — and `cancel`; the Drone board removes them from the commander's tool list and refuses each
+call. The commander decides what should happen, asks the pilot for one leg per question and verifies
+the flight with its own reads rather than with the model's words: the pilot answers `{"summary",
+"state": "flying|arrived|held|idle|landed|refused", "tasks": [{"task_id", "tool", "status"}],
+"next"}`, and a task still running when the question's time ends finishes on its own and the drone
+then holds. With no pilot token the main token keeps the flight tools, as before: that is the
+explicit no-pilot mode for by-hand MCP clients (Control app, Claude Code, Codex) that must fly, and
+nothing is inferred from a failed or missing pilot process.
+
+**One camera owner.** Pointing the gimbal (`look`) belongs to one role at a time, held by a lease on
+the Drone board: `set_camera_owner(owner, leg)` hands it to `pilot` or `spotter` (or `none`; `main`
+only in no-pilot mode), and the commander hands it over per leg — pilot in transit, spotter while
+searching — with the leg named. Another role's `look` is refused with the holder and leg;
+`get_state` reports `camera_lease`, and every handover shows in the feed as a **Camera** entry.
+Precision landing and an operator emergency outrank every AI owner, and no helper ever gets `look`
+or `set_camera_owner`. The pilot may point the camera while it holds the lease; the spotter reads
+frames and candidates and may set vocabulary and region watches, which are shared sensor state.
+
+The **spotter** reports observations (`{"summary", "observations": [{"text", "candidate_id", ...}],
+"hazards", "camera"}`) and the **safety officer** advises with `{"summary", "verdict":
+"clear|caution|stop", "hazards": [{"text", "severity", "evidence"}], "advice"}`. The safety officer
+has read tools only — no flight, camera, writing, `cancel` or operator tool — so it cannot move the
+drone, undo an emergency or lift the operator's lock; its verdict is advice the commander passes on,
+and it is asked when a leg ends and when an alarm arrives, never on a timer.
+
+A crew member can also grow **helpers** while its job is too big (design document, "Crew command
+chain" and "Dynamic crew command chain"). A member calls `delegate(parts)`, a list of independent
+parts in plain words; one helper runs each part in parallel and the answers come back to that
+member, one entry per part (an answer or an error). A helper answers only its parent and, when
+`commander.crew.depth` is 2 (the default), one below the maximum may call `delegate` again for its
+own part; a helper at the maximum depth has no `delegate`. The path reads as the chain:
+`planner/1` and `planner/1/2`. A helper sees only its parent's Drone board role tools that read
+(one explicit allowlist, `HELPER_ALLOWED` in `horus/mcp_server/roles.py`; the planner's helpers:
+`get_state`, `get_map`, `find_place`, `get_area_map`, `plan_route`, never `mark_place`), so no
+flight, camera-pointing, writing or `cancel` tool ever reaches one, whatever its parent's role. The
+pilot's helpers get its reads (`get_state`, `get_map`, `get_task_status`, `wait_for_task` and the
+camera reads) and never `take_off`, `goto`, `look` or `cancel`; the spotter's never `look`, `point`
+or the region writes; the safety officer's only its reads. A helper's session ends with the
+delegate call that created it, and its children end with it. A `delegate` is accepted only while
+its parent has an active ask or helper turn; a late member-endpoint request starts no helper. The
+Drone board tells helpers apart by
+a token derived recursively from the member's role token (no start-script change); a helper that may
+delegate gets its own crew endpoint with a random token for that session, and a reused slot's old
+token is refused. `depth` is 2 by default and `depth: 1` keeps the old one-level chain.
+
+A load watch in the Crew measures every member and helper every `commander.crew.load_check_s`
+(10 s): questions waiting behind it, its running turn against its time limit, and how full its chat
+is (the prompt tokens a backend reports, else characters ÷ 4, against `context_budget_tokens`,
+200000). Over `load_notice_ratio` (0.75) it publishes a `crew_load` feed entry with
+`agent_depth`/`can_delegate`; the model decides whether to call `delegate(parts)`, the host never
+splits a job. One Claude Code notice arrives inside a running turn; an omp or API notice waits for
+the agent's next question; a helper at the maximum depth is told to answer early with what it has.
+An idle agent is never started by a notice. `max_helpers` (3) bounds the helpers alive under one
+parent, `max_agents` (8) the live agent sessions across the whole tree (commander, four members and
+every helper, including ones still opening), and `helper_timeout_s` (120 s) each helper, always
+inside its parent's remaining question time: a delegate reserves its slots before opening, opens
+the sessions in parallel and sets their limit once they are open, so a real Claude Code or omp
+start-up is paid once and charged to the helpers. Helpers' Drone board calls are not AI contact
+(members' still are), and an operator emergency or a mission reset cancels every member and helper
+at once.
+
+`scripts/demo.sh` generates `HORUS_MCP_PLANNER_TOKEN`, `HORUS_MCP_PILOT_TOKEN`,
+`HORUS_MCP_SPOTTER_TOKEN` and `HORUS_MCP_SAFETY_OFFICER_TOKEN` when unset and passes the same values
+to the Drone board and the AI pilot. In control-app mode the demo always runs all four, filling
+every token it finds unset or empty, so unsetting `HORUS_MCP_PILOT_TOKEN` does not switch the demo
+to the no-pilot mode. That mode takes a by-hand Drone board and AI pilot start with no pilot token;
+`--terminal` starts the terminal instead, with no crew and no crew tokens. For a by-hand start,
+generate each **before starting either process** and give both the same environment value:
+`export HORUS_MCP_PLANNER_TOKEN=$(openssl rand -hex 24)` (and the other three). Setting only some
+tokens gives a crew of only those members; with no pilot token the commander flies (the no-pilot
+mode). For `scripts/koko/start_mcp.sh`, send the main token and then the crew tokens as five stdin
+lines in the order main, planner, pilot, spotter, safety officer (empty lines for absent members).
+The standalone AI pilot never invents a token for an already-running Drone board: it announces the
+members whose tokens are set and who flies. The Drone board enforces each role's scope: the planner
+has `get_state`, `get_map`, `find_place`, `get_area_map`, `mark_place`, `plan_route`; the pilot the
+eight flight tools, `cancel` and the state, camera, task and event reads; the spotter `look` (under
+the camera lease), the camera and detection reads and the perception writes `point`,
+`set_vocabulary`, `watch_region`, `remove_region_watch`; the safety officer reads only. The main
+token cannot call `plan_route`, and with a pilot it has no flight tool and no `cancel`. Tokens must
+differ and must never be logged; helper tokens are derived from the role tokens, never set.
+
+A by-hand client flies with the main token only in the **no-pilot mode**: do not set `HORUS_MCP_PILOT_TOKEN` for the Drone board (and the AI pilot service) of this run. With a pilot configured the main token has no flight tool and no `cancel` — a hand-flown client then asks the pilot through the AI pilot service instead.

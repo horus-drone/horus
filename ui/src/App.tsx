@@ -22,6 +22,7 @@ import { SystemLogsView } from "./components/SystemLogsView";
 import { TacticalMap } from "./components/TacticalMap";
 import { VisualStage } from "./components/VisualStage";
 import { WorldsView } from "./components/WorldsView";
+import { crewMember, eventHeading, eventText, shortTool } from "./feed";
 import { Button, StopSessionButton } from "./components/common/Button";
 import { CapabilityRequirements } from "./components/common/CapabilityRequirements";
 import { StatusBanner } from "./components/common/StatusBanner";
@@ -961,16 +962,19 @@ export function App() {
                             <div key={ev.id} className="px-4 py-3 text-[14px]">
                               <div
                                 className={`mb-1 font-mono text-[11.5px] uppercase tracking-wide ${
-                                  ev.kind === "emergency" ? "text-danger" : "text-muted"
+                                  ev.kind === "emergency" || ev.kind === "crew_error"
+                                    ? "text-danger"
+                                    : crewMember(ev)
+                                      ? "text-crew"
+                                      : "text-muted"
                                 }`}
                               >
-                                #{ev.id} · {ev.kind}
-                                {ev.tool ? ` · ${ev.tool}` : ""}
+                                #{ev.id} · {eventHeading(ev)}
                               </div>
                               {ev.kind === "tool_use" || ev.kind === "tool_result" ? (
                                 <details>
                                   <summary className="cursor-pointer font-medium text-secondary">
-                                    {String(ev.summary || ev.tool || ev.kind)}
+                                    {String(ev.summary || shortTool(ev.tool) || ev.kind)}
                                   </summary>
                                   <pre className="mt-2 overflow-x-auto font-mono text-[12px] text-muted">
                                     {JSON.stringify(ev, null, 2)}
@@ -978,7 +982,7 @@ export function App() {
                                 </details>
                               ) : (
                                 <span className="leading-relaxed text-primary">
-                                  {String(ev.text || ev.summary || ev.error || ev.action || ev.target_label || "")}
+                                  {eventText(ev)}
                                 </span>
                               )}
                             </div>

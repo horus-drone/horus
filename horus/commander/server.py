@@ -13,7 +13,8 @@ import os
 import signal
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from uuid import uuid4
 
 from horus.commander.agent import HorusCommander
 from horus.commander.backends import redact_secret
+from horus.commander.crew import CREW_PATH, Crew
 from horus.commander.display import DisplayReader, DisplayUnavailable
 from horus.commander.intents import emergency_action, is_reset_command
 from horus.config import load_config
@@ -75,7 +77,10 @@ _AI_VIEW_CACHE = b"private, max-age=86400, immutable"
 class _EventHub:
     """Bounded replay history with independent wakeups for every SSE client."""
 
-    def __init__(self, history_size: int, *secrets: str):
+    def __init__(
+        self, history_size: int, *secrets: str,
+        secrets_provider: Callable[[], tuple[str, ...]] | None = None,
+    ):
         if history_size < 1:
             raise ValueError("history_size must be positive")
         self._history: deque[dict[str, Any]] = deque(maxlen=history_size)
@@ -83,6 +88,9 @@ class _EventHub:
         self._next_id = 0
         self._closed = False
         self._secrets = tuple(secret for secret in secrets if secret)
+        # Helper endpoint tokens are random per session incarnation; this provider keeps active
+        # and recently closed tokens out of records without pinning the list at service start.
+        self._secrets_provider = secrets_provider
         # Event ids restart at 1 with every service run; the stream sends this so a page that
         # reconnects with an old Last-Event-ID notices the restart and starts over from 0.
         self.run_id = uuid4().hex
@@ -100,7 +108,10 @@ class _EventHub:
         safe_event = _safe_value(dict(event))
         if not isinstance(safe_event, dict):
             safe_event = {"kind": "commander_event"}
-        for secret in self._secrets:
+        secrets = self._secrets
+        if self._secrets_provider is not None:
+            secrets = (*secrets, *self._secrets_provider())
+        for secret in secrets:
             safe_event = redact_secret(safe_event, secret)
         if not safe_event.get("time"):
             # Replayed history then shows when each event happened, not when a page loaded it.
@@ -145,7 +156,15 @@ class CommanderASGI:
         self._expected_authorizations = tuple(
             f"Bearer {secret}".encode("utf-8") for secret in (token, phone_token) if secret
         )
-        self.event_hub = _EventHub(history_size, token, phone_token or "")
+        # The commander's crew, when it has one: its loopback MCP endpoint (CREW_PATH) takes only
+        # the crew's own token, which no control app token can stand in for, and vice versa.
+        self.crew = getattr(commander, "crew", None)
+        self.event_hub = _EventHub(
+            history_size, token, phone_token or "",
+            secrets_provider=(
+                (lambda: self.crew.credentials) if self.crew is not None else None
+            ),
+        )
         self._workers: set[asyncio.Task[Any]] = set()
         # The map's tile index, fetched from the drone board once per version:
         # (version, JSON body, gzipped body). Tiles are not cached here: each is one passive call.
@@ -230,6 +249,10 @@ class CommanderASGI:
             return
 
         path = scope.get("path", "/")
+        endpoint = self.crew.endpoint(path) if self.crew is not None else None
+        if endpoint is not None:
+            await self._crew_endpoint(scope, receive, send, *endpoint)
+            return
         if path in _STATIC_FILES:
             await _send_static(scope, send, path)
             return
@@ -645,6 +668,14 @@ class CommanderASGI:
             return
         await _send_json(send, 200, payload, gzip_ok=gzip_ok)
 
+    async def _crew_endpoint(
+        self, scope: dict[str, Any], receive: Any, send: Any, role: str | None, app: Any
+    ) -> None:
+        """A crew MCP endpoint: the commander's, or one member's (which offers ``delegate``)."""
+        if not self.crew.authorized(_headers(scope).get(b"authorization", b""), role):
+            await _send_json(send, 401, {"error": "unauthorized"}, [(b"www-authenticate", b"Bearer")])
+            return
+        await app(scope, receive, send)
     # Operator-only HORUS Studio runtime management routes (never exposed as MCP tools).
     async def _read_json_object(self, receive: Any, send: Any, *, allow_empty: bool = False) -> dict[str, Any] | None:
         try:
@@ -882,13 +913,18 @@ class CommanderASGI:
         await _send_json(send, 200, res)
 
     async def _lifespan(self, receive: Any, send: Any) -> None:
-        while True:
-            message = await receive()
-            if message["type"] == "lifespan.startup":
-                await send({"type": "lifespan.startup.complete"})
-            elif message["type"] == "lifespan.shutdown":
-                await send({"type": "lifespan.shutdown.complete"})
-                return
+        # The crew endpoint's MCP session manager runs from start-up to shutdown.
+        async with AsyncExitStack() as running:
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    if self.crew is not None:
+                        await running.enter_async_context(self.crew.serving())
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    await running.aclose()
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
 
 
 def create_app(
@@ -1081,7 +1117,16 @@ def _port(value: str) -> int:
 
 def main(argv: list[str] | None = None) -> None:
     """Start the commander MCP session and its loopback HTTP/SSE service."""
-    parser = argparse.ArgumentParser(description="Run the authenticated HORUS commander service.")
+    parser = argparse.ArgumentParser(
+        description="Run the authenticated HORUS AI pilot service.",
+        epilog=(
+            "Crew: set HORUS_MCP_PLANNER_TOKEN, HORUS_MCP_PILOT_TOKEN, HORUS_MCP_SPOTTER_TOKEN and "
+            "HORUS_MCP_SAFETY_OFFICER_TOKEN to the same tokens as the Drone board to enable those "
+            "members; unset starts without them. With a pilot the commander keeps no flight tool "
+            "and asks the pilot; without one it flies (the no-pilot mode). scripts/demo.sh "
+            "generates and shares all four."
+        ),
+    )
     parser.add_argument("--config", help="HORUS YAML configuration path")
     parser.add_argument("--port", type=_port, default=DEFAULT_PORT)
     args = parser.parse_args(argv)
@@ -1095,6 +1140,16 @@ def main(argv: list[str] | None = None) -> None:
     if not mcp_token or not mcp_token.strip():
         parser.error(f"{token_env} must be set to the HORUS MCP bearer token")
     server_url = os.environ.get("HORUS_MCP_URL") or DEFAULT_MCP_URL
+    # The crew (optional): one member per drone board role token set, e.g. the planner with
+    # HORUS_MCP_PLANNER_TOKEN. Its endpoint is this service's own loopback port.
+    try:
+        crew = Crew.from_environment(
+            server_url, config.commander, f"http://{DEFAULT_HOST}:{args.port}{CREW_PATH}",
+            commander_token=mcp_token,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    commander = HorusCommander(server_url, mcp_token, config.commander, crew=crew)
     # The phone app's own token (optional); scripts/phone_serve.sh prints the phone address.
     phone_token = (os.environ.get("HORUS_COMMANDER_PHONE_TOKEN") or "").strip() or None
     configure_logging(
@@ -1102,7 +1157,6 @@ def main(argv: list[str] | None = None) -> None:
         extra_secrets=[command_token, mcp_token, phone_token],
     )
     install_unhandled_exception_hooks("horus.commander")
-    commander = HorusCommander(server_url, mcp_token, config.commander)
     # The control app's reads use their own session, never the AI pilot's.
     display = DisplayReader(server_url, mcp_token)
     app = create_app(commander, command_token, display=display, phone_token=phone_token)
@@ -1155,7 +1209,10 @@ def main(argv: list[str] | None = None) -> None:
         display_task = asyncio.create_task(display.run())
         server_task = asyncio.create_task(server.serve())
         announce_task = asyncio.create_task(
-            _announce_when_listening(server, args.port, command_token, phone=phone_token is not None)
+            _announce_when_listening(
+                server, args.port, command_token, phone=phone_token is not None,
+                crew=crew.roles if crew is not None else (),
+            )
         )
         try:
             done, _ = await asyncio.wait(
@@ -1190,12 +1247,27 @@ def control_app_url(port: int, token: str) -> str:
     return f"http://{DEFAULT_HOST}:{port}/#token={quote(token, safe='')}"
 
 
-async def _announce_when_listening(server: Any, port: int, token: str, *, phone: bool = False) -> None:
+async def _announce_when_listening(
+    server: Any, port: int, token: str, *, phone: bool = False, crew: tuple[str, ...] = ()
+) -> None:
     # Only once the socket is bound: a busy port must not print an address that is someone else's.
     # stdout only, for the terminal that started the service; never the event log or /events.
     while not server.started:
         await asyncio.sleep(0.05)
     print(f"HORUS control app: {control_app_url(port, token)}", flush=True)
+    print(
+        f"HORUS Crew: {', '.join(crew)}" if crew else
+        "HORUS Crew: none (set HORUS_MCP_PLANNER_TOKEN, HORUS_MCP_PILOT_TOKEN, "
+        "HORUS_MCP_SPOTTER_TOKEN and HORUS_MCP_SAFETY_OFFICER_TOKEN, the same as the Drone board, "
+        "to add a member)",
+        flush=True,
+    )
+    print(
+        "HORUS flight authority: pilot (the commander asks it; its own flight tools are refused)"
+        if "pilot" in crew else
+        "HORUS flight authority: commander (no HORUS_MCP_PILOT_TOKEN: the commander flies)",
+        flush=True,
+    )
     if phone:
         print(
             "HORUS phone app: phone token accepted; `scripts/phone_serve.sh start` publishes this "

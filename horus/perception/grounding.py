@@ -85,12 +85,12 @@ class GroundingPointer:
         description: str | Sequence[float] | None = None,
         *,
         box: Sequence[float] | None = None,
-        compensate: bool = True,
+        mode: str = "full",
     ) -> PointResult:
         """Resolve a description or box, revalidate an existing ID, or seed a new one."""
+        if mode not in ("full", "track_only", "none"):
+            raise ValueError("point mode must be full, track_only, or none")
         frames = self.buffer.frames_after(frame_id)
-        if not isinstance(compensate, bool):
-            raise ValueError("compensate must be a boolean")
         if box is not None and description is not None:
             raise ValueError("provide either description or box, not both")
         description_text = description if isinstance(description, str) else None
@@ -101,16 +101,17 @@ class GroundingPointer:
             grounded = self._ground_description(description_text, old_frame)
         else:
             grounded = GroundingBox(bbox=validate_box(box, old_frame.image), confidence=1.0, label="box")
-        result = self._resolve_existing_track(grounded, frames, compensate)
-        if result is not None:
-            return result
+        if mode != "none":
+            result = self._resolve_existing_track(grounded, frames, mode)
+            if result is not None:
+                return result
 
         def commit(placed_box: BBox | None, current_frame: Frame | None) -> PointResult:
             return self._seed_point(
-                placed_box, current_frame, grounded, description_text, old_frame, compensate
+                placed_box, current_frame, grounded, description_text, old_frame, mode
             )
 
-        if not compensate:
+        if mode != "full":
             with self._state_lock:
                 return commit(grounded.bbox, self.buffer.latest())
         try:
@@ -146,7 +147,7 @@ class GroundingPointer:
         )
 
     def _resolve_existing_track(
-        self, grounded: GroundingBox, frames: Sequence[Frame], compensate: bool
+        self, grounded: GroundingBox, frames: Sequence[Frame], mode: str
     ) -> PointResult | None:
         """A revalidated current track for the reference, tried by old-frame overlap, then
         appearance (when compensating), then the overlap chain through buffered frames."""
@@ -162,13 +163,15 @@ class GroundingPointer:
             )
             if result is not None:
                 return result
-        if not compensate and len(frames) > 1:
-            raise NoGroundingMatch(
-                f"old-frame reference {grounded.bbox!r} has no matching current track "
-                f"on frame {latest_frame.frame_id} with compensation disabled"
-            )
+        if mode == "track_only":
+            if len(frames) > 1:
+                raise NoGroundingMatch(
+                    f"old-frame reference {grounded.bbox!r} has no matching current track "
+                    f"on frame {latest_frame.frame_id} with compensation disabled"
+                )
+            return None
         reference = self.tracker.encode(old_frame.image, grounded.bbox)
-        if compensate and reference is not None:
+        if reference is not None:
             reidentified = self._fast_forward_reid(reference, latest_frame)
             if reidentified is not None:
                 candidate, score = reidentified
@@ -192,13 +195,13 @@ class GroundingPointer:
         grounded: GroundingBox,
         description: str | None,
         old_frame: Frame,
-        compensate: bool,
+        mode: str,
     ) -> PointResult:
-        """Bind the compensated box on the newest frame (under lock): reuse an overlapping,
+        """Bind the placed box on the newest frame (under lock): reuse an overlapping,
         revalidated track or seed a ``point`` track."""
         if current_frame is None:
             raise NoGroundingMatch("no current frame is available")
-        if not compensate and current_frame.frame_id != old_frame.frame_id:
+        if mode == "track_only" and current_frame.frame_id != old_frame.frame_id:
             raise NoGroundingMatch(
                 f"old-frame reference {grounded.bbox!r} has no matching current track "
                 f"on frame {current_frame.frame_id} with compensation disabled"

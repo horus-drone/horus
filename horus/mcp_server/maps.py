@@ -1,13 +1,16 @@
-"""Map tools: places and the local map around a point, from the configured provider (horus.maps)
-and the drone's own map (horus.own_map: your marks)."""
+"""Map tools: places and the local map around a point, from the configured provider (horus.maps),
+the drone's own map (horus.own_map: your marks) and routes over the height map (horus.maps.route)."""
 
 from __future__ import annotations
 
+import asyncio
 import math
 from typing import Any
 
 from horus.maps import Area, MapData, MemoryMap, Place, contains
 from horus.maps.model import simplify_loop
+from horus.maps.route import RouteError
+from horus.maps.route import plan_route as plan_height_route
 from horus.maps.tiles import LEVEL_SIZES_M
 from horus.mcp_server.context import ToolContext, to_json
 from horus.untrusted import quote_label
@@ -85,6 +88,52 @@ def get_area_map(ctx: ToolContext, north_m: float, east_m: float, radius_m: floa
         result.update({"provider": provider.name, "attribution": provider.attribution, **_layers(area, tolerance)})
     result["own_map"] = _own_map(ctx, centre, radius)
     return to_json(result)
+
+
+async def plan_route(
+    ctx: ToolContext, north_m: float, east_m: float, mode: str = "fixed", altitude_m: float | None = None,
+    horizontal_margin_m: float = 5.0, vertical_margin_m: float = 5.0, max_altitude_m: float = 150.0,
+) -> str:
+    """An obstacle-free route from the vehicle's position to the NED point, over the height map
+    (the top surface of buildings, terrain and trees every 5 m). It flies nothing: it returns
+    waypoints to fly one ``goto`` each, in order.
+
+    ``mode="fixed"``: the whole route at ``altitude_m`` (up_m, required), around everything taller.
+    ``mode="climb"``: over low obstacles and around tall ones, on 5 m layers from ``altitude_m``
+    (default: the vehicle's altitude) up to ``max_altitude_m``; it climbs in place before higher
+    cells and descends only after leaving them, ending at the goal on the lowest clear layer.
+    Every leg keeps every top within ``horizontal_margin_m`` of its track at least
+    ``vertical_margin_m`` below it, and never crosses unsurveyed cells; each leg is checked against
+    the height map before it is returned. Routes only go over obstacles, never under them.
+
+    Returns ``waypoints`` (``{north_m, east_m, up_m}``; the first is above or at the vehicle: climb
+    or descend there first), ``length_m`` from the vehicle, ``smallest_clearance_m`` and
+    ``height_map_version``; or only a ``reason`` when there is no route (start or goal blocked or
+    outside the surveyed area, no route within the start-goal box plus 300 m, no height map).
+    """
+    if ctx.heights is None:
+        return to_json({"reason": ctx.heights_unavailable_reason})
+    pose = ctx.flight.telemetry().pose
+    if pose is None:
+        return to_json({"reason": "the vehicle position is unknown (no local position from the autopilot yet)"})
+    try:
+        # A long search runs off the event loop, so emergencies and other calls never wait for it.
+        route = await asyncio.to_thread(
+            plan_height_route, ctx.heights, (pose.north_m, pose.east_m, pose.up_m), (float(north_m), float(east_m)),
+            mode=mode, altitude_m=altitude_m, max_altitude_m=max_altitude_m,
+            horizontal_margin_m=horizontal_margin_m, vertical_margin_m=vertical_margin_m,
+        )
+    except RouteError as exc:
+        return to_json({"reason": str(exc)})
+    return to_json({
+        "mode": mode,
+        "waypoints": [{"north_m": n, "east_m": e, "up_m": u} for n, e, u in route.waypoints],
+        "length_m": round(route.length_m, 1),
+        "smallest_clearance_m": round(route.smallest_clearance_m, 1),
+        "horizontal_margin_m": horizontal_margin_m,
+        "vertical_margin_m": vertical_margin_m,
+        "height_map_version": route.height_map_version,
+    })
 
 
 def get_map_index(ctx: ToolContext, known_version: str = "", passive: bool = False) -> str:
@@ -217,5 +266,5 @@ def _vehicle_position(ctx: ToolContext) -> tuple[float, float] | None:
 
 
 def register(mcp: Any, ctx: ToolContext) -> None:
-    for function in (find_place, get_area_map, mark_place, get_map_index, get_map_tile, get_live_map):
+    for function in (find_place, get_area_map, mark_place, plan_route, get_map_index, get_map_tile, get_live_map):
         ctx.tool(function)

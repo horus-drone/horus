@@ -14,7 +14,7 @@
   where simulations run (no window manager there). `gta_game.sh` and `sim/run.sh --gui` pick `:0.1`
   when it exists, else `:0`. Steam must run on `:0.1` for GTA to open there: `gta_game.sh start`
   launches it when none runs, and refuses one on the panel. Before launching it signs Steam in as
-  the account that owns GTA (`steam-account`) and turns off Steam's "Who's playing?" picker
+  the Steam account that owns GTA (kept outside git) and turns off Steam's "Who's playing?" picker
   (`config.vdf` `AlwaysShowUserChooser`). LightDM logs `sero` in by itself.
 - The panel is off by default (an autostart entry switches it off at login); Ctrl+Alt+] runs
   `~/.local/bin/screen-backlight-toggle`, which with two screens switches only the panel
