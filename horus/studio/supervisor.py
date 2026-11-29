@@ -8,16 +8,12 @@ from datetime import datetime, timezone
 import logging
 import os
 from pathlib import Path
-import secrets
 import shutil
-import socket
 import sys
-import time
 from typing import Any, Callable, Mapping
 from uuid import uuid4
 
 import httpx
-import yaml
 
 from horus.bootstrap import assets_ready, check_assets, ensure_assets
 from horus.logging import unwrap_exception
@@ -27,114 +23,20 @@ from horus.studio.capabilities import check_capabilities
 from horus.studio.link_shaper import LinkShaper
 from horus.studio.mcp_configs import generate_mcp_configs
 from horus.studio.preflight import list_serial_ports, run_preflight
-from horus.studio.proc import ManagedProcess, ProcessGroup
+from horus.studio.proc import ProcessGroup
 from horus.studio.settings import StudioSettings, StudioSettingsStore, test_ai_connection
-from horus.world.scenes import SCENE_NAMES, SCENE_SPECS
-from horus.world.sitl import probe_tcp_port, wait_for_tcp_port
+from horus.world.scenes import SCENE_SPECS
+from horus.worlds import (
+    WorldAdapter,
+    WorldAdapterRegistry,
+    WorldContext,
+    WorldHealth,
+    builtin_sim_config,
+    default_world_registry,
+)
+from horus.worlds.base import child_log_env
 
 logger = logging.getLogger(__name__)
-
-
-def _allocate_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _allocate_udp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
-
-
-def _child_log_env(base_env: Mapping[str, str]) -> dict[str, str]:
-    """Ensure child processes writing to `.log` files emit plain or JSON logs without ANSI escapes."""
-    env = dict(base_env)
-    fmt = env.get("HORUS_LOG_FORMAT", "").strip().lower()
-    if fmt != "json":
-        env["HORUS_LOG_FORMAT"] = "plain"
-    return env
-
-
-def _tail_log_lines(log_path: Path, max_lines: int = 15) -> str:
-    if not log_path.is_file():
-        return ""
-    try:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
-    return "\n".join(lines[-max_lines:]) if lines else ""
-
-
-def _wait_for_process_port(
-    proc: ManagedProcess,
-    host: str,
-    port: int,
-    timeout_s: float,
-    log_path: Path,
-    label: str,
-) -> None:
-    deadline = time.monotonic() + timeout_s
-    last_err: str | None = None
-    while True:
-        rc = proc.poll()
-        if rc is not None:
-            tail = _tail_log_lines(log_path)
-            detail = f"\n{tail}" if tail else ""
-            raise RuntimeError(f"{label} exited early with code {rc}.{detail}")
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            tail = _tail_log_lines(log_path)
-            err_note = f" (last probe error: {last_err})" if last_err else ""
-            detail = f"\n{tail}" if tail else ""
-            raise RuntimeError(f"{label} did not open {host}:{port} within {timeout_s:g}s{err_note}.{detail}")
-        ok, err = probe_tcp_port(host, port, timeout_s=min(0.4, remaining))
-        if ok:
-            return
-        last_err = err
-        time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
-
-
-def builtin_sim_config(
-    st: StudioSettings,
-    *,
-    scene: str,
-    mavlink_port: int,
-    gimbal_port: int,
-    camera_port: int,
-    mcp_port: int,
-    map_dir: Path,
-    yolo_path: str,
-    reid_path: str,
-) -> dict[str, Any]:
-    """The Drone board config of a Built-in 3D session; ``load_config`` must accept every key."""
-    return {
-        "flight": {"connection": f"tcp:127.0.0.1:{mavlink_port}"},
-        "gimbal": {"connection": f"udpin:127.0.0.1:{gimbal_port}"},
-        "executor": {
-            "speed_m_s": st.flight_speed_m_s if scene != "indoor_sar" else min(st.flight_speed_m_s, 2.0),
-            "vertical_speed_m_s": st.vertical_speed_m_s,
-            "turn_rate_deg_s": st.turn_rate_deg_s,
-            "arrival_tolerance_m": st.arrival_tolerance_m,
-            "command_ttl_s": st.command_ttl_s,
-            "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
-            "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
-        },
-        "perception": {
-            "enabled": True,
-            # Studio's switch is on/off; the board's modes are full, track_only and none.
-            "point_compensation": "full" if st.perception_point_compensation else "none",
-            "source": f"sim://127.0.0.1:{camera_port}",
-            "detector_model": yolo_path,
-            "embedding_model": reid_path,
-            "max_fps": st.camera_max_fps,
-            "open_vocab_hz": st.open_vocab_hz,
-            "render_width_px": st.perception_render_width_px,
-            "grounder_url": st.grounder_url or None,
-        },
-        "server": {"host": "127.0.0.1", "port": mcp_port, "auth_token_env": "HORUS_MCP_TOKEN"},
-        "map": {"provider": "gta", "data_path": str(map_dir)},
-    }
 
 
 @dataclass(slots=True)
@@ -151,7 +53,7 @@ class StudioState:
 
 
 class StudioSupervisor:
-    """Supervises at most one active HORUS session and hot-binds ``HorusCommander`` + ``DisplayReader``."""
+    """Supervises at most one active HORUS session and hot-binds `HorusCommander` + `DisplayReader`."""
 
     def __init__(
         self,
@@ -163,6 +65,7 @@ class StudioSupervisor:
         commander: Any = None,
         display: Any = None,
         session_opener: Callable[[str, str], Any] = open_session,
+        adapter_registry: WorldAdapterRegistry | None = None,
     ) -> None:
         self.settings_store = settings_store or StudioSettingsStore()
         self.link_shaper = link_shaper or LinkShaper()
@@ -171,13 +74,15 @@ class StudioSupervisor:
         self.commander = commander
         self.display = display
         self._session_opener = session_opener
+        self._adapters = adapter_registry or default_world_registry()
 
         self._lock = asyncio.Lock()
         self._procs = ProcessGroup()
         self._grounder_procs = ProcessGroup()
         self._grounder_url: str | None = None
         self._grounder_backend: str | None = None
-        self._external_sim_stop_cmd: list[str] | None = None
+        self._active_adapter: WorldAdapter | None = None
+        self._active_world_ctx: WorldContext | None = None
         self._state = StudioState()
         self._active_mcp_token: str | None = None
         self._last_start_params: dict[str, Any] | None = None
@@ -292,24 +197,35 @@ class StudioSupervisor:
             await self._stop_unlocked()
             mode = str(params.get("mode") or "builtin_sim").strip().lower()
             self._last_start_params = dict(params)
+            run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid4().hex[:6]}"
             self._state = StudioState(
                 lifecycle="starting",
                 mode=mode,
                 scene=str(params.get("scene") or "indoor_sar") if mode == "builtin_sim" else None,
                 target_label=f"Starting {mode}…",
-                run_id=f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid4().hex[:6]}",
+                run_id=run_id,
             )
             self._emit_status()
             try:
-                logger.info("Starting Studio session (%s, run_id=%s)", mode, self._state.run_id)
-                if mode == "builtin_sim":
-                    await self._start_builtin_sim(params)
-                elif mode == "real_drone":
-                    await self._start_real_drone(params)
-                elif mode in {"gazebo", "gta"}:
-                    await self._start_external_sim(mode, params)
-                else:
-                    raise ValueError(f"unsupported session mode {mode!r}")
+                logger.info("Starting Studio session (%s, run_id=%s)", mode, run_id)
+                adapter = self._adapters.create(mode)
+                ctx = WorldContext(
+                    run_id=run_id,
+                    run_dir=(self.runs_root / "studio" / run_id).resolve(),
+                    procs=self._procs,
+                    settings_store=self.settings_store,
+                    cwd=Path.cwd(),
+                )
+                self._active_adapter = adapter
+                self._active_world_ctx = ctx
+                endpoints = await adapter.start(ctx, params)
+                self._active_mcp_token = endpoints.mcp_token
+                self._state.mcp_url = endpoints.mcp_url
+                self._state.spectator_url = endpoints.spectator_url
+                self._state.target_label = endpoints.target_label
+                if endpoints.scene is not None:
+                    self._state.scene = endpoints.scene
+                await self._rebind_clients(endpoints.mcp_url, endpoints.mcp_token)
                 self._state.lifecycle = "running"
                 self._state.error = None
                 self._emit_status()
@@ -323,334 +239,15 @@ class StudioSupervisor:
                 self._emit_status()
                 raise
 
-    async def _start_builtin_sim(self, params: Mapping[str, Any]) -> None:
-        scene = str(params.get("scene") or "indoor_sar").strip()
-        if scene not in SCENE_NAMES:
-            raise ValueError(f"unknown 3D scene {scene!r}")
-        seed = int(params.get("seed", 42))
+    def list_world_adapters(self) -> list[dict[str, Any]]:
+        """Return capability dictionaries for every registered world adapter."""
+        return [cap.as_dict() for cap in self._adapters.list_capabilities()]
 
-        assets = check_assets()
-        if not assets["sitl"].available:
-            raise RuntimeError(
-                "ArduCopter SITL binary is not installed yet. Click 'Download Assets' or run `horus setup`."
-            )
-
-        run_id = self._state.run_id or uuid4().hex[:8]
-        run_dir = (self.runs_root / "studio" / run_id).resolve()
-        run_dir.mkdir(parents=True, exist_ok=True)
-        map_dir = run_dir / "map_tiles"
-
-        mavlink_port = _allocate_loopback_port()
-        range_port = _allocate_loopback_port()
-        camera_port = _allocate_loopback_port()
-        spectator_port = _allocate_loopback_port()
-        mcp_port = _allocate_loopback_port()
-        json_port = _allocate_udp_port()
-        json_in_port = _allocate_udp_port()
-        while json_in_port == json_port:
-            json_in_port = _allocate_udp_port()
-        gimbal_port = _allocate_udp_port()
-        mcp_token = secrets.token_urlsafe(24)
-
-        from horus.bootstrap import preferred_linux_mujoco_gl
-
-        world_env = _child_log_env(os.environ)
-        gl = preferred_linux_mujoco_gl()
-        if gl is not None:
-            world_env.setdefault("MUJOCO_GL", gl)
-
-        world_cmd = [
-            sys.executable,
-            "-m",
-            "horus.world",
-            "--scene",
-            scene,
-            "--seed",
-            str(seed),
-            "--run-dir",
-            str(run_dir),
-            "--json-port",
-            str(json_port),
-            "--camera-port",
-            str(camera_port),
-            "--spectator-port",
-            str(spectator_port),
-            "--gimbal-port",
-            str(gimbal_port),
-            "--range-port",
-            str(range_port),
-            "--map-dir",
-            str(map_dir),
-        ]
-        world_log = run_dir / "world.log"
-        world_proc = self._procs.spawn(
-            "world",
-            world_cmd,
-            cwd=str(Path.cwd()),
-            env=world_env,
-            log_path=str(world_log),
-        )
-        await asyncio.to_thread(
-            _wait_for_process_port,
-            world_proc,
-            "127.0.0.1",
-            camera_port,
-            25.0,
-            world_log,
-            "Built-in 3D world camera stream",
-        )
-
-        from horus.bootstrap import resolve_model_paths, resolve_sitl_binary
-        from horus.world.sitl import compose_sitl_parms, resolve_default_parm
-
-        sitl_bin, bundle_parm = resolve_sitl_binary()
-        sitl_dir = run_dir / "sitl"
-        sitl_dir.mkdir(parents=True, exist_ok=True)
-        default_parm = resolve_default_parm(bundle_parm, sitl_dir)
-        overrides_parm = compose_sitl_parms(scene, sitl_dir / "sitl-overrides.parm")
-        sitl_cmd = [
-            str(sitl_bin),
-            "-S",
-            "-I0",
-            "--home",
-            "-35.363262,149.165237,584.0,0.0",
-            "--model",
-            "JSON:127.0.0.1",
-            "--sim-port-out",
-            str(json_port),
-            "--sim-port-in",
-            str(json_in_port),
-            "--speedup",
-            "1",
-            "--slave",
-            "0",
-            "--defaults",
-            f"{default_parm},{overrides_parm}",
-            "--serial0",
-            f"tcp:{mavlink_port}:wait",
-            "--serial2",
-            f"tcp:{range_port}",
-        ]
-        sitl_log = run_dir / "sitl.log"
-        sitl_proc = self._procs.spawn("sitl", sitl_cmd, cwd=str(sitl_dir), log_path=str(sitl_log))
-        await asyncio.to_thread(
-            _wait_for_process_port,
-            sitl_proc,
-            "127.0.0.1",
-            mavlink_port,
-            25.0,
-            sitl_log,
-            "ArduCopter SITL",
-        )
-
-        models = resolve_model_paths()
-        cfg_data = builtin_sim_config(
-            self.settings_store.load_settings(),
-            scene=scene,
-            mavlink_port=mavlink_port,
-            gimbal_port=gimbal_port,
-            camera_port=camera_port,
-            mcp_port=mcp_port,
-            map_dir=map_dir,
-            yolo_path=str(models["yolov8n"]) if models["yolov8n"] else "none",
-            reid_path=str(models["reid"]) if models["reid"] else "color_histogram",
-        )
-        cfg_path = run_dir / "horus_studio.yaml"
-        cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
-
-        env = _child_log_env(
-            {
-                **os.environ,
-                "HORUS_CONFIG": str(cfg_path),
-                "HORUS_MCP_TOKEN": mcp_token,
-                "HORUS_RUN_DIR": str(run_dir / "mcp_run"),
-            }
-        )
-        mcp_cmd = [sys.executable, "-m", "horus.mcp_server.server"]
-        mcp_log = run_dir / "mcp.log"
-        mcp_proc = self._procs.spawn("mcp", mcp_cmd, cwd=str(Path.cwd()), env=env, log_path=str(mcp_log))
-        await asyncio.to_thread(
-            _wait_for_process_port,
-            mcp_proc,
-            "127.0.0.1",
-            mcp_port,
-            30.0,
-            mcp_log,
-            "Drone board (horus-mcp)",
-        )
-
-        mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
-        self._active_mcp_token = mcp_token
-        self._state.mcp_url = mcp_url
-        self._state.spectator_url = f"http://127.0.0.1:{spectator_port}/frame.jpg"
-        self._state.target_label = f"Built-in 3D · {SCENE_SPECS[scene].title}"
-        self._state.scene = scene
-        await self._rebind_clients(mcp_url, mcp_token)
-
-    async def _start_real_drone(self, params: Mapping[str, Any]) -> None:
-        submode = str(params.get("submode") or "remote").strip().lower()
-        if submode == "remote":
-            mcp_url = str(params.get("mcp_url") or "").strip()
-            token = str(params.get("mcp_token") or "").strip() or self.settings_store.get_secret("REMOTE_MCP_TOKEN") or ""
-            if not mcp_url or not token:
-                raise ValueError("Remote companion board requires mcp_url and mcp_token")
-            self._active_mcp_token = token
-            self._state.mcp_url = mcp_url
-            self._state.target_label = f"Companion · {mcp_url}"
-            await self._rebind_clients(mcp_url, token)
-            return
-
-        if submode == "direct":
-            endpoint = str(params.get("mavlink_connection") or "").strip()
-            if not endpoint:
-                raise ValueError("Direct flight controller requires a serial or UDP MAVLink endpoint")
-            baud = int(params.get("baud", 115200))
-            camera_source = params.get("camera_source")
-            gimbal_conn = params.get("gimbal_connection") or None
-            mcp_port = _allocate_loopback_port()
-            mcp_token = secrets.token_urlsafe(24)
-            run_id = self._state.run_id or uuid4().hex[:8]
-            run_dir = (self.runs_root / "studio" / run_id).resolve()
-            run_dir.mkdir(parents=True, exist_ok=True)
-            cfg_data: dict[str, Any] = {
-                "flight": {"connection": endpoint, "baud": baud},
-                "gimbal": {"connection": gimbal_conn},
-                "perception": {"enabled": bool(camera_source), "source": str(camera_source or "0")},
-                "server": {"host": "127.0.0.1", "port": mcp_port, "auth_token_env": "HORUS_MCP_TOKEN"},
-            }
-            cfg_path = run_dir / "horus_real.yaml"
-            cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
-            env = _child_log_env({**os.environ, "HORUS_CONFIG": str(cfg_path), "HORUS_MCP_TOKEN": mcp_token})
-            cmd = [sys.executable, "-m", "horus.mcp_server.server"]
-            if not camera_source:
-                cmd.append("--no-perception")
-            self._procs.spawn("mcp", cmd, cwd=str(Path.cwd()), env=env, log_path=str(run_dir / "mcp.log"))
-            if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", mcp_port, 30.0):
-                raise RuntimeError("Local Drone board failed to connect to flight controller")
-            mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
-            self._active_mcp_token = mcp_token
-            self._state.mcp_url = mcp_url
-            self._state.target_label = f"Direct FC · {endpoint}"
-            await self._rebind_clients(mcp_url, mcp_token)
-            return
-
-        raise ValueError(f"unknown real_drone submode {submode!r}")
-
-    async def _start_external_sim(self, mode: str, params: Mapping[str, Any]) -> None:
-        action = str(params.get("action") or "attach").strip().lower()
-        if action == "attach":
-            mcp_url = str(params.get("mcp_url") or "http://127.0.0.1:8000/mcp").strip()
-            token = str(params.get("mcp_token") or os.environ.get("HORUS_MCP_TOKEN") or "").strip()
-            if not token:
-                raise ValueError(f"{mode.upper()} attach requires mcp_token or HORUS_MCP_TOKEN")
-            self._active_mcp_token = token
-            self._state.mcp_url = mcp_url
-            self._state.target_label = f"{mode.upper()} · {mcp_url}"
-            await self._rebind_clients(mcp_url, token)
-            return
-
-        if action != "launch":
-            raise ValueError(f"unsupported external sim action {action!r}")
-
-        if mode == "gazebo":
-            run_sh = Path.cwd() / "sim" / "run.sh"
-            if not run_sh.is_file():
-                raise RuntimeError("sim/run.sh not found; run HORUS from the repo checkout or use Attach mode.")
-            if shutil.which("docker") is None:
-                raise RuntimeError("Docker CLI not found on PATH; cannot launch local Gazebo container.")
-            argv = ["bash", str(run_sh), "start"]
-            if params.get("gui"):
-                argv.append("--gui")
-            if params.get("procedural"):
-                argv.append("--procedural")
-                if params.get("kind") in {"forest", "urban"}:
-                    argv.extend(["--kind", str(params["kind"])])
-                if params.get("seed") is not None:
-                    argv.extend(["--seed", str(int(params["seed"]))])
-            elif params.get("world"):
-                argv.append(str(params["world"]))
-
-            run_id = self._state.run_id or uuid4().hex[:8]
-            run_dir = (self.runs_root / "studio" / run_id).resolve()
-            run_dir.mkdir(parents=True, exist_ok=True)
-            mcp_token = str(params.get("mcp_token") or os.environ.get("HORUS_MCP_TOKEN") or secrets.token_urlsafe(24))
-            env = {**os.environ, "HORUS_MCP_TOKEN": mcp_token}
-            self._external_sim_stop_cmd = ["bash", str(run_sh), "stop"]
-            self._procs.spawn("gazebo_sim", argv, cwd=str(Path.cwd()), env=env, log_path=str(run_dir / "gazebo.log"))
-            if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 60.0):
-                raise RuntimeError("Gazebo Drone board did not open tcp:127.0.0.1:8000 within 60s (check gazebo.log)")
-            mcp_url = "http://127.0.0.1:8000/mcp"
-            self._active_mcp_token = mcp_token
-            self._state.mcp_url = mcp_url
-            self._state.target_label = f"Gazebo · {params.get('world') or 'default'}"
-            await self._rebind_clients(mcp_url, mcp_token)
-            return
-
-        if mode == "gta":
-            run_id = self._state.run_id or uuid4().hex[:8]
-            run_dir = (self.runs_root / "studio" / run_id).resolve()
-            run_dir.mkdir(parents=True, exist_ok=True)
-            mcp_token = str(params.get("mcp_token") or os.environ.get("HORUS_MCP_TOKEN") or secrets.token_urlsafe(24))
-            if os.name == "nt":
-                from horus.bootstrap import resolve_sitl_binary
-                from horus.world.sitl import compose_sitl_parms, resolve_default_parm
-
-                sitl_bin, bundle_parm = resolve_sitl_binary()
-                sitl_dir = run_dir / "sitl"
-                sitl_dir.mkdir(parents=True, exist_ok=True)
-                default_parm = resolve_default_parm(bundle_parm, sitl_dir)
-                overrides = compose_sitl_parms("outdoor", sitl_dir / "sitl-overrides.parm")
-                gta_addr = str(params.get("gta_host") or "127.0.0.1").strip()
-                self._procs.spawn(
-                    "gta_sitl",
-                    [
-                        str(sitl_bin), "-S", "-I0",
-                        "--model", f"JSON:{gta_addr}",
-                        "--defaults", f"{default_parm},{overrides}",
-                        "--serial0", "tcp:127.0.0.1:5760:wait",
-                        "--serial2", "tcp:127.0.0.1:5763",
-                    ],
-                    cwd=str(sitl_dir),
-                    log_path=str(run_dir / "sitl.log"),
-                )
-                if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 5760, 25.0):
-                    raise RuntimeError("GTA ArduCopter.exe did not open tcp:127.0.0.1:5760")
-                self._procs.spawn(
-                    "gta_gimbal",
-                    [sys.executable, "-m", "horus.gimbal.gta", "--mavlink", "udpout:127.0.0.1:14600", "--mod", f"{gta_addr}:5613", "--listen", "127.0.0.1:5614"],
-                    cwd=str(Path.cwd()),
-                    env=_child_log_env(os.environ),
-                    log_path=str(run_dir / "gimbal.log"),
-                )
-                self._procs.spawn(
-                    "gta_tof",
-                    [sys.executable, "-m", "horus.tof_bridge.gta", "--listen", "127.0.0.1:5612", "--mavlink", "tcp:127.0.0.1:5763"],
-                    cwd=str(Path.cwd()),
-                    env=_child_log_env(os.environ),
-                    log_path=str(run_dir / "tof.log"),
-                )
-                cfg_path = Path.cwd() / "config" / "horus_gta.yaml"
-                env = _child_log_env({**os.environ, "HORUS_CONFIG": str(cfg_path), "HORUS_MCP_TOKEN": mcp_token})
-                self._procs.spawn("gta_mcp", [sys.executable, "-m", "horus.mcp_server.server"], cwd=str(Path.cwd()), env=env, log_path=str(run_dir / "mcp.log"))
-                if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 30.0):
-                    raise RuntimeError("GTA Drone board did not open tcp:127.0.0.1:8000")
-            else:
-                run_sh = Path.cwd() / "sim" / "run.sh"
-                if not run_sh.is_file() or shutil.which("docker") is None:
-                    raise RuntimeError("Linux GTA launch requires Docker + sim/run.sh (or use Attach mode).")
-                env = {**os.environ, "HORUS_MCP_TOKEN": mcp_token}
-                self._external_sim_stop_cmd = ["bash", str(run_sh), "stop"]
-                self._procs.spawn("gta_sim", ["bash", str(run_sh), "start", "--gta"], cwd=str(Path.cwd()), env=env, log_path=str(run_dir / "gta.log"))
-                if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 60.0):
-                    raise RuntimeError("GTA Drone board did not open tcp:127.0.0.1:8000 within 60s")
-            mcp_url = "http://127.0.0.1:8000/mcp"
-            self._active_mcp_token = mcp_token
-            self._state.mcp_url = mcp_url
-            self._state.target_label = "GTA V · Physical Collisions"
-            await self._rebind_clients(mcp_url, mcp_token)
-            return
-
-        raise ValueError(f"cannot launch external sim mode {mode!r}")
+    def world_health(self) -> dict[str, Any]:
+        """Return runtime health for the active world adapter."""
+        if self._active_adapter is None or self._active_world_ctx is None:
+            return WorldHealth(ok=False, status="stopped", detail="No active world session").as_dict()
+        return self._active_adapter.health(self._active_world_ctx).as_dict()
 
     async def _rebind_clients(self, mcp_url: str, token: str) -> None:
         if self.display is not None and hasattr(self.display, "rebind"):
@@ -670,7 +267,11 @@ class StudioSupervisor:
         return await self.start_session(params)
 
     async def _stop_unlocked(self, *, keep_error: str | None = None) -> None:
-        if self._state.lifecycle == "idle" and not self._procs.processes():
+        if (
+            self._state.lifecycle == "idle"
+            and self._active_adapter is None
+            and not self._procs.processes()
+        ):
             return
         self._state.lifecycle = "stopping"
         self._emit_status()
@@ -685,17 +286,13 @@ class StudioSupervisor:
                 await self.display.unbind()
             except Exception as exc:
                 logger.debug("display unbind note: %s", exc)
-        await asyncio.to_thread(self._procs.stop_all)
-        if self._external_sim_stop_cmd is not None:
-            stop_cmd, self._external_sim_stop_cmd = self._external_sim_stop_cmd, None
-            try:
-                import subprocess
-
-                await asyncio.to_thread(
-                    subprocess.run, stop_cmd, cwd=str(Path.cwd()), stdin=subprocess.DEVNULL, capture_output=True, timeout=15
-                )
-            except Exception as exc:
-                logger.debug("external sim stop note: %s", exc)
+        adapter, ctx = self._active_adapter, self._active_world_ctx
+        self._active_adapter = None
+        self._active_world_ctx = None
+        if adapter is not None and ctx is not None:
+            await adapter.stop(ctx)
+        else:
+            await asyncio.to_thread(self._procs.stop_all)
         self._active_mcp_token = None
         self._state = StudioState(
             lifecycle="error" if keep_error else "idle",
@@ -760,7 +357,7 @@ class StudioSupervisor:
         if chosen == "auto":
             chosen = "cloud-vlm" if (cloud_cfg is not None and not venv_py.is_file() and not local_torch) else "grounding-dino-tiny"
 
-        env = _child_log_env(os.environ)
+        env = child_log_env(os.environ)
         if chosen == "cloud-vlm":
             if cloud_cfg is None:
                 raise RuntimeError(
