@@ -1007,15 +1007,14 @@ export function App() {
                     />
                   )}
 
-                  {flightPanelTab === "settings" && (
-                    <FlightSettingsPanel
-                      token={token}
-                      running={running}
-                      studioStatus={studioStatus}
-                      onManualMove={manualMove}
-                      onUpdated={refreshStudio}
-                    />
-                  )}
+                  <FlightSettingsPanel
+                    token={token}
+                    active={flightPanelTab === "settings"}
+                    running={running}
+                    studioStatus={studioStatus}
+                    onManualMove={manualMove}
+                    onUpdated={refreshStudio}
+                  />
                 </div>
               </div>
             ))}

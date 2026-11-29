@@ -9,6 +9,7 @@ import { useToast } from "./common/Toast";
 
 interface Props {
   token: string;
+  active?: boolean;
   running: boolean;
   studioStatus: StudioStatus | null;
   onManualMove: (action: string, params: Record<string, unknown>) => Promise<boolean>;
@@ -104,9 +105,10 @@ function RangeRow({
   );
 }
 
-export function FlightSettingsPanel({ token, running, studioStatus, onManualMove, onUpdated }: Props) {
+export function FlightSettingsPanel({ token, active = true, running, studioStatus, onManualMove, onUpdated }: Props) {
   const toast = useToast();
 
+  const [hydrated, setHydrated] = useState(false);
   const [saved, setSaved] = useState<FlightDraft>(() => draftFromSettings());
   const [draft, setDraft] = useState<FlightDraft>(() => draftFromSettings());
   const [savingFlight, setSavingFlight] = useState(false);
@@ -124,18 +126,23 @@ export function FlightSettingsPanel({ token, running, studioStatus, onManualMove
   }, [studioStatus?.link_shaper.delay_ms, studioStatus?.link_shaper.link_cut]);
 
   useEffect(() => {
-    let active = true;
+    let mounted = true;
     horusApi
       .getStudioSettings(token)
       .then((v) => {
-        if (!active) return;
+        if (!mounted) return;
         const next = draftFromSettings(v.settings);
         setSaved(next);
         setDraft(next);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (mounted) {
+          requestAnimationFrame(() => setHydrated(true));
+        }
+      });
     return () => {
-      active = false;
+      mounted = false;
     };
   }, [token]);
 
@@ -216,7 +223,11 @@ export function FlightSettingsPanel({ token, running, studioStatus, onManualMove
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div
+      className={`${active ? "flex min-h-0 flex-1 flex-col" : "hidden"} ${
+        hydrated ? "" : "[&_.horus-switch]:!transition-none [&_.horus-switch::after]:!transition-none"
+      }`}
+    >
       {/* Compact sticky header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-4 py-2.5">
         <div className="flex items-center gap-2">
