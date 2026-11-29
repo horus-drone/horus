@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 from pathlib import Path
-import secrets
 import sys
 from typing import Any, Mapping
 
@@ -29,6 +28,8 @@ from horus.worlds.base import (
     allocate_loopback_port,
     allocate_udp_port,
     child_log_env,
+    resolve_mcp_port,
+    resolve_mcp_token,
     wait_for_process_port,
 )
 
@@ -112,13 +113,13 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
         range_port = allocate_loopback_port()
         camera_port = allocate_loopback_port()
         spectator_port = allocate_loopback_port()
-        mcp_port = allocate_loopback_port()
+        mcp_port = resolve_mcp_port(params)
         json_port = allocate_udp_port()
         json_in_port = allocate_udp_port()
         while json_in_port == json_port:
             json_in_port = allocate_udp_port()
         gimbal_port = allocate_udp_port()
-        mcp_token = secrets.token_urlsafe(24)
+        mcp_token = resolve_mcp_token(ctx, params)
 
         world_env = child_log_env(os.environ)
         gl = preferred_linux_mujoco_gl()

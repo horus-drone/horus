@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import secrets
 from typing import Any, Mapping
 
 from horus.worlds.base import (
@@ -12,6 +11,7 @@ from horus.worlds.base import (
     WorldContext,
     WorldEndpoints,
     launch_sim_container,
+    resolve_mcp_token,
     run_external_stop_command,
 )
 
@@ -67,7 +67,7 @@ class GazeboAdapter(WorldAdapter):
         elif params.get("world"):
             run_args.append(str(params["world"]))
 
-        mcp_token = str(params.get("mcp_token") or os.environ.get("HORUS_MCP_TOKEN") or secrets.token_urlsafe(24))
+        mcp_token = resolve_mcp_token(ctx, params)
         self._stop_cmd = ["bash", str(ctx.cwd / "sim" / "run.sh"), "stop"]
         self._stop_cmd = await launch_sim_container(ctx, run_args, mcp_token, camera_stream=True)
 

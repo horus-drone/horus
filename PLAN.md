@@ -459,10 +459,12 @@ Phase 12 breaks cleanly into three sub-phases (**12A**, **12B**, **12C**):
 1. **Process & session lifecycle manager (`horus/studio/supervisor.py`):**
    - Manages at most **one** active drone session at a time (`idle -> bootstrapping -> starting -> running -> stopping -> idle | error`), broadcasting state transitions over `/events`:
      - **`builtin_sim` mode:** Picks free localhost ports for SITL (`5760`/`5763` base), camera
-       (`5610` base), gimbal (`14600` base), and Drone board (`8000` base); generates a fresh
-       `HORUS_MCP_TOKEN`; writes a run-scoped config; starts `horus.world`, `arducopter` SITL, and
-       `horus.mcp_server`; waits for readiness; and hot-binds the host `HorusCommander` (`#61d9`)
-       and `DisplayReader` sessions to the new Drone board!
+       (`5610` base), and gimbal (`14600` base), binds the Drone board to port `8000`
+       (overridable via `HORUS_MCP_PORT`, falling back to a free loopback port if busy), and uses
+       `HORUS_MCP_TOKEN` from the environment or a persisted Studio secret; writes a run-scoped
+       config; starts `horus.world`, `arducopter` SITL, and `horus.mcp_server`; waits for
+       readiness; and hot-binds the host `HorusCommander` (`#61d9`) and `DisplayReader` sessions to
+       the new Drone board!
      - **`real_drone` mode:** Two sub-modes selectable from the UI:
        1. *Remote Companion Board:* Connects `HorusCommander` + `DisplayReader` to a user-provided
           `mcp_url` (e.g. over SSH tunnel or Tailscale/WireGuard) + bearer token.

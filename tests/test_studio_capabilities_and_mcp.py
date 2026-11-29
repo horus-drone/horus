@@ -141,3 +141,26 @@ def test_lan_tls_cert_generation_and_phone_status_url(tmp_path: Path) -> None:
     assert status["lan_ip"] == "192.168.1.42"
     assert status["local_url"] == "https://127.0.0.1:8765/?view=phone#token=phone-tok"
     assert status["lan_url"] == "https://192.168.1.42:8765/?view=phone#token=phone-tok"
+
+
+def test_supervisor_mcp_configs_returns_stable_token_and_port_even_when_idle(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("HORUS_MCP_TOKEN", raising=False)
+    monkeypatch.setenv("HORUS_MCP_PORT", "8142")
+
+    store = StudioSettingsStore(tmp_path / "cfg")
+    supervisor = StudioSupervisor(settings_store=store, runs_root=tmp_path / "runs")
+
+    redacted = supervisor.mcp_configs(include_token=False)
+    assert redacted["mcp_url"] == "http://127.0.0.1:8142/mcp"
+    assert redacted["live_session"] is False
+    assert "${HORUS_MCP_TOKEN}" in str(redacted)
+
+    with_tok_1 = supervisor.mcp_configs(include_token=True)
+    with_tok_2 = supervisor.mcp_configs(include_token=True)
+    persisted = store.peek_mcp_token()
+    assert persisted is not None
+    assert persisted in str(with_tok_1)
+    assert with_tok_1 == with_tok_2
+    assert with_tok_1["mcp_url"] == "http://127.0.0.1:8142/mcp"
+
+    asyncio.run(supervisor.close())

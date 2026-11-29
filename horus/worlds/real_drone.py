@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
 import sys
 from typing import Any, Mapping
 
@@ -16,8 +15,9 @@ from horus.worlds.base import (
     WorldCapabilities,
     WorldContext,
     WorldEndpoints,
-    allocate_loopback_port,
     child_log_env,
+    resolve_mcp_port,
+    resolve_mcp_token,
 )
 
 
@@ -63,8 +63,8 @@ class RealDroneAdapter(WorldAdapter):
             baud = int(params.get("baud", 115200))
             camera_source = params.get("camera_source")
             gimbal_conn = params.get("gimbal_connection") or None
-            mcp_port = allocate_loopback_port()
-            mcp_token = secrets.token_urlsafe(24)
+            mcp_port = resolve_mcp_port(params)
+            mcp_token = resolve_mcp_token(ctx, params)
             ctx.run_dir.mkdir(parents=True, exist_ok=True)
             cfg_data: dict[str, Any] = {
                 "flight": {"connection": endpoint, "baud": baud},

@@ -34,7 +34,7 @@ from horus.worlds import (
     builtin_sim_config,
     default_world_registry,
 )
-from horus.worlds.base import child_log_env
+from horus.worlds.base import child_log_env, preferred_mcp_port
 
 logger = logging.getLogger(__name__)
 
@@ -312,9 +312,15 @@ class StudioSupervisor:
         return check_capabilities(self.settings_store, probe_external_tools=probe_external_tools)
 
     def mcp_configs(self, *, include_token: bool = False) -> dict[str, Any]:
+        default_port, _ = preferred_mcp_port()
+        default_url = f"http://127.0.0.1:{default_port}/mcp"
+        token = self._active_mcp_token
+        if token is None and include_token:
+            token = self.settings_store.get_or_create_mcp_token()
         return generate_mcp_configs(
             self._state.mcp_url,
-            bearer_token=self._active_mcp_token,
+            default_url=default_url,
+            bearer_token=token,
             include_token=include_token,
         )
 

@@ -23,6 +23,7 @@ logger = logging.getLogger(__name__)
 # Same container name and override as sim/run.sh.
 SIM_START_TIMEOUT_S = 900.0
 SIM_STOP_TIMEOUT_S = 120.0
+DEFAULT_MCP_PORT = 8000
 
 
 def sim_container_name() -> str:
@@ -35,6 +36,67 @@ def allocate_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+def is_loopback_port_available(port: int) -> bool:
+    """Return True if TCP `127.0.0.1:port` can be bound right now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if os.name != "nt":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+        return True
+
+
+def _parse_mcp_port(raw: Any, *, source: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{source} must be an integer TCP port between 1 and 65535")
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{source} must be an integer TCP port between 1 and 65535") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"{source} must be an integer TCP port between 1 and 65535")
+    return port
+
+
+def preferred_mcp_port(params: Mapping[str, Any] | None = None) -> tuple[int, bool]:
+    """Return `(port, explicit)` from `params['mcp_port']`, `HORUS_MCP_PORT`, or `DEFAULT_MCP_PORT`."""
+    if params is not None:
+        raw_param = params.get("mcp_port")
+        if raw_param is not None and str(raw_param).strip() != "":
+            return _parse_mcp_port(raw_param, source="mcp_port"), True
+    env_val = os.environ.get("HORUS_MCP_PORT", "").strip()
+    if env_val:
+        return _parse_mcp_port(env_val, source="HORUS_MCP_PORT"), True
+    return DEFAULT_MCP_PORT, False
+
+
+def resolve_mcp_port(params: Mapping[str, Any] | None = None) -> int:
+    """Resolve a stable loopback TCP port for the Drone board, falling back only if default is busy."""
+    port, explicit = preferred_mcp_port(params)
+    if is_loopback_port_available(port):
+        return port
+    if explicit:
+        raise RuntimeError(f"Requested MCP port {port} is already in use on 127.0.0.1")
+    fallback = allocate_loopback_port()
+    logger.warning(
+        "Default MCP port %d is already in use; falling back to ephemeral port %d "
+        "(set HORUS_MCP_PORT to choose another fixed port).",
+        port,
+        fallback,
+    )
+    return fallback
+
+
+def resolve_mcp_token(ctx: WorldContext, params: Mapping[str, Any] | None = None) -> str:
+    """Resolve the Drone board MCP token from params, `HORUS_MCP_TOKEN`, or persisted Studio secrets."""
+    raw = str((params or {}).get("mcp_token") or "").strip()
+    if raw:
+        return raw
+    return ctx.settings_store.get_or_create_mcp_token()
 
 
 def allocate_udp_port() -> int:

@@ -9,11 +9,12 @@ from typing import Any
 def generate_mcp_configs(
     mcp_url: str | None,
     *,
+    default_url: str = "http://127.0.0.1:8000/mcp",
     bearer_token: str | None = None,
     include_token: bool = False,
 ) -> dict[str, Any]:
     """Return copyable MCP configuration snippets for external AI agent clients."""
-    url = (mcp_url or "http://127.0.0.1:8000/mcp").strip()
+    url = (mcp_url or default_url).strip()
     has_live_token = bool(include_token and bearer_token)
     token_value = bearer_token if has_live_token else "${HORUS_MCP_TOKEN}"
     auth_header = f"Bearer {token_value}"

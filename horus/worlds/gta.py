@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import secrets
 import sys
 from typing import Any, Mapping
 
@@ -17,6 +16,7 @@ from horus.worlds.base import (
     WorldEndpoints,
     child_log_env,
     launch_sim_container,
+    resolve_mcp_token,
     run_external_stop_command,
 )
 
@@ -61,7 +61,7 @@ class GtaAdapter(WorldAdapter):
             raise ValueError(f"unsupported external sim action {action!r}")
 
         ctx.run_dir.mkdir(parents=True, exist_ok=True)
-        mcp_token = str(params.get("mcp_token") or os.environ.get("HORUS_MCP_TOKEN") or secrets.token_urlsafe(24))
+        mcp_token = resolve_mcp_token(ctx, params)
         self._stop_cmd = None
 
         if os.name == "nt":

@@ -75,3 +75,29 @@ def test_ai_connection_check_uses_provider_endpoint(tmp_path: Path) -> None:
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         res = test_ai_connection(store, http_client=client)
     assert res["ok"] is True
+
+
+def test_mcp_token_persists_with_0600_and_respects_env_override(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("HORUS_MCP_TOKEN", raising=False)
+    store = StudioSettingsStore(tmp_path)
+
+    assert store.peek_mcp_token() is None
+    tok1 = store.get_or_create_mcp_token()
+    assert len(tok1) >= 16
+    assert store.peek_mcp_token() == tok1
+    assert store.get_or_create_mcp_token() == tok1
+
+    if os.name == "posix":
+        assert stat.S_IMODE(store.secrets_path.stat().st_mode) == 0o600
+
+    # Reload from a fresh store instance -> same persisted token.
+    reloaded = StudioSettingsStore(tmp_path)
+    assert reloaded.get_or_create_mcp_token() == tok1
+
+    # Explicit HORUS_MCP_TOKEN env var takes precedence without overwriting secrets.json.
+    monkeypatch.setenv("HORUS_MCP_TOKEN", "env-override-token")
+    assert reloaded.peek_mcp_token() == "env-override-token"
+    assert reloaded.get_or_create_mcp_token() == "env-override-token"
+
+    monkeypatch.delenv("HORUS_MCP_TOKEN", raising=False)
+    assert reloaded.get_or_create_mcp_token() == tok1

@@ -99,6 +99,8 @@ def _run_studio(args: argparse.Namespace) -> int:
     phone_token = os.environ.get("HORUS_COMMANDER_PHONE_TOKEN") or (
         secrets.token_urlsafe(24) if (args.phone or lan_mode) else None
     )
+    store = StudioSettingsStore()
+    extra_secrets = [token, phone_token, os.environ.get("HORUS_MCP_TOKEN"), store.peek_mcp_token()]
     default_log = default_runs_dir() / "studio" / "studio.log"
     chosen_log = args.log_file if args.log_file is not None else default_log
     try:
@@ -107,7 +109,7 @@ def _run_studio(args: argparse.Namespace) -> int:
             fmt=args.log_format,
             log_file=chosen_log,
             component="studio",
-            extra_secrets=[token, phone_token],
+            extra_secrets=extra_secrets,
         )
         active_log_path: Path | None = Path(chosen_log)
     except OSError as exc:
@@ -116,14 +118,13 @@ def _run_studio(args: argparse.Namespace) -> int:
             fmt=args.log_format,
             log_file=None,
             component="studio",
-            extra_secrets=[token, phone_token],
+            extra_secrets=extra_secrets,
         )
         active_log_path = None
         logger.warning("Could not open studio log file %s: %s", chosen_log, exc)
     install_unhandled_exception_hooks("horus.studio")
     _maybe_auto_setup_for_studio(args)
 
-    store = StudioSettingsStore()
     shaper = LinkShaper()
     cs, api_key, _ = store.commander_settings()
     commander = HorusCommander("", "", cs, api_key=api_key, link_shaper=shaper)

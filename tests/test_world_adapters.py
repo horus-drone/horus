@@ -333,3 +333,188 @@ def test_gazebo_and_gta_container_launch_starts_board_via_env_and_stops_cleanly(
     assert docker_lines[0].endswith(":TOKEN=secret-gz-tok")
     assert "secret-gz-tok" not in docker_lines[0].split(":TOKEN=")[0]
     assert docker_lines[1].endswith(":TOKEN=secret-gta-tok")
+
+
+def test_resolve_mcp_port_and_token_precedence(tmp_path: Path, monkeypatch) -> None:
+    import socket
+
+    from horus.worlds.base import (
+        DEFAULT_MCP_PORT,
+        allocate_loopback_port,
+        preferred_mcp_port,
+        resolve_mcp_port,
+        resolve_mcp_token,
+    )
+
+    monkeypatch.delenv("HORUS_MCP_PORT", raising=False)
+    monkeypatch.delenv("HORUS_MCP_TOKEN", raising=False)
+
+    assert preferred_mcp_port() == (DEFAULT_MCP_PORT, False)
+    monkeypatch.setattr("horus.worlds.base.is_loopback_port_available", lambda port: port == DEFAULT_MCP_PORT)
+    assert resolve_mcp_port() == DEFAULT_MCP_PORT
+
+    # Default port busy -> falls back to ephemeral port.
+    monkeypatch.setattr("horus.worlds.base.is_loopback_port_available", lambda _port: False)
+    fallback = resolve_mcp_port()
+    assert fallback != DEFAULT_MCP_PORT
+    assert 1 <= fallback <= 65535
+
+    # Explicit HORUS_MCP_PORT or params["mcp_port"] overrides default and fails if busy.
+    monkeypatch.undo()
+    monkeypatch.delenv("HORUS_MCP_PORT", raising=False)
+    monkeypatch.delenv("HORUS_MCP_TOKEN", raising=False)
+    free_port = allocate_loopback_port()
+    monkeypatch.setenv("HORUS_MCP_PORT", str(free_port))
+    assert preferred_mcp_port() == (free_port, True)
+    assert resolve_mcp_port() == free_port
+
+    other_free = allocate_loopback_port()
+    assert resolve_mcp_port({"mcp_port": other_free}) == other_free
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy_sock:
+        busy_sock.bind(("127.0.0.1", 0))
+        busy_sock.listen(1)
+        busy_port = int(busy_sock.getsockname()[1])
+        monkeypatch.setenv("HORUS_MCP_PORT", str(busy_port))
+        with pytest.raises(RuntimeError, match=f"Requested MCP port {busy_port} is already in use"):
+            resolve_mcp_port()
+
+    with pytest.raises(ValueError, match="HORUS_MCP_PORT must be an integer TCP port"):
+        monkeypatch.setenv("HORUS_MCP_PORT", "not-a-port")
+        resolve_mcp_port()
+    with pytest.raises(ValueError, match="mcp_port must be an integer TCP port"):
+        resolve_mcp_port({"mcp_port": 70000})
+
+    # Token precedence: params["mcp_token"] > HORUS_MCP_TOKEN env > persisted Studio secret.
+    ctx, procs = _make_ctx(tmp_path)
+    try:
+        persisted = resolve_mcp_token(ctx)
+        assert persisted
+        assert resolve_mcp_token(ctx) == persisted
+        monkeypatch.setenv("HORUS_MCP_TOKEN", "env-tok")
+        assert resolve_mcp_token(ctx) == "env-tok"
+        assert resolve_mcp_token(ctx, {"mcp_token": "param-tok"}) == "param-tok"
+    finally:
+        procs.close()
+
+
+def test_builtin_and_direct_real_drone_reuse_stable_mcp_url_and_token(tmp_path: Path, monkeypatch) -> None:
+    import yaml
+
+    from horus.worlds.base import allocate_loopback_port
+
+    monkeypatch.delenv("HORUS_MCP_TOKEN", raising=False)
+    fixed_port = allocate_loopback_port()
+    monkeypatch.setenv("HORUS_MCP_PORT", str(fixed_port))
+
+    spawned: list[tuple[str, list[str], dict[str, str] | None]] = []
+
+    class _FakeProc:
+        def poll(self) -> None:
+            return None
+
+    def fake_spawn(name: str, cmd: list[str], *, cwd=None, env=None, log_path=None):
+        spawned.append((name, list(cmd), dict(env) if env is not None else None))
+        return _FakeProc()
+
+    # BuiltinMuJoCoAdapter mocks
+    sitl_bin = tmp_path / "arducopter"
+    sitl_bin.write_text("", encoding="utf-8")
+    parm_file = tmp_path / "copter.parm"
+    parm_file.write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        "horus.worlds.builtin.check_assets",
+        lambda: {"sitl": type("Asset", (), {"available": True})()},
+    )
+    monkeypatch.setattr("horus.worlds.builtin.assets_ready", lambda _a: True)
+    monkeypatch.setattr("horus.worlds.builtin.resolve_sitl_binary", lambda: (sitl_bin, parm_file))
+    monkeypatch.setattr("horus.worlds.builtin.resolve_default_parm", lambda _b, d: d / "default.parm")
+    monkeypatch.setattr("horus.worlds.builtin.compose_sitl_parms", lambda _s, p: p)
+    monkeypatch.setattr(
+        "horus.worlds.builtin.resolve_model_paths",
+        lambda: {"yolov8n": None, "reid": None},
+    )
+    monkeypatch.setattr("horus.worlds.builtin.wait_for_process_port", lambda *a, **k: None)
+    monkeypatch.setattr("horus.worlds.real_drone.wait_for_tcp_port", lambda *a, **k: True)
+
+    async def run() -> None:
+        store = StudioSettingsStore(tmp_path / "cfg")
+
+        procs1 = ProcessGroup()
+        monkeypatch.setattr(procs1, "spawn", fake_spawn)
+        ctx1 = WorldContext(
+            run_id="run_1",
+            run_dir=tmp_path / "run_1",
+            procs=procs1,
+            settings_store=store,
+            cwd=tmp_path,
+        )
+        ep1 = await BuiltinMuJoCoAdapter().start(ctx1, {"scene": "indoor_sar"})
+        assert ep1.mcp_url == f"http://127.0.0.1:{fixed_port}/mcp"
+        cfg1 = yaml.safe_load((ctx1.run_dir / "horus_studio.yaml").read_text(encoding="utf-8"))
+        assert cfg1["server"]["port"] == fixed_port
+        mcp_spawn1 = next(item for item in spawned if item[0] == "mcp")
+        assert mcp_spawn1[2] is not None
+        assert mcp_spawn1[2]["HORUS_MCP_TOKEN"] == ep1.mcp_token
+
+        # Second BuiltinMuJoCoAdapter start reuses exact same URL and token.
+        procs2 = ProcessGroup()
+        monkeypatch.setattr(procs2, "spawn", fake_spawn)
+        ctx2 = WorldContext(
+            run_id="run_2",
+            run_dir=tmp_path / "run_2",
+            procs=procs2,
+            settings_store=store,
+            cwd=tmp_path,
+        )
+        ep2 = await BuiltinMuJoCoAdapter().start(ctx2, {"scene": "indoor_sar"})
+        assert ep2.mcp_url == ep1.mcp_url
+        assert ep2.mcp_token == ep1.mcp_token
+
+        # Direct real_drone submode also binds the same fixed port and token.
+        procs3 = ProcessGroup()
+        monkeypatch.setattr(procs3, "spawn", fake_spawn)
+        ctx3 = WorldContext(
+            run_id="run_3",
+            run_dir=tmp_path / "run_3",
+            procs=procs3,
+            settings_store=store,
+            cwd=tmp_path,
+        )
+        ep3 = await RealDroneAdapter().start(
+            ctx3,
+            {"submode": "direct", "mavlink_connection": "udp:127.0.0.1:14550"},
+        )
+        assert ep3.mcp_url == ep1.mcp_url
+        assert ep3.mcp_token == ep1.mcp_token
+        cfg3 = yaml.safe_load((ctx3.run_dir / "horus_real.yaml").read_text(encoding="utf-8"))
+        assert cfg3["server"]["port"] == fixed_port
+
+    asyncio.run(run())
+
+
+def test_gazebo_and_gta_launch_reuse_persisted_mcp_token(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("HORUS_MCP_TOKEN", raising=False)
+    captured_tokens: list[str] = []
+
+    async def fake_launch(ctx: WorldContext, run_args, mcp_token: str, *, camera_stream: bool):
+        captured_tokens.append(mcp_token)
+        return ["echo", "stop"]
+
+    monkeypatch.setattr("horus.worlds.gazebo.launch_sim_container", fake_launch)
+    monkeypatch.setattr("horus.worlds.gta.launch_sim_container", fake_launch)
+    monkeypatch.setattr(os, "name", "posix")
+
+    ctx, procs = _make_ctx(tmp_path)
+
+    async def run() -> None:
+        ep_gz = await GazeboAdapter().start(ctx, {"action": "launch"})
+        ep_gta = await GtaAdapter().start(ctx, {"action": "launch"})
+        assert ep_gz.mcp_token
+        assert ep_gta.mcp_token == ep_gz.mcp_token
+        assert captured_tokens == [ep_gz.mcp_token, ep_gz.mcp_token]
+
+    try:
+        asyncio.run(run())
+    finally:
+        procs.close()

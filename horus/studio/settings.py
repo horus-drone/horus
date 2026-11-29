@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import stat
 from typing import Any, Mapping
@@ -22,6 +23,7 @@ SECRET_KEYS = (
     "OPENROUTER_API_KEY",
     "CUSTOM_API_KEY",
     "REMOTE_MCP_TOKEN",
+    "HORUS_MCP_TOKEN",
 )
 
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -207,6 +209,23 @@ class StudioSettingsStore:
             return stored
         env_val = os.environ.get(key)
         return env_val.strip() if env_val and env_val.strip() else None
+
+    def peek_mcp_token(self) -> str | None:
+        """Return the configured Drone board MCP token (env override first, then persisted secret)."""
+        env_val = os.environ.get("HORUS_MCP_TOKEN")
+        if env_val and env_val.strip():
+            return env_val.strip()
+        stored = self.load_secrets().get("HORUS_MCP_TOKEN")
+        return stored.strip() if stored and stored.strip() else None
+
+    def get_or_create_mcp_token(self) -> str:
+        """Return the stable Drone board MCP token, generating and persisting one if absent."""
+        existing = self.peek_mcp_token()
+        if existing:
+            return existing
+        token = secrets.token_urlsafe(24)
+        self.update_secrets({"HORUS_MCP_TOKEN": token})
+        return token
 
     def resolve_ai_config(self) -> dict[str, Any]:
         """Resolve effective AI provider, model, base_url, api_key, and configuration status."""
