@@ -169,3 +169,37 @@ def test_ensure_assets_skips_optional_reid_when_missing_from_release(tmp_path: P
     assert statuses["reid"].optional is True
     assert assets_ready(statuses) is True
     assert any(name == "reid" and state == "optional" for name, _, _, state in events)
+
+
+def test_ensure_assets_downloads_optional_reid_even_when_omitted_from_sha256sums(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HORUS_ASSETS_BASE_URL", "https://assets.example.test/release")
+    monkeypatch.delenv("HORUS_SITL_BIN", raising=False)
+    monkeypatch.delenv("HORUS_YOLO_MODEL", raising=False)
+    monkeypatch.delenv("HORUS_REID_MODEL", raising=False)
+
+    yolo_bytes = b"ONNX-YOLO-MOCK"
+    reid_bytes = b"ONNX-REID-MOCK"
+    files = {
+        "/release/yolov8n.onnx": yolo_bytes,
+        "/release/osnet_x0_25_msmt17.onnx": reid_bytes,
+        "/release/SHA256SUMS.txt": (
+            f"{hashlib.sha256(yolo_bytes).hexdigest()}  yolov8n.onnx\n"
+        ).encode("utf-8"),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = files.get(request.url.path)
+        if body is None:
+            return httpx.Response(404)
+        return httpx.Response(200, content=body, headers={"content-length": str(len(body))})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        statuses = ensure_assets(cache_dir=tmp_path, client=client, include_sitl=False)
+
+    assert statuses["yolov8n"].available is True
+    assert statuses["reid"].available is True
+    assert statuses["reid"].path == tmp_path / "models" / "osnet_x0_25_msmt17.onnx"
+    assert statuses["reid"].path.read_bytes() == reid_bytes

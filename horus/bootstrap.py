@@ -428,10 +428,6 @@ def ensure_assets(
         base_url = os.environ.get("HORUS_ASSETS_BASE_URL", ASSETS_BASE_URL)
         remote_sums = _fetch_sha256_sums(http, base_url)
         for spec in needed:
-            if spec.optional and remote_sums and spec.filename not in remote_sums:
-                if progress_cb is not None:
-                    progress_cb(spec.name, 0, 0, "optional")
-                continue
             expected_sha = spec.sha256 or remote_sums.get(spec.filename)
             if spec.kind == "sitl_archive":
                 archive_path = root / "downloads" / spec.filename
