@@ -650,7 +650,9 @@ class StudioSupervisor:
         board_log = run_dir / "mcp.log"
         board = self._procs.spawn(
             "sim_mcp",
-            ["docker", "exec", "--workdir", "/horus", "--env", "HORUS_MCP_TOKEN", _SIM_CONTAINER, "/opt/horus-venv/bin/horus-mcp"],
+            # PYTHONPATH=/horus runs the mounted checkout, not the copy baked into the image.
+            ["docker", "exec", "--workdir", "/horus", "--env", "PYTHONPATH=/horus", "--env", "PYTHONDONTWRITEBYTECODE=1",
+             "--env", "HORUS_MCP_TOKEN", _SIM_CONTAINER, "/opt/horus-venv/bin/horus-mcp"],
             cwd=str(Path.cwd()),
             env={**os.environ, "HORUS_MCP_TOKEN": mcp_token},
             log_path=str(board_log),
