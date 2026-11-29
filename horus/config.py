@@ -201,6 +201,7 @@ class PerceptionSettings:
     embedding_model: str = "models/osnet_x0_25_msmt17.onnx"
     grounder_url: str | None = "http://127.0.0.1:8100"
     max_fps: float = 5.0
+    detector_max_fps: float | None = None
     open_vocab_hz: float = 0.5
     vocabulary: list[str] = field(default_factory=list)
     onnx_intra_op_num_threads: int = 2
@@ -222,6 +223,7 @@ class PerceptionSettings:
             raise ValueError("perception.point_compensation must be full, track_only, or none")
         for name in ("max_fps", "open_vocab_hz", "ring_buffer_s"):
             _number(self, name, 0.0, low_open=True, section=section)
+        _number(self, "detector_max_fps", 0.0, low_open=True, optional=True, section=section)
         _number(self, "reference_view_dedupe_cos", 0.0, 1.0, section=section)
         _count(self, "render_width_px", 640, section=section)
         for name in (

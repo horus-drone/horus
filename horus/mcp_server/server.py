@@ -193,7 +193,7 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
     if isinstance(perc_patch, Mapping):
         cur_p = ctx.config.perception
         cfg_updates: dict[str, Any] = {}
-        for key in ("point_compensation", "render_width_px", "max_fps", "open_vocab_hz", "ring_buffer_s"):
+        for key in ("point_compensation", "render_width_px", "max_fps", "detector_max_fps", "open_vocab_hz", "ring_buffer_s"):
             if key in perc_patch and perc_patch[key] is not None:
                 cfg_updates[key] = perc_patch[key]
         new_p = replace(cur_p, **cfg_updates) if cfg_updates else cur_p
@@ -202,6 +202,7 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
             if hasattr(ctx.perception, "update_runtime_settings"):
                 ctx.perception.update_runtime_settings(
                     max_fps=perc_patch.get("max_fps"),
+                    detector_max_fps=perc_patch.get("detector_max_fps"),
                     open_vocab_hz=perc_patch.get("open_vocab_hz"),
                     ring_buffer_s=perc_patch.get("ring_buffer_s"),
                 )

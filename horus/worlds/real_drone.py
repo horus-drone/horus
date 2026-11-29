@@ -93,6 +93,7 @@ class RealDroneAdapter(WorldAdapter):
                     "detector_model": yolo_path,
                     "embedding_model": reid_path,
                     "max_fps": st.camera_max_fps,
+                    "detector_max_fps": st.detector_max_fps,
                     "open_vocab_hz": st.open_vocab_hz,
                     "ring_buffer_s": st.perception_ring_buffer_s,
                     "render_width_px": st.perception_render_width_px,

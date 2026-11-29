@@ -570,6 +570,7 @@ class StudioSupervisor:
             "link_loss_rth_delay_s": payload.get("link_loss_rth_delay_s", current.link_loss_rth_delay_s),
             "default_gimbal_pitch_deg": payload.get("default_gimbal_pitch_deg", current.default_gimbal_pitch_deg),
             "camera_max_fps": payload.get("camera_max_fps", current.camera_max_fps),
+            "detector_max_fps": payload.get("detector_max_fps", current.detector_max_fps),
             "open_vocab_hz": payload.get("open_vocab_hz", current.open_vocab_hz),
             "perception_render_width_px": payload.get(
                 "perception_render_width_px", current.perception_render_width_px
@@ -648,6 +649,7 @@ class StudioSupervisor:
                 "point_compensation": "full" if st.perception_point_compensation else "none",
                 "render_width_px": st.perception_render_width_px,
                 "max_fps": st.camera_max_fps,
+                "detector_max_fps": st.detector_max_fps,
                 "open_vocab_hz": st.open_vocab_hz,
                 "ring_buffer_s": st.perception_ring_buffer_s,
                 "yolo_enabled": st.perception_yolo_enabled,

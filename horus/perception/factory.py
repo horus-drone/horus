@@ -120,6 +120,7 @@ def create_perception_system(
         event_bus=event_bus,
         ignore_regions=settings.ignore_regions,
         yolo_detector=yolo_detector,
+        detector_max_fps=settings.detector_max_fps,
     )
 
 

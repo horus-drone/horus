@@ -36,6 +36,8 @@ def test_builtin_session_config_loads_with_the_strict_loader(tmp_path: Path, swi
     config = load_config(path)
 
     assert config.perception.point_compensation == mode
+    assert config.perception.max_fps == 30.0
+    assert config.perception.detector_max_fps == 5.0
     assert config.perception.ring_buffer_s == 7.5
     assert config.executor.control_hz == 20.0
     assert config.executor.telemetry_max_age_s == 2.5

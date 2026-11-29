@@ -363,3 +363,42 @@ def test_live_settings_apply_to_running_board_and_commander_without_restart(tmp_
         await supervisor.close()
 
     asyncio.run(run())
+
+
+def test_async_detector_does_not_block_30fps_camera_capture_loop() -> None:
+    import time
+    import numpy as np
+    from horus.perception.pipeline import PerceptionSystem
+    from horus.perception.tracker import PersistentTracker
+    from horus.perception.tracks import TrackerConfig
+    from horus.perception.types import Detection, Frame
+
+    class _SlowDetector:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def detect(self, image):
+            self.calls += 1
+            time.sleep(0.12)
+            return (Detection(bbox=(10.0, 10.0, 40.0, 60.0), confidence=0.9, class_name="person", class_id=0),)
+
+    det = _SlowDetector()
+    ps = PerceptionSystem(
+        det,
+        PersistentTracker(TrackerConfig()),
+        detector_max_fps=5.0,
+    )
+    img = np.zeros((64, 64, 3), dtype=np.uint8)
+    try:
+        t0 = time.perf_counter()
+        for idx in range(1, 11):
+            ps.process_frame(Frame(frame_id=idx, timestamp=float(idx) * 0.033, image=img))
+        elapsed = time.perf_counter() - t0
+        # 10 frames must not wait for 10 * 120ms synchronous detections.
+        assert elapsed < 0.1
+        time.sleep(0.18)
+        obs = ps.process_frame(Frame(frame_id=11, timestamp=0.4, image=img))
+        assert det.calls >= 1
+        assert len(obs.candidates) == 1
+    finally:
+        ps.close()

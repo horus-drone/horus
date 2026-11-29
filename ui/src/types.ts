@@ -133,6 +133,7 @@ export interface StudioSettingsData {
   link_loss_rth_delay_s: number;
   default_gimbal_pitch_deg: number;
   camera_max_fps: number;
+  detector_max_fps?: number;
   open_vocab_hz: number;
   perception_render_width_px?: number;
   perception_point_compensation?: boolean;

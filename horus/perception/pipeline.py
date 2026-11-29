@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
+import logging
 import math
 import statistics
 import threading
@@ -55,11 +57,23 @@ class PerceptionSystem:
         event_bus: EventBus | None = None,
         ignore_regions: Sequence[Sequence[float]] = (),
         yolo_detector: Any = None,
+        detector_max_fps: float | None = None,
     ) -> None:
         self.detector = detector
         self._enabled_detector = yolo_detector if yolo_detector is not None else (
             None if type(detector).__name__ == "_NullDetector" else detector
         )
+        self._detector_max_fps: float | None = (
+            float(detector_max_fps) if detector_max_fps is not None else None
+        )
+        self._detector_executor: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="horus-detector")
+            if self._detector_max_fps is not None
+            else None
+        )
+        self._detector_future: Future[tuple[tuple[Any, ...], float, int]] | None = None
+        self._latest_detections: tuple[Any, ...] = ()
+        self._last_detect_at: float = 0.0
         self.tracker = tracker
         self.ignore_regions = tuple(tuple(region) for region in ignore_regions)
         self.camera = camera
@@ -100,6 +114,23 @@ class PerceptionSystem:
         self._stats_lock = threading.Lock()
         self._frame_stats: deque[_FrameStats] = deque(maxlen=_STATS_WINDOW)
 
+    @staticmethod
+    def _run_detector_once(detector: Any, image: Any) -> tuple[tuple[Any, ...], float, int]:
+        started = time.perf_counter()
+        raw = tuple(detector.detect(image))
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        return raw, elapsed_ms, len(raw)
+
+    def _filter_ignored(self, detections: Sequence[Any], image: Any) -> tuple[Any, ...]:
+        if not self.ignore_regions or not detections:
+            return tuple(detections)
+        height, width = image.shape[:2]
+        return tuple(
+            detection
+            for detection in detections
+            if not in_ignore_region(detection.bbox, width, height, self.ignore_regions)
+        )
+
     def process_frame(self, frame: Frame) -> FrameObservation:
         """Detect/track and buffer a camera ``Frame``."""
         with self._lock:
@@ -110,17 +141,44 @@ class PerceptionSystem:
                 image=image,
                 pose=frame.pose,
             )
-            started = time.perf_counter()
-            detections = self.detector.detect(image) if self.mode == "active" else ()
-            detected_count = len(detections)
-            if self.ignore_regions and detections:
-                height, width = image.shape[:2]
-                detections = tuple(
-                    detection
-                    for detection in detections
-                    if not in_ignore_region(detection.bbox, width, height, self.ignore_regions)
-                )
-            detected = time.perf_counter()
+            detector_ms = 0.0
+            detected_count = 0
+            if self._detector_max_fps is None:
+                started = time.perf_counter()
+                detections = self.detector.detect(image) if self.mode == "active" else ()
+                detected_count = len(detections)
+                detections = self._filter_ignored(detections, image)
+                detector_ms = (time.perf_counter() - started) * 1000.0
+            else:
+                if self._detector_future is not None and self._detector_future.done():
+                    try:
+                        raw_dets, detector_ms, detected_count = self._detector_future.result()
+                        self._latest_detections = self._filter_ignored(raw_dets, image)
+                    except Exception:
+                        logging.getLogger(__name__).warning("Background detector failed", exc_info=True)
+                    finally:
+                        self._detector_future = None
+
+                is_active = self.mode == "active" and type(self.detector).__name__ != "_NullDetector"
+                if not is_active:
+                    self._latest_detections = ()
+                    detections = ()
+                else:
+                    now = time.monotonic()
+                    if (
+                        self._detector_future is None
+                        and self._detector_executor is not None
+                        and (now - self._last_detect_at) >= (1.0 / self._detector_max_fps)
+                    ):
+                        self._last_detect_at = now
+                        self._detector_future = self._detector_executor.submit(
+                            self._run_detector_once, self.detector, image.copy()
+                        )
+                    detections = self._latest_detections
+                    if detected_count == 0:
+                        detected_count = len(detections)
+
+            track_started = time.perf_counter()
             processed.candidates = self.tracker.update(detections, processed)
             finished = time.perf_counter()
             self.buffer.append(processed)
@@ -138,10 +196,10 @@ class PerceptionSystem:
                 self._frame_stats.append(
                     _FrameStats(
                         finished_at=finished,
-                        detector_ms=(detected - started) * 1000.0,
-                        tracker_ms=(finished - detected) * 1000.0,
+                        detector_ms=detector_ms,
+                        tracker_ms=(finished - track_started) * 1000.0,
                         detections=detected_count,
-                        ignored=detected_count - len(detections),
+                        ignored=max(0, detected_count - len(detections)),
                         candidates=len(processed.candidates),
                     )
                 )
@@ -219,29 +277,38 @@ class PerceptionSystem:
             if enabled:
                 if self._enabled_detector is not None:
                     self.detector = self._enabled_detector
+                    self._last_detect_at = 0.0
                     return True
                 return False
             from .factory import _NullDetector
 
             self.detector = _NullDetector()
+            self._latest_detections = ()
             return True
 
     def update_runtime_settings(
         self,
         *,
         max_fps: float | None = None,
+        detector_max_fps: float | None = None,
         open_vocab_hz: float | None = None,
         ring_buffer_s: float | None = None,
     ) -> None:
-        """Apply camera/grounder/buffer settings live without restarting perception."""
+        """Apply camera/detector/grounder/buffer settings live without restarting perception."""
         with self._lock:
             if max_fps is not None and self.camera is not None:
                 self.camera.config = replace(self.camera.config, fps_cap=float(max_fps))
+            if detector_max_fps is not None:
+                self._detector_max_fps = float(detector_max_fps)
+                if self._detector_executor is None:
+                    self._detector_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="horus-detector"
+                    )
             if open_vocab_hz is not None:
                 self.open_vocab.set_hz(float(open_vocab_hz))
             if ring_buffer_s is not None:
                 seconds = float(ring_buffer_s)
-                fps = float(self.camera.config.fps_cap) if self.camera is not None else 15.0
+                fps = float(self.camera.config.fps_cap) if self.camera is not None else 30.0
                 self.buffer.max_seconds = seconds
                 self.buffer.max_frames = max(1, math.ceil(fps * seconds))
 
@@ -271,6 +338,9 @@ class PerceptionSystem:
         with self._lock:
             self.camera_supervisor.stop()
             self.open_vocab.forget_finished_thread()
+            if self._detector_executor is not None:
+                self._detector_executor.shutdown(wait=False, cancel_futures=True)
+                self._detector_executor = None
 
     def camera_status(self) -> dict[str, Any]:
         """Return capture state and monotonic age of the latest camera frame."""

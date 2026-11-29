@@ -28,6 +28,7 @@ interface FlightDraft {
   landingStallS: number;
   gimbalPitch: number;
   maxFps: number;
+  detectorMaxFps: number;
   openVocabHz: number;
   renderWidthPx: number;
   ringBufferS: number;
@@ -51,7 +52,8 @@ function draftFromSettings(s?: Partial<StudioSettingsData>): FlightDraft {
     telemetryMaxAge: s?.telemetry_max_age_s ?? 1.5,
     landingStallS: s?.precision_landing_stall_s ?? 12,
     gimbalPitch: s?.default_gimbal_pitch_deg ?? -15,
-    maxFps: s?.camera_max_fps ?? 15,
+    maxFps: s?.camera_max_fps ?? 30,
+    detectorMaxFps: s?.detector_max_fps ?? 5,
     openVocabHz: s?.open_vocab_hz ?? 0.5,
     renderWidthPx: s?.perception_render_width_px ?? 640,
     ringBufferS: s?.perception_ring_buffer_s ?? 5.0,
@@ -167,6 +169,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
         precision_landing_stall_s: draft.landingStallS,
         default_gimbal_pitch_deg: draft.gimbalPitch,
         camera_max_fps: draft.maxFps,
+        detector_max_fps: draft.detectorMaxFps,
         open_vocab_hz: draft.openVocabHz,
         perception_render_width_px: draft.renderWidthPx,
         perception_ring_buffer_s: draft.ringBufferS,
@@ -387,14 +390,27 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               onChange={(v) => patch("gimbalPitch", v)}
             />
             <RangeRow
-              label="Perception Max FPS"
+              label="Camera Stream Max FPS"
               value={draft.maxFps}
               valueLabel={`${Math.round(draft.maxFps)} fps`}
               min={1}
               max={30}
               step={1}
+              hint="Live camera capture and MJPEG stream frame rate (decoupled from YOLO)."
               onChange={(v) => patch("maxFps", v)}
             />
+            {draft.yoloEnabled && (
+              <RangeRow
+                label="YOLO Detector Max FPS"
+                value={draft.detectorMaxFps}
+                valueLabel={`${Math.round(draft.detectorMaxFps)} fps`}
+                min={1}
+                max={15}
+                step={1}
+                hint="Runs YOLO in the background at this rate without slowing the 30 fps stream."
+                onChange={(v) => patch("detectorMaxFps", v)}
+              />
+            )}
             <RangeRow
               label="Open-Vocab Grounding Rate"
               value={draft.openVocabHz}
