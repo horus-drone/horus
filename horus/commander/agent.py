@@ -8,10 +8,12 @@ import asyncio
 import json
 import logging
 import os
+import sys
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
-from horus.commander.ai_views import AIView, AIViewStore
+from horus.commander.ai_views import AIView, AIViewStore, decode_image
 from horus.commander.backends import CommanderBackend, create_backend, redact_secret
 from horus.commander.intents import is_reset_command
 from horus.config import CommanderSettings
@@ -163,6 +165,7 @@ class HorusCommander:
             self._bound_event.set()
         self._rebind_event = asyncio.Event()
         self._session_task: asyncio.Task[None] | None = None
+        self._recent_backend_views: dict[tuple[str, int], float] = {}
 
     async def submit_task(self, text: str) -> str:
         """Queue a free-text operator request for the current mission."""
@@ -185,6 +188,7 @@ class HorusCommander:
         self._session_ready.clear()
         self._mission_active = False
         self._wake_policy.reset()
+        self._recent_backend_views.clear()
         current = asyncio.current_task()
         active_tasks = self._message_tasks | self._event_message_tasks
         for task in tuple(active_tasks):
@@ -384,7 +388,7 @@ class HorusCommander:
                         asyncio.create_task(self._forward_backend_records(member, role=role))
                         for role, member in self.crew.backends().items()
                     ]
-                event_task = asyncio.create_task(self._pump_events(session))
+                event_task = asyncio.create_task(self._pump_events(session, raw_session=raw_session))
                 while not self._stopped.is_set() and not self._rebind_event.is_set():
                     get_event = asyncio.create_task(self._events.get())
                     done, _ = await asyncio.wait(
@@ -492,10 +496,18 @@ class HorusCommander:
             return None
         tool_use_id = event.get("tool_use_id")
         frame_id = event.get("frame_id")
+        tool = str(event.get("tool") or "")
+        short_tool = tool.removeprefix("mcp__horus__")
+        if event.get("source") != "mcp-event" and type(frame_id) is int:
+            now = time.monotonic()
+            self._recent_backend_views[(short_tool, frame_id)] = now
+            stale = [k for k, ts in self._recent_backend_views.items() if now - ts > 10.0]
+            for k in stale:
+                self._recent_backend_views.pop(k, None)
         view = self.ai_views.add(
             image,
             str(event.get("mime_type") or "image/jpeg"),
-            str(event.get("tool") or ""),
+            tool,
             tool_use_id if isinstance(tool_use_id, str) else None,
             role=role,
             agent=agent,
@@ -509,6 +521,60 @@ class HorusCommander:
         if event.get("source"):
             kept["source"] = event["source"]
         return kept
+
+    async def _mirror_external_ai_view(self, session: Any, event: Mapping[str, Any]) -> None:
+        """Mirror an external MCP client's frame read into `ai_views` and the SSE feed."""
+        if session is None:
+            return
+        data = event.get("data")
+        if not isinstance(data, Mapping):
+            return
+        tool = str(data.get("tool") or "get_frame").removeprefix("mcp__horus__")
+        frame_id = data.get("frame_id")
+        now = time.monotonic()
+        if type(frame_id) is int:
+            seen_at = self._recent_backend_views.get((tool, frame_id))
+            if seen_at is not None and now - seen_at <= 5.0:
+                return
+        fetch_tool = "get_raw_frame" if tool == "get_raw_frame" else "get_frame"
+        try:
+            args: dict[str, Any] = {"passive": True}
+            if type(frame_id) is int:
+                args["frame_id"] = frame_id
+            result = await session.call_tool(fetch_tool, args)
+            if getattr(result, "isError", False) and "frame_id" in args:
+                result = await session.call_tool(fetch_tool, {"passive": True})
+            if getattr(result, "isError", False):
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("External AI view fetch skipped (%s): %s", fetch_tool, exc)
+            return
+        image_block = next(
+            (block for block in getattr(result, "content", []) if getattr(block, "type", None) == "image"),
+            None,
+        )
+        if image_block is None:
+            return
+        image_bytes = decode_image(getattr(image_block, "data", None))
+        if image_bytes is None:
+            return
+        role = data.get("role") if isinstance(data.get("role"), str) else None
+        agent = data.get("agent") if isinstance(data.get("agent"), str) else None
+        kept = self._keep_ai_view(
+            {
+                "source": "mcp-event",
+                "tool": tool,
+                "frame_id": frame_id if type(frame_id) is int else None,
+                "mime_type": getattr(image_block, "mimeType", None) or "image/jpeg",
+                "image": image_bytes,
+            },
+            role=role,
+            agent=agent,
+        )
+        if kept is not None:
+            self._append_event(kept)
 
     def _archive_ai_view(self, view: AIView) -> None:
         log = self.event_log
@@ -539,7 +605,7 @@ class HorusCommander:
         except OSError as exc:
             print(f"warning: could not archive commander AI view: {exc}", file=sys.stderr)
 
-    async def _pump_events(self, session: Any) -> None:
+    async def _pump_events(self, session: Any, *, raw_session: Any = None) -> None:
         cursor = 0
         pending: list[Mapping[str, Any]] = []
         last_flush = float("-inf")
@@ -566,6 +632,9 @@ class HorusCommander:
                     if isinstance(event_id, int):
                         cursor = max(cursor, event_id)
                     kind = event.get("kind")
+                    if kind == "ai_frame_viewed":
+                        await self._mirror_external_ai_view(raw_session or session, event)
+                        continue
                     if kind not in EVENT_KINDS:
                         continue
                     mirrored = {

@@ -1349,3 +1349,130 @@ def test_mjpeg_frame_and_spectator_streams_require_auth_and_stream_jpegs():
     assert any(b"X-Horus-Meta:" in m.get("body", b"") for m in frame_msgs[1:])
     assert spec_msgs[0]["status"] == 200
     assert any(b"--horusframe" in m.get("body", b"") for m in spec_msgs[1:])
+
+
+def test_external_mcp_frame_reads_populate_ai_views_and_deduplicate_builtin_views():
+    import base64
+
+    published: list[dict] = []
+    commander = HorusCommander(
+        "http://127.0.0.1:8000/mcp",
+        _TOKEN,
+        CommanderSettings(),
+        event_callback=published.append,
+    )
+    app = create_app(commander, _TOKEN)
+    b64_img = base64.b64encode(_PICTURE).decode("ascii")
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict]] = []
+
+        async def call_tool(self, name: str, args: dict):
+            self.calls.append((name, dict(args)))
+            block = type("ImgBlock", (), {"type": "image", "data": b64_img, "mimeType": "image/jpeg"})()
+            return type("Res", (), {"isError": False, "content": [block]})()
+
+    async def exercise():
+        session = _FakeSession()
+        # 1. External MCP caller calls get_frame (frame_id=42): commander mirrors passively.
+        await commander._mirror_external_ai_view(
+            session,
+            {
+                "kind": "ai_frame_viewed",
+                "data": {"tool": "get_frame", "frame_id": 42, "width": 320, "height": 240},
+            },
+        )
+        assert session.calls == [("get_frame", {"passive": True, "frame_id": 42})]
+        assert len(commander.ai_views) == 1
+        view = commander.ai_views.latest()
+        assert view is not None and view.frame_id == 42 and view.tool == "get_frame"
+
+        resp = await _get(app, f"/api/ai-view/{view.view_id}", {"Authorization": f"Bearer {_TOKEN}"})
+        assert resp.status_code == 200 and resp.content == _PICTURE
+
+        # 2. Built-in backend already recorded (get_frame, frame_id=99) -> external event deduplicated.
+        kept = commander._keep_ai_view(
+            {
+                "source": "anthropic",
+                "tool": "mcp__horus__get_frame",
+                "frame_id": 99,
+                "mime_type": "image/jpeg",
+                "image": _PICTURE,
+            }
+        )
+        assert kept is not None
+        commander._append_event(kept)
+        calls_before = len(session.calls)
+        await commander._mirror_external_ai_view(
+            session,
+            {
+                "kind": "ai_frame_viewed",
+                "data": {"tool": "get_frame", "frame_id": 99, "width": 320, "height": 240},
+            },
+        )
+        assert len(session.calls) == calls_before
+        assert len(commander.ai_views) == 2
+
+        # 3. External get_raw_frame mirrors using get_raw_frame(passive=True).
+        await commander._mirror_external_ai_view(
+            session,
+            {
+                "kind": "ai_frame_viewed",
+                "data": {"tool": "get_raw_frame", "frame_id": 100, "width": 640, "height": 480},
+            },
+        )
+        assert session.calls[-1] == ("get_raw_frame", {"passive": True, "frame_id": 100})
+        assert len(commander.ai_views) == 3
+
+    asyncio.run(exercise())
+    ai_view_events = [ev for ev in published if ev.get("kind") == "ai_view"]
+    assert len(ai_view_events) == 3
+
+
+def test_passive_get_frame_and_get_raw_frame_do_not_publish_ai_frame_viewed():
+    import numpy as np
+
+    from horus.config import HorusConfig
+    from horus.events import EventBus
+    from horus.mcp_server.context import ToolContext
+    from horus.mcp_server.perception import get_frame, get_raw_frame
+    from horus.perception import Frame
+
+    frame = Frame(
+        frame_id=7,
+        timestamp=1.0,
+        image=np.zeros((48, 64, 3), dtype=np.uint8),
+        candidates=(),
+        pose=None,
+    )
+
+    class _FakePerception:
+        def get_frame(self, frame_id=None):
+            return frame
+
+        def camera_status(self):
+            return {"camera": "streaming", "last_frame_age_s": 0.01, "reason": None}
+
+    bus = EventBus()
+    ctx = ToolContext(
+        mcp=type("FakeMCP", (), {})(),
+        config=HorusConfig(),
+        executor=object(),
+        flight=object(),
+        perception=_FakePerception(),
+        perception_unavailable_reason=None,
+        event_log=None,
+        image_publisher=None,
+        event_bus=bus,
+    )
+
+    get_frame(ctx, passive=True)
+    get_raw_frame(ctx, passive=True)
+    assert asyncio.run(bus.wait(0, 0.01)) == []
+
+    get_frame(ctx, passive=False)
+    get_raw_frame(ctx, passive=False)
+    events = asyncio.run(bus.wait(0, 0.01))
+    assert [ev["data"]["tool"] for ev in events] == ["get_frame", "get_raw_frame"]
+    assert all(ev["kind"] == "ai_frame_viewed" for ev in events)

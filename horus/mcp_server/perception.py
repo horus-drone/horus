@@ -8,13 +8,41 @@ import threading
 from typing import Any, Mapping
 
 from horus.mcp_server.context import ToolContext, candidate_result, observation_age, plain, to_json
+from horus.mcp_server.roles import agent_path, caller_role, crew_role
 
 _LOG = logging.getLogger(__name__)
 _SOM_CACHE_LOCK = threading.Lock()
 _SOM_CACHE: dict[int, tuple[tuple[Any, ...], Any]] = {}
 
 
-def _frame_tool_content(ctx: ToolContext, frame: Any, *, publish: bool = True) -> list[Any]:
+def _publish_ai_frame_viewed(
+    ctx: ToolContext, tool: str, frame_id: int, width: int, height: int
+) -> None:
+    """Notify connected control apps that an AI caller inspected a frame (without waking commander)."""
+    if ctx.event_bus is None:
+        return
+    role = caller_role(ctx.mcp) if hasattr(ctx.mcp, "get_context") else None
+    extra: dict[str, Any] = {}
+    member = crew_role(role)
+    if member is not None:
+        extra["role"] = member
+        path = agent_path(role)
+        if path is not None:
+            extra["agent"] = path
+    ctx.event_bus.publish(
+        "ai_frame_viewed",
+        f"{tool} frame {frame_id}",
+        tool=tool,
+        frame_id=frame_id,
+        width=width,
+        height=height,
+        **extra,
+    )
+
+
+def _frame_tool_content(
+    ctx: ToolContext, frame: Any, *, publish: bool = True, tool_name: str = "get_frame"
+) -> list[Any]:
     from mcp.server.fastmcp.utilities.types import Image
     from mcp.types import TextContent
 
@@ -46,6 +74,8 @@ def _frame_tool_content(ctx: ToolContext, frame: Any, *, publish: bool = True) -
             ctx.image_publisher.publish(payload)
         except Exception:
             _LOG.warning("Optional set-of-mark image publishing failed", exc_info=True)
+    if publish:
+        _publish_ai_frame_viewed(ctx, tool_name, payload.frame_id, payload.width, payload.height)
     timestamp, age = observation_age(frame)
     result = {
         "frame_id": payload.frame_id,
@@ -69,7 +99,7 @@ def _require_frame(ctx: ToolContext, frame_id: int | None = None) -> Any:
     return frame
 
 
-def get_frame(ctx: ToolContext, frame_id: int | None = None) -> list[Any]:
+def get_frame(ctx: ToolContext, frame_id: int | None = None, passive: bool = False) -> list[Any]:
     """Return a ≤640px set-of-mark JPEG and its current tracker candidate table.
 
     ``frame_id`` selects a retained camera frame; an expired ID is stale and raises
@@ -77,17 +107,23 @@ def get_frame(ctx: ToolContext, frame_id: int | None = None) -> list[Any]:
     target identities; any object can be targeted through set_vocabulary or by
     point(frame_id, description|box), which seeds a new tracker ID when needed.
     Candidate source identifies detector, open-vocabulary, or point-created tracks.
+    ``passive=True`` is for read-only displays: such a call is not logged, does not
+    count as supervisory-link contact and does not emit an AI-view event. Commanders
+    leave it false.
     """
-    return _frame_tool_content(ctx, _require_frame(ctx, frame_id))
+    return _frame_tool_content(
+        ctx, _require_frame(ctx, frame_id), publish=not passive, tool_name="get_frame"
+    )
 
 
-def get_raw_frame(ctx: ToolContext, frame_id: int | None = None) -> list[Any]:
+def get_raw_frame(ctx: ToolContext, frame_id: int | None = None, passive: bool = False) -> list[Any]:
     """Return the camera frame as a JPEG at source resolution with nothing drawn on it.
 
     No boxes, tracker IDs, labels or downscaling: use it to inspect what the marks or
     get_frame's 640 px reduction hide. ``frame_id`` selects a retained frame as for
     get_frame. Its pixels are source-image pixels, the geometry point(frame_id, box)
     takes. It names no targets: tracker IDs come only from get_frame/list_candidates.
+    ``passive=True`` is for read-only displays and emits no AI-view event.
     """
     from mcp.server.fastmcp.utilities.types import Image
     from mcp.types import TextContent
@@ -100,6 +136,8 @@ def get_raw_frame(ctx: ToolContext, frame_id: int | None = None) -> list[Any]:
         raise RuntimeError("perception returned a frame in an unsupported format")
     image_jpeg = render_raw_jpeg(frame)
     height, width = (int(size) for size in frame.image.shape[:2])
+    if not passive:
+        _publish_ai_frame_viewed(ctx, "get_raw_frame", frame.frame_id, width, height)
     timestamp, age = observation_age(frame)
     result = {
         "frame_id": frame.frame_id,
@@ -125,7 +163,9 @@ def list_candidates(ctx: ToolContext, passive: bool = False) -> list[Any]:
     displays: such a call is not logged, does not count as supervisory-link contact and
     does not replace the model's last set-of-mark view. Commanders leave it false.
     """
-    return _frame_tool_content(ctx, _require_frame(ctx), publish=not passive)
+    return _frame_tool_content(
+        ctx, _require_frame(ctx), publish=not passive, tool_name="list_candidates"
+    )
 
 
 def point(

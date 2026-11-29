@@ -28,6 +28,7 @@ export function VisualStage({
   const [preset, setPreset] = useState<"follow" | "overhead" | "orbit">("follow");
   const [showTof, setShowTof] = useState(true);
   const [aiThumbUrls, setAiThumbUrls] = useState<Record<string, string>>({});
+  const [selectedAiViewId, setSelectedAiViewId] = useState<string | null>(null);
   const [streamCandidates, setStreamCandidates] = useState<Candidate[] | null>(null);
   const [hasCanvasFrame, setHasCanvasFrame] = useState(false);
   const [streamFps, setStreamFps] = useState<number | null>(null);
@@ -41,6 +42,11 @@ export function VisualStage({
     .filter((e) => e.kind === "ai_view" && typeof e.view_id === "string")
     .slice(-10)
     .reverse();
+  const latestAiViewId = aiViews[0]?.view_id ? String(aiViews[0].view_id) : "";
+  const activeAiViewId =
+    selectedAiViewId && aiViews.some((ev) => String(ev.view_id) === selectedAiViewId)
+      ? selectedAiViewId
+      : latestAiViewId;
 
   useEffect(() => {
     setHasCanvasFrame(false);
@@ -112,6 +118,10 @@ export function VisualStage({
   }, [mode, isRunning, has3d, token, preset, showTof]);
 
   useEffect(() => {
+    setSelectedAiViewId(null);
+  }, [latestAiViewId]);
+
+  useEffect(() => {
     if (mode !== "aiviews" || !token) return;
     let active = true;
     for (const ev of aiViews) {
@@ -128,7 +138,7 @@ export function VisualStage({
     return () => {
       active = false;
     };
-  }, [mode, token, aiViews.length]);
+  }, [mode, token, latestAiViewId, aiViews.length]);
 
   const nudgeGimbal = (dp: number, dy: number) => {
     const np = Math.max(-90, Math.min(45, pitch + dp));
@@ -173,10 +183,10 @@ export function VisualStage({
         )}
 
         {mode === "aiviews" &&
-          (aiViews.length > 0 && aiThumbUrls[String(aiViews[0].view_id)] ? (
+          (aiViews.length > 0 && activeAiViewId && aiThumbUrls[activeAiViewId] ? (
             <img
-              src={aiThumbUrls[String(aiViews[0].view_id)]}
-              alt="Latest frame sent to AI model"
+              src={aiThumbUrls[activeAiViewId]}
+              alt="Camera frame viewed by AI"
               className="h-full w-full rounded-[6px] object-contain"
             />
           ) : (
@@ -224,13 +234,22 @@ export function VisualStage({
         <div className="flex shrink-0 flex-wrap gap-2 border-t border-border bg-surface px-4 py-2.5">
           {aiViews.slice(0, 6).map((ev) => {
             const id = String(ev.view_id);
+            const selected = id === activeAiViewId;
             return aiThumbUrls[id] ? (
-              <img
+              <button
                 key={id}
-                src={aiThumbUrls[id]}
-                alt={String(ev.tool || "ai view")}
-                className="h-14 w-[76px] rounded-[6px] border border-border object-cover"
-              />
+                type="button"
+                onClick={() => setSelectedAiViewId(id)}
+                className={`overflow-hidden rounded-[6px] border transition-colors cursor-pointer ${
+                  selected ? "border-accent ring-1 ring-accent" : "border-border hover:border-border-strong"
+                }`}
+              >
+                <img
+                  src={aiThumbUrls[id]}
+                  alt={String(ev.tool || "ai view")}
+                  className="h-14 w-[76px] object-cover"
+                />
+              </button>
             ) : null;
           })}
         </div>
