@@ -285,6 +285,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
           <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
             <div className="flex flex-col gap-2 px-4 py-3">
               <span className="text-[13px] font-medium text-primary">Inject AI Link Latency</span>
+              <span className="-mt-1 text-[11.5px] text-muted">Adds a delay to AI commands to test how the drone behaves on a slow connection.</span>
               <div className="grid grid-cols-4 gap-1 rounded-[9px] border border-border bg-surface p-1">
                 {[
                   { ms: 0, label: "0 ms" },
@@ -316,7 +317,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
                 checked={linkCut}
                 disabled={applyingShaper}
                 label="Cut AI MCP Link"
-                hint="Drops only AI pilot traffic; telemetry & emergency buttons stay live."
+                hint="Simulates a lost connection to the AI. The drone hovers, then returns home. HOLD / LAND / HOME buttons always keep working."
                 onChange={(next) => void applyShaper(delayMs, next)}
               />
             </div>
@@ -332,7 +333,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             <div className="flex items-center justify-between gap-3 px-4 py-3">
               <div className="flex flex-col gap-0.5">
                 <span className="text-[13px] font-medium text-primary">Live Perception Mode</span>
-                <span className="text-[11.5px] text-muted">Applies immediately to the running board.</span>
+                <span className="text-[11.5px] text-muted">Pause to stop object detection and save CPU. Resume any time.</span>
               </div>
               <div className="grid grid-cols-2 gap-1 rounded-[9px] border border-border bg-surface p-1">
                 {(["active", "paused"] as const).map((mode) => (
@@ -356,11 +357,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               <Switch
                 checked={draft.yoloEnabled}
                 label="YOLO Object Detection"
-                hint={
-                  draft.yoloEnabled
-                    ? "Runs onboard YOLOv8n proposals on incoming camera frames (applies live)."
-                    : "Disabled — skips YOLO inference (applies live)."
-                }
+                hint="Finds people and objects in the camera view. Turn off to save CPU if you only need the video feed."
                 onChange={(v) => patch("yoloEnabled", v)}
               />
             </div>
@@ -368,7 +365,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               <Switch
                 checked={draft.reidEnabled}
                 label="Neural ReID Tracking"
-                hint="Uses OSNet ONNX embeddings when installed, else color histogram (restart to apply)."
+                hint="Helps keep the same ID on a person after they briefly leave view. Uses a neural model when installed. Applies on next session start."
                 onChange={(v) => patch("reidEnabled", v)}
               />
             </div>
@@ -376,12 +373,13 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               <Switch
                 checked={draft.pointComp}
                 label="Point Compensation"
-                hint="Compensates target bearings for vehicle tilt during motion."
+                hint="Corrects target directions for drone tilt and movement, so pointing at something stays accurate while flying."
                 onChange={(v) => patch("pointComp", v)}
               />
             </div>
             <RangeRow
               label="Default Gimbal Pitch"
+              hint="Camera tilt used after takeoff. 0° looks straight ahead, -90° looks straight down."
               value={draft.gimbalPitch}
               valueLabel={`${Math.round(draft.gimbalPitch)}°`}
               min={-90}
@@ -391,28 +389,29 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Camera Stream Max FPS"
+              hint="How smooth the live camera view is. Higher looks smoother but uses more CPU. Does not slow down YOLO."
               value={draft.maxFps}
               valueLabel={`${Math.round(draft.maxFps)} fps`}
               min={1}
               max={30}
               step={1}
-              hint="Live camera capture and MJPEG stream frame rate (decoupled from YOLO)."
               onChange={(v) => patch("maxFps", v)}
             />
             {draft.yoloEnabled && (
               <RangeRow
                 label="YOLO Detector Max FPS"
+                hint="How many times per second YOLO looks for objects. Lower saves CPU; higher reacts faster to new objects."
                 value={draft.detectorMaxFps}
                 valueLabel={`${Math.round(draft.detectorMaxFps)} fps`}
                 min={1}
                 max={15}
                 step={1}
-                hint="Runs YOLO in the background at this rate without slowing the 30 fps stream."
                 onChange={(v) => patch("detectorMaxFps", v)}
               />
             )}
             <RangeRow
               label="Open-Vocab Grounding Rate"
+              hint="How often the visual grounder searches for your custom text targets (e.g. red backpack)."
               value={draft.openVocabHz}
               valueLabel={`${draft.openVocabHz.toFixed(1)} Hz`}
               min={0.1}
@@ -422,18 +421,18 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Frame Ring Buffer"
+              hint="How many seconds of recent camera frames are remembered so the AI can point at something it saw a moment ago."
               value={draft.ringBufferS}
               valueLabel={`${draft.ringBufferS.toFixed(1)} s`}
               min={1.0}
               max={15.0}
               step={0.5}
-              hint="How long recent frames stay addressable by frame_id for point()."
               onChange={(v) => patch("ringBufferS", v)}
             />
             <div className="flex items-center justify-between gap-3 px-4 py-3">
               <div className="flex flex-col gap-0.5">
                 <span className="text-[13px] font-medium text-primary">AI Render Width</span>
-                <span className="text-[11.5px] text-muted">Sharper frames use more tokens &amp; CPU.</span>
+                <span className="text-[11.5px] text-muted">Size of images sent to the AI. Larger is sharper but costs more tokens.</span>
               </div>
               <div className="grid grid-cols-3 gap-1 rounded-[9px] border border-border bg-surface p-1">
                 {[320, 480, 640].map((px) => (
@@ -463,16 +462,17 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
           <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
             <RangeRow
               label="Cruise Speed"
+              hint="Normal horizontal flying speed. Indoor rooms are capped at 2 m/s for safety."
               value={draft.flightSpeed}
               valueLabel={`${draft.flightSpeed.toFixed(1)} m/s`}
               min={0.3}
               max={12.0}
               step={0.1}
-              hint="Indoor scenes cap automatically at 2.0 m/s."
               onChange={(v) => patch("flightSpeed", v)}
             />
             <RangeRow
               label="Vertical Speed"
+              hint="How fast the drone climbs and descends during takeoff, landing, and altitude changes."
               value={draft.verticalSpeed}
               valueLabel={`${draft.verticalSpeed.toFixed(1)} m/s`}
               min={0.2}
@@ -482,6 +482,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Turn Rate"
+              hint="How fast the drone rotates in place when asked to turn."
               value={draft.turnRate}
               valueLabel={`${Math.round(draft.turnRate)} °/s`}
               min={10}
@@ -491,12 +492,12 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Link-Loss Auto-RTH Delay"
+              hint="If the AI stops responding, the drone hovers this long, then flies home automatically."
               value={draft.rthDelay}
               valueLabel={`${Math.round(draft.rthDelay)} s`}
               min={3}
               max={300}
               step={3}
-              hint="Hold duration before returning home when AI stops responding."
               onChange={(v) => patch("rthDelay", v)}
             />
           </div>
@@ -510,6 +511,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
           <div className="divide-y divide-border border-t border-border">
             <RangeRow
               label="Waypoint Arrival Tolerance"
+              hint="How close the drone must get to a target point before it counts as arrived. Smaller is more precise."
               value={draft.arrivalTolerance}
               valueLabel={`${draft.arrivalTolerance.toFixed(2)} m`}
               min={0.1}
@@ -519,6 +521,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Command Lease TTL"
+              hint="Longest time a single move command may run before it is cancelled as timed out."
               value={draft.commandTtl}
               valueLabel={`${Math.round(draft.commandTtl)} s`}
               min={5}
@@ -528,32 +531,32 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Control Loop Rate"
+              hint="How often flight commands are sent to the autopilot. Higher is smoother but uses a bit more CPU."
               value={draft.controlHz}
               valueLabel={`${Math.round(draft.controlHz)} Hz`}
               min={10}
               max={20}
               step={1}
-              hint="Velocity setpoint loop frequency sent to ArduPilot."
               onChange={(v) => patch("controlHz", v)}
             />
             <RangeRow
               label="Telemetry Freshness Limit"
+              hint="If position or heading data is older than this, the drone pauses instead of flying on stale information."
               value={draft.telemetryMaxAge}
               valueLabel={`${draft.telemetryMaxAge.toFixed(1)} s`}
               min={0.5}
               max={10.0}
               step={0.5}
-              hint="Maximum sample age before motion pauses for stale telemetry."
               onChange={(v) => patch("telemetryMaxAge", v)}
             />
             <RangeRow
               label="Precision Landing Stall Timeout"
+              hint="If landing on the AprilTag pad stops making progress for this long, the autopilot's normal LAND takes over."
               value={draft.landingStallS}
               valueLabel={`${Math.round(draft.landingStallS)} s`}
               min={3}
               max={60}
               step={1}
-              hint="Hands back to ArduPilot LAND if AprilTag descent stalls."
               onChange={(v) => patch("landingStallS", v)}
             />
           </div>
@@ -567,6 +570,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
           <div className="divide-y divide-border border-t border-border">
             <RangeRow
               label="Max Turns per Mission"
+              hint="Most tool-call rounds the built-in AI may use for one mission before it must stop."
               value={draft.aiMaxTurns}
               valueLabel={`${Math.round(draft.aiMaxTurns)}`}
               min={5}
@@ -576,6 +580,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Turn Timeout"
+              hint="Longest time the built-in AI may take to answer one step before it is cancelled."
               value={draft.aiTimeoutS}
               valueLabel={`${Math.round(draft.aiTimeoutS)} s`}
               min={30}
@@ -585,6 +590,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Max Output Tokens"
+              hint="Maximum length of one AI reply. Raise it if replies get cut off, especially with reasoning models."
               value={draft.aiMaxTokens}
               valueLabel={`${Math.round(draft.aiMaxTokens)}`}
               min={1000}
