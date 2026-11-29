@@ -50,7 +50,8 @@ export interface DroneState {
 
 export interface Candidate {
   id: number;
-  label: string;
+  label?: string;
+  class_name?: string;
   confidence?: number;
   distance_m?: number;
   bearing_deg?: number;
