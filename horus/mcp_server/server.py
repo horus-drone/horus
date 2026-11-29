@@ -16,6 +16,8 @@ from horus.event_log import JsonlEventLog, event_log_path_from_environment
 from horus.events import EventBus
 from horus.executor import HorusExecutor
 from horus.flight import FlightLink
+from horus.logging import add_logging_arguments, configure_logging, install_unhandled_exception_hooks
+from horus.paths import default_runs_dir
 from horus.mcp_server import flight as flight_tools
 from horus.mcp_server import guidance, maps, scene, tasks
 from horus.mcp_server import perception as perception_tools
@@ -69,7 +71,7 @@ class BearerTokenASGI:
 
 
 def _write_current_run_pointer(run_dir: Path) -> None:
-    pointer = Path("runs/horus/current-run")
+    pointer = default_runs_dir() / "horus" / "current-run"
     pointer.parent.mkdir(parents=True, exist_ok=True)
     temporary = pointer.with_name(f".{pointer.name}.{uuid4().hex}.tmp")
     try:
@@ -151,17 +153,22 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="run flight, emergency, and state tools without initializing the camera",
     )
+    add_logging_arguments(parser)
     args = parser.parse_args(argv)
-    logging.basicConfig(
-        level=getattr(logging, os.environ.get("HORUS_LOG_LEVEL", "INFO").upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
     config = load_config()
+    token = os.environ.get(config.server.auth_token_env)
+    configure_logging(
+        level=args.log_level,
+        fmt=args.log_format,
+        log_file=args.log_file,
+        component="mcp",
+        extra_secrets=[token],
+    )
+    install_unhandled_exception_hooks("horus.mcp_server")
     logging.getLogger(__name__).info(
         "HORUS config %s (perception.source %s)",
         os.environ.get("HORUS_CONFIG", "config/horus.yaml"), config.perception.source,
     )
-    token = os.environ.get(config.server.auth_token_env)
     if not token:
         raise SystemExit(f"{config.server.auth_token_env} must be set before starting HORUS MCP")
 
@@ -169,7 +176,7 @@ def main(argv: list[str] | None = None) -> None:
     run_dir = (
         Path(run_dir_override).expanduser()
         if run_dir_override
-        else Path("runs/horus")
+        else default_runs_dir() / "horus"
         / f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S.%fZ}_{uuid4().hex[:8]}"
     )
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -189,11 +196,11 @@ def main(argv: list[str] | None = None) -> None:
     unavailable_reason: str | None = None
     image_publisher = None
     live_publisher = None
-    # GTA V draws the camera view itself and no Gazebo GUI watches a GTA run: rendering and
-    # converting every frame for a gz topic there would only cost CPU.
-    gazebo_images = not config.perception.source.startswith("gta://")
+    # GTA V and Built-in 3D draw the camera view themselves and no Gazebo GUI watches them:
+    # rendering and converting every frame for a gz topic there would only cost CPU.
+    gazebo_images = not config.perception.source.startswith(("gta://", "sim://"))
     if not gazebo_images:
-        logging.getLogger(__name__).info("GTA frame source: Gazebo image publishers are off")
+        logging.getLogger(__name__).info("External/3D frame source: Gazebo image publishers are off")
     try:
         flight.connect()
         if gimbal is not None:
@@ -248,7 +255,14 @@ def main(argv: list[str] | None = None) -> None:
             event_bus=event_bus,
         )
         app = create_application(mcp, token)
-        uvicorn.run(app, host=config.server.host, port=config.server.port, log_level="info")
+        uvicorn.run(
+            app,
+            host=config.server.host,
+            port=config.server.port,
+            log_level="info",
+            log_config=None,
+            access_log=False,
+        )
     finally:
         if live_publisher is not None:
             live_publisher.close()

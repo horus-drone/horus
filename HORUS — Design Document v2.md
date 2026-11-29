@@ -31,20 +31,21 @@ The control priority is hardware/pilot override and autopilot failsafes, then op
 
 ```mermaid
 flowchart TD
-  Y["You"] --> R["Control app<br/>web page (horus/commander/web) or horus terminal"]
-  R --> C["AI pilot<br/>horus/commander, the commander"]
+  Y["You"] --> R["Control app (HORUS Studio)<br/>web app (horus/commander/web) or horus tui"]
+  R --> C["AI pilot + Studio supervisor<br/>horus/commander, horus/studio"]
   C -->|ask_planner| K["Crew<br/>planner, pilot, spotter, safety officer<br/>helpers under a member, one chat each"]
   R -.hold / land / home skip the AI.-> M
-  C <-->|asks / next move| LLM["AI model<br/>through omp, Claude Code, Anthropic or OpenAI"]
+  R -.operator session setup (start/stop world or drone link).-> W
+  C <-->|asks / next move| LLM["AI model<br/>through API (OpenAI, Anthropic, Gemini, local), Claude Code or omp"]
   K <-->|asks| LLM
-  C -->|MCP over tunnel| M["Drone board<br/>horus/mcp_server, computer on the drone"]
+  C -->|MCP over tunnel / loopback| M["Drone board<br/>horus/mcp_server, computer on the drone"]
   K -->|MCP, own role token| M
   M --> E["Flight moves<br/>horus/executor, one move at a time"]
   M --> P["Camera vision<br/>horus/perception, numbered objects"]
   P -.grounding and vocabulary.-> G["Grounding model<br/>loopback grounder"]
   E --> L["Autopilot link<br/>horus/flight"]
   L --> A["ArduPilot<br/>proximity avoidance, failsafes"]
-  A --> W["Test world<br/>Gazebo (sim/) OR GTA V (gta/)"]
+  A --> W["Test world (one per run)<br/>Built-in 3D (horus/world) OR Gazebo (sim/) OR GTA V (gta/)"]
   W -.camera frames.-> P
 ```
 
@@ -65,8 +66,9 @@ The diagram above is the target architecture. For these parts the table shows wh
 
 | Part | Built | Planned |
 | --- | --- | --- |
-| Control app (`horus/commander/web/`, `horus/repl/`) | The HORUS control app, built 2026-10-31: a web page on the laptop, served by the AI pilot service (see "Control app design" below), with mission box, news feed, live camera, drone state, map and HOLD / LAND / HOME buttons that skip the AI. Since 2026-11-01 the same page is also the phone app, installed from the user's tailnet (see "Phone app design" below). Since 2026-11-02 both show the pictures the AI received in the feed, and the phone has a Camera tab with them and an optional live view. The `horus` terminal remains a second control app: free text goes to the AI pilot, emergency words skip the AI. Any MCP client, such as Claude Code or Codex, can also connect to the drone board directly. | Decide the laptop's live camera cost on a real drone link (open question in "Phone app design"). |
-| Drone board (`horus/mcp_server/`) | Runs in the simulation container, on the laptop or on Koko. | Runs on the AM67A-class companion computer on the drone (see Flight controller and Hardware). |
+| Control app (`horus/commander/web/`, `horus/repl/`, `ui/`) | **HORUS Studio** (built 2026-11-26, phase 12C): Preact + TypeScript + Vite web app compiled into `horus/commander/web/` and started by `horus`, with Launchpad, Flight Deck (annotated camera, 3D spectator view, AI views, gimbal pad, offline-capable Tactical 2D Map with ToF ring, Mission Composer, Timeline), Fault Lab (AI link-cut/latency + Manual Flight Pad + Pre-Flight Checklist), Settings & Connections modal, and `?view=phone` PWA parity. `horus tui` remains as a terminal control app; MCP clients (Claude Code / Codex) can also connect directly. | Decide the laptop's live camera bandwidth cap on a real drone link. |
+| Test world (`horus/world/`, `sim/`, `gta/`) | **Built-in 3D test world** (`horus/world/`, built 2026-11-26, phase 12A): cross-platform Python/MuJoCo 3D world running real `arducopter` SITL (`--model JSON`), F450 dynamics, 7-beam ToF `DISTANCE_SENSOR` at 20 Hz, 2-axis MAVLink gimbal, textured SAR scenes (`indoor_sar`, `forest_sar`, `urban_plaza`, `procedural`) with AprilTag ID 0 pad, `sim://` pull-TCP camera, and 3D spectator view; alongside Gazebo Harmonic (`sim/`) and GTA V (`gta/`). | Publish immutable `assets-copter-4.7.1` GitHub release artifacts via `.github/workflows/release-assets.yml`. |
+| Drone board (`horus/mcp_server/`) | Runs natively on host via HORUS Studio (`horus`), via `horus mcp`, or in the simulation container / on Koko. | Runs on the AM67A-class companion computer on the drone (phase 4), with `horus-drone[board]`. |
 | Drone board link | Bearer token on every request, loopback-only listener; between machines an SSH tunnel carries and encrypts it. | Encryption built into the drone board's link, for the radio link to a real drone. |
 | Crew (`horus/commander/crew.py`) | Base crew complete 2026-11-15: planner, pilot, spotter and advisory safety officer, each with its own model chat, role token, prompt and checked answer contract. With a pilot configured, only the pilot has AI flight tools and `cancel`; the commander asks for legs and verifies tasks/telemetry independently. A board-enforced camera lease gives one role `look`; precision landing and the operator lock outrank it. Members can delegate to bounded read-only helpers, and since 2026-11-17 a helper below `commander.crew.depth` (default 2) can delegate again; each helper session has a random per-session crew endpoint token and a full agent path, and the Control app labels roles, helper paths. Recorded proof includes unit tests, real-model runs (including a real depth-2 chain), Gazebo flight and the GTA sorties described above. Planner and helper build history is recorded under phases 7–10 and History. | Specialists with their equipment. |
 | Route tool (`horus/maps/route.py`, `plan_route`) | A* on 5 m height cells in fixed-altitude and climb-over modes. The Drone board checks each returned leg against the height map and margins. The planner role has the tool; the safety officer does not. The GTA survey covers 2,927 of 2,928 tiles (index `757a498bed9b5d01`, 12 MB). A 1 km GTA route measured 0.41 s fixed and 1.32 s climb-over. HORUS-Bench trial configs can load procedural surveys. | Ordinary Gazebo profiles do not load height maps. |
@@ -394,6 +396,15 @@ watch were extended, not replaced.
   tunnel 18080 -> Koko:8000 still live; the phase used fresh tokens and separate ports, and touched
   none of those processes. The live simulation is untouched.
 
+#### Standalone HORUS Studio, built-in 3D test world, and documentation site (decided 2026-11-26, phases 12–13)
+
+Decided with the user on 2026-11-26 (`PLAN.md` phases 12 and 13, numbered after the crew and bench phases 8–11). Built 2026-11-26.
+
+- **One-line install and single `horus` command.** Normal users on Windows and Linux (and macOS) install HORUS with a single command (`install.sh` / `install.ps1` bootstrapping an isolated `uv` environment, or `uv tool install horus-drone` / `pip install horus-drone`) without Docker, Gazebo or GStreamer. Running `horus` starts the loopback **HORUS Studio** server, generates session tokens automatically, and opens the control app in the user's browser; `horus tui` opens the terminal control app and `horus mcp` runs the headless drone board.
+- **Operator Studio supervisor (`horus/studio/`).** Lives strictly on the operator side of the host service (`127.0.0.1`, authenticated by `HORUS_COMMANDER_TOKEN`, never exposed as an MCP tool to the AI model). It downloads and SHA-256-verifies missing ONNX models and the real `arducopter` SITL binary on demand (`horus/bootstrap.py`), starts and stops one session at a time (Built-in 3D world, Real Drone over serial/UDP/remote MCP, Gazebo or GTA V) inside OS-managed process groups / Windows Job Objects, stores AI provider credentials locally (`0600`, write-only to the UI), runs hardware pre-flight checks, and shapes/cuts the host AI-to-drone MCP link for cross-platform latency and `auto_rth` testing without touching MAVLink.
+- **Built-in 3D test world (`horus/world/`).** A cross-platform Python/MuJoCo 3D test world that runs real `arducopter` SITL (`--model JSON`) directly without `sim_vehicle.py`, feeds 7-beam ToF + downward rangefinder `DISTANCE_SENSOR` messages, drives a 2-axis MAVLink gimbal (`GimbalDeviceEndpoint`), renders textured indoor/forest/urban scenes with human meshes and an AprilTag landing pad over the pull-frame TCP camera protocol (`sim://`, bypassing GStreamer), and provides a second offscreen 3D follow/orbit spectator camera directly inside the web UI.
+- **Documentation site (`site/`).** An Astro Starlight documentation site published to `https://horus-drone.github.io/horus/` (also serving `install.sh` and `install.ps1`), paired with a concise, modern root `README.md`. Lecture deliverables under `docs/` stay untouched.
+
 ## Scope tiers
 
 The must-have core alone answers the research question; everything else is added only once the core flies reliably.
@@ -690,6 +701,8 @@ The source-by-source current-state research inventory is maintained in `horus_re
 Bench-specific comparators and statistical references are linked from the [HORUS-Bench spec](bench/README.md#related-work).
 
 ## History
+
+- **2026-11-26 — standalone HORUS Studio, built-in 3D test world, and Starlight docs decided** (phases 12–13): `horus` becomes a single cross-platform command (installed via `install.sh` / `install.ps1` or `uv`/`pip`) serving HORUS Studio (`ui/` -> `horus/commander/web/`, `horus/studio/`), with a built-in MuJoCo 3D test world (`horus/world/`) running real `arducopter` SITL (`--model JSON`) on Windows and Linux without Docker or GStreamer, zero-YAML API/hardware setup, a cross-platform fault/preflight lab, and an Astro Starlight documentation site in `site/` published at `https://horus-drone.github.io/horus/`. Diagram: updated Test world options and operator session setup arrow; core safety and flight paths unchanged.
 
 - **2026-11-23 — HORUS-Bench live checks on Koko (phase 11, in progress).** Port-filtered netem and the Gazebo smoke suite pass live. The Drone board now answers each MCP call with a JSON body instead of an SSE stream, like the crew server: closing an SSE stream early dropped the HTTP connection, so each call paid a new handshake and the AI saw about twice the configured link delay. The link probe and RTT recorder use one warm session with sequential samples. No new Drone board tool or diagram change. GTA bench runs remain blocked by Koko's free memory.
 

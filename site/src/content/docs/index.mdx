@@ -1,0 +1,123 @@
+---
+title: HORUS
+description: Safety-first, latency-tolerant autonomous drone supervision with ArduPilot and HORUS Studio.
+template: splash
+hero:
+  tagline: Natural-language autonomous drone supervision over unreliable radio links, with deterministic ArduPilot safety, onboard vision tracking, and a built-in 3D simulator.
+  image:
+    file: ../../assets/logo.svg
+  actions:
+    - text: Get Started in 60 Seconds
+      link: /horus/getting-started/quickstart/
+      icon: right-arrow
+    - text: Architecture & Safety
+      link: /horus/concepts/architecture/
+      variant: minimal
+---
+
+import { Card, CardGrid, Tabs, TabItem } from '@astrojs/starlight/components';
+
+## One-line install
+
+No pre-installed Python, `uv`, or `git` required. Installs HORUS, fetches SITL & vision models, and starts **HORUS Studio** automatically (set `HORUS_NO_START=1` to skip auto-launch):
+
+<Tabs syncKey="os">
+  <TabItem label="Windows (PowerShell)">
+    ```powershell
+    irm https://horus-drone.github.io/horus/install.ps1 | iex
+    ```
+  </TabItem>
+  <TabItem label="Linux / macOS">
+    ```sh
+    curl -LsSf https://horus-drone.github.io/horus/install.sh | sh
+    ```
+  </TabItem>
+</Tabs>
+
+After installation, launch **HORUS Studio** anytime with:
+
+```sh
+horus
+```
+
+<details>
+<summary><h3 style={{ display: "inline" }}>Install from source (development)</h3></summary>
+
+Clone the repository:
+
+```sh
+git clone https://github.com/horus-drone/horus.git
+cd horus
+```
+
+<Tabs syncKey="os">
+  <TabItem label="Windows (PowerShell)">
+    **With [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended):**
+    ```powershell
+    uv sync --python 3.12
+    uv run horus
+    ```
+    Or activate `.venv` once to run `horus` and `pytest` directly:
+    ```powershell
+    .\.venv\Scripts\Activate.ps1
+    horus
+    ```
+
+    <details>
+    <summary><strong>With <code>pip</code> (Python 3.10–3.13)</strong></summary>
+
+    ```powershell
+    python -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    pip install -e .
+    horus
+    ```
+
+    </details>
+  </TabItem>
+  <TabItem label="Linux / macOS">
+    **With [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended):**
+    ```sh
+    uv sync --python 3.12
+    uv run horus
+    ```
+    Or activate `.venv` once to run `horus` and `pytest` directly:
+    ```sh
+    source .venv/bin/activate
+    horus
+    ```
+
+    <details>
+    <summary><strong>With <code>pip</code> (Python 3.10–3.13)</strong></summary>
+
+    ```sh
+    python3 -m venv .venv
+    source .venv/bin/activate
+    pip install -e .
+    horus
+    ```
+
+    </details>
+  </TabItem>
+</Tabs>
+
+When running from source, `horus` automatically fetches missing SITL and ONNX models on first launch.
+
+</details>
+
+## Why HORUS?
+
+<CardGrid stagger>
+  <Card title="Deterministic Safety" icon="approve-check-circle">
+    ArduPilot owns flight stability, 7-beam ToF proximity avoidance, and hardware RC takeover (`PILOT`). Operator **HOLD / LAND / HOME** interrupts the AI immediately and locks out AI flight tools.
+  </Card>
+  <Card title="Latency-Tolerant Supervision" icon="rocket">
+    The cloud **AI model** picks one base move at a time while onboard **Camera vision** tracks numbered targets and compensates for radio RTT. If the AI goes quiet, the drone holds and returns home.
+  </Card>
+  <Card title="Zero-Setup 3D World" icon="laptop">
+    Built-in Python/MuJoCo **Test world** runs real ArduCopter 4.7.1 SITL (`--model JSON`) natively on Linux and Windows, with no Docker, Gazebo, or GStreamer required.
+  </Card>
+  <Card title="Bench to Field" icon="setting">
+    Connect USB/telemetry radios, companion computers (`horus mcp`), Gazebo Harmonic, GTA V, or the installable phone **Control app** over Tailscale.
+  </Card>
+</CardGrid>

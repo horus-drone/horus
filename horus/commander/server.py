@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import gzip
 import hashlib
 import hmac
 import json
 import os
 import signal
+import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import AsyncExitStack
@@ -26,6 +28,7 @@ from horus.commander.display import DisplayReader, DisplayUnavailable
 from horus.commander.intents import emergency_action, is_reset_command
 from horus.config import load_config
 from horus.event_log import _safe_value
+from horus.logging import configure_logging, install_unhandled_exception_hooks
 from horus.mcp_client import DEFAULT_MCP_URL
 
 
@@ -47,6 +50,15 @@ _STATIC_FILES = {
     "/icon-192.png": ("icon-192.png", b"image/png"),
     "/icon-512.png": ("icon-512.png", b"image/png"),
     "/icon-maskable-512.png": ("icon-maskable-512.png", b"image/png"),
+    "/scenes/indoor_sar.jpg": ("scenes/indoor_sar.jpg", b"image/jpeg"),
+    "/scenes/forest_sar.jpg": ("scenes/forest_sar.jpg", b"image/jpeg"),
+    "/scenes/urban_plaza.jpg": ("scenes/urban_plaza.jpg", b"image/jpeg"),
+    "/scenes/procedural.jpg": ("scenes/procedural.jpg", b"image/jpeg"),
+    "/scenes/gazebo.jpg": ("scenes/gazebo.jpg", b"image/jpeg"),
+    "/scenes/gta.jpg": ("scenes/gta.jpg", b"image/jpeg"),
+    "/scenes/direct_usb.jpg": ("scenes/direct_usb.jpg", b"image/jpeg"),
+    "/scenes/companion_board.jpg": ("scenes/companion_board.jpg", b"image/jpeg"),
+    "/scenes/grounder.jpg": ("scenes/grounder.jpg", b"image/jpeg"),
 }
 # Answers this large or larger are gzipped for clients that accept it (the phone's map).
 _GZIP_MIN_BYTES = 1024
@@ -74,6 +86,7 @@ class _EventHub:
         self._history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._subscribers: set[asyncio.Event] = set()
         self._next_id = 0
+        self._closed = False
         self._secrets = tuple(secret for secret in secrets if secret)
         # Helper endpoint tokens are random per session incarnation; this provider keeps active
         # and recently closed tokens out of records without pinning the list at service start.
@@ -81,6 +94,15 @@ class _EventHub:
         # Event ids restart at 1 with every service run; the stream sends this so a page that
         # reconnects with an old Last-Event-ID notices the restart and starts over from 0.
         self.run_id = uuid4().hex
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
+        for subscriber in tuple(self._subscribers):
+            subscriber.set()
 
     def publish(self, event: Mapping[str, Any]) -> dict[str, Any]:
         safe_event = _safe_value(dict(event))
@@ -119,10 +141,16 @@ class CommanderASGI:
     def __init__(
         self, commander: Any, token: str, history_size: int, display: Any = None,
         phone_token: str | None = None,
+        studio: Any = None,
     ):
         self.commander = commander
         self.display = display
+        self.studio = studio
         self._token = token
+        self._laptop_authorization = f"Bearer {token}".encode("utf-8")
+        self._phone_authorization = (
+            f"Bearer {phone_token}".encode("utf-8") if phone_token else None
+        )
         # The phone app's own token is accepted next to the laptop's; restarting the service
         # without it revokes the phone.
         self._expected_authorizations = tuple(
@@ -142,17 +170,60 @@ class CommanderASGI:
         # (version, JSON body, gzipped body). Tiles are not cached here: each is one passive call.
         self._map_index: tuple[str, bytes, bytes] | None = None
         self._map_index_lock = asyncio.Lock()
-        self._routes = {
+        self._routes: dict[str, tuple[str, Any]] = {
             "/task": ("POST", self._submit_task),
             "/emergency": ("POST", self._submit_emergency),
             "/reset": ("POST", self._reset_mission),
             "/events": ("GET", self._stream_events),
             "/api/state": ("GET", self._display_state),
             "/api/frame": ("GET", self._display_frame),
+            "/api/frame/stream": ("GET", self._display_frame_stream),
             "/api/map/index": ("GET", self._display_map_index),
             "/api/map/tile": ("GET", self._display_map_tile),
             "/api/map/live": ("GET", self._display_live_map),
         }
+        self._laptop_only_paths: frozenset[str] = frozenset({
+            "/api/studio/bootstrap",
+            "/api/studio/session/start",
+            "/api/studio/session/stop",
+            "/api/studio/session/restart",
+            "/api/studio/settings",
+            "/api/studio/ai/test",
+            "/api/studio/link-shaper",
+            "/api/studio/manual-move",
+            "/api/studio/hardware/ports",
+            "/api/studio/runs",
+            "/api/studio/mcp-configs",
+            "/api/studio/grounder",
+            "/api/studio/grounder/start",
+            "/api/studio/grounder/stop",
+            "/api/studio/phone",
+            "/api/studio/phone/serve",
+        })
+        if studio is not None:
+            self._routes.update({
+                "/api/studio/status": ("GET", self._studio_status),
+                "/api/studio/capabilities": ("GET", self._studio_capabilities),
+                "/api/studio/bootstrap": ("POST", self._studio_bootstrap),
+                "/api/studio/session/start": ("POST", self._studio_session_start),
+                "/api/studio/session/stop": ("POST", self._studio_session_stop),
+                "/api/studio/session/restart": ("POST", self._studio_session_restart),
+                "/api/studio/spectator-frame": ("GET", self._studio_spectator_frame),
+                "/api/studio/spectator-stream": ("GET", self._studio_spectator_stream),
+                "/api/studio/settings": ("GET|PUT", self._studio_settings),
+                "/api/studio/ai/test": ("POST", self._studio_ai_test),
+                "/api/studio/link-shaper": ("POST", self._studio_link_shaper),
+                "/api/studio/manual-move": ("POST", self._studio_manual_move),
+                "/api/studio/preflight": ("GET", self._studio_preflight),
+                "/api/studio/hardware/ports": ("GET", self._studio_hardware_ports),
+                "/api/studio/runs": ("GET", self._studio_runs),
+                "/api/studio/mcp-configs": ("GET", self._studio_mcp_configs),
+                "/api/studio/grounder": ("GET", self._studio_grounder),
+                "/api/studio/grounder/start": ("POST", self._studio_grounder_start),
+                "/api/studio/grounder/stop": ("POST", self._studio_grounder_stop),
+                "/api/studio/phone": ("GET", self._studio_phone),
+                "/api/studio/phone/serve": ("POST", self._studio_phone_serve),
+            })
 
         previous_callback = commander.event_callback
 
@@ -162,6 +233,13 @@ class CommanderASGI:
                 previous_callback(event)
 
         commander.event_callback = publish_commander_event
+        if studio is not None and hasattr(studio, "publish_event"):
+            if studio.publish_event is None:
+                studio.publish_event = self.event_hub.publish
+
+    def begin_shutdown(self) -> None:
+        """Close active SSE streams promptly so Uvicorn shuts down without timeout errors."""
+        self.event_hub.close()
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
@@ -184,10 +262,12 @@ class CommanderASGI:
 
         headers = _headers(scope)
         supplied = headers.get(b"authorization", b"")
-        authorized = False
-        for expected in self._expected_authorizations:  # compare against every token, always
-            authorized |= hmac.compare_digest(supplied, expected)
-        if not authorized:
+        is_laptop = hmac.compare_digest(supplied, self._laptop_authorization)
+        is_phone = (
+            self._phone_authorization is not None
+            and hmac.compare_digest(supplied, self._phone_authorization)
+        )
+        if not (is_laptop or is_phone):
             await _send_json(
                 send,
                 401,
@@ -203,10 +283,18 @@ class CommanderASGI:
             await _send_json(send, 404, {"error": "not found"})
             return
         allowed, handler = route
-        if scope.get("method", "GET").upper() != allowed:
+        method = scope.get("method", "GET").upper()
+        allowed_methods = allowed.split("|")
+        if method not in allowed_methods:
             await _send_json(
-                send, 405, {"error": "method not allowed"}, [(b"allow", allowed.encode("ascii"))]
+                send,
+                405,
+                {"error": "method not allowed"},
+                [(b"allow", ", ".join(allowed_methods).encode("ascii"))],
             )
+            return
+        if path in self._laptop_only_paths and not is_laptop:
+            await _send_json(send, 403, {"error": "operator laptop token required"})
             return
         await handler(scope, receive, send)
 
@@ -330,6 +418,7 @@ class CommanderASGI:
             return
         signal = self.event_hub.subscribe()
         disconnect = asyncio.create_task(_wait_for_disconnect(receive))
+        wake: asyncio.Task[bool] | None = None
         try:
             await send(
                 {
@@ -344,7 +433,7 @@ class CommanderASGI:
                     ],
                 }
             )
-            while not disconnect.done():
+            while not disconnect.done() and not self.event_hub.closed:
                 signal.clear()
                 available = self.event_hub.events_after(cursor)
                 if available:
@@ -362,6 +451,8 @@ class CommanderASGI:
                         cursor = event["id"]
                     continue
 
+                if self.event_hub.closed:
+                    break
                 wake = asyncio.create_task(signal.wait())
                 done, _ = await asyncio.wait(
                     {wake, disconnect}, timeout=15.0, return_when=asyncio.FIRST_COMPLETED
@@ -369,15 +460,27 @@ class CommanderASGI:
                 if disconnect in done:
                     wake.cancel()
                     await asyncio.gather(wake, return_exceptions=True)
+                    wake = None
                     return
                 if wake in done:
+                    wake = None
+                    if self.event_hub.closed:
+                        break
                     continue
                 wake.cancel()
                 await asyncio.gather(wake, return_exceptions=True)
+                wake = None
                 await send(
                     {"type": "http.response.body", "body": b": keep-alive\n\n", "more_body": True}
                 )
+            if self.event_hub.closed and not disconnect.done():
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except asyncio.CancelledError:
+            return
         finally:
+            if wake is not None and not wake.done():
+                wake.cancel()
+                await asyncio.gather(wake, return_exceptions=True)
             self.event_hub.unsubscribe(signal)
             if not disconnect.done():
                 disconnect.cancel()
@@ -416,6 +519,85 @@ class CommanderASGI:
 
     async def _display_frame(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         await self._display_reply(send, lambda display: display.frame())
+
+    async def _display_frame_stream(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        if self.display is None:
+            await _send_json(send, 503, {"error": "display reads are not configured"})
+            return
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        try:
+            fps = max(1, min(30, int((query.get("fps") or ["15"])[0])))
+        except ValueError:
+            fps = 15
+        period = 1.0 / fps
+        try:
+            first_payload = await self.display.frame()
+        except DisplayUnavailable as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(exc), self._token)})
+            return
+
+        disconnect = asyncio.create_task(_wait_for_disconnect(receive))
+        try:
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"multipart/x-mixed-replace; boundary=horusframe"),
+                    (b"cache-control", b"no-store"),
+                    (b"x-accel-buffering", b"no"),
+                ],
+            })
+            last_frame_id: Any = None
+            last_sent_at = 0.0
+            payload: dict[str, Any] | None = first_payload
+            while not disconnect.done() and not self.event_hub.closed:
+                started = time.monotonic()
+                if payload is None:
+                    try:
+                        payload = await self.display.frame()
+                    except DisplayUnavailable:
+                        break
+                frame_id = payload.get("frame_id")
+                now = time.monotonic()
+                if frame_id is None or frame_id != last_frame_id or (now - last_sent_at) >= 1.0:
+                    img_b64 = payload.get("image_base64")
+                    if isinstance(img_b64, str) and img_b64:
+                        jpeg = base64.b64decode(img_b64)
+                        meta = json.dumps(
+                            {
+                                "frame_id": frame_id,
+                                "candidates": payload.get("candidates") or payload.get("candidate_table") or [],
+                                "width": payload.get("width"),
+                                "height": payload.get("height"),
+                            },
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        part = (
+                            b"--horusframe\r\n"
+                            b"Content-Type: image/jpeg\r\n"
+                            + f"Content-Length: {len(jpeg)}\r\nX-Horus-Meta: {meta}\r\n\r\n".encode("utf-8")
+                            + jpeg
+                            + b"\r\n"
+                        )
+                        await send({"type": "http.response.body", "body": part, "more_body": True})
+                        last_frame_id = frame_id
+                        last_sent_at = now
+                payload = None
+                remaining = period - (time.monotonic() - started)
+                if remaining > 0:
+                    try:
+                        await asyncio.wait_for(asyncio.shield(disconnect), timeout=remaining)
+                    except asyncio.TimeoutError:
+                        pass
+            if not disconnect.done():
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except asyncio.CancelledError:
+            return
+        finally:
+            if not disconnect.done():
+                disconnect.cancel()
+            await asyncio.gather(disconnect, return_exceptions=True)
 
     async def _display_live_map(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         await self._display_reply(send, lambda display: display.live_map(), gzip_ok=_accepts_gzip(scope))
@@ -494,6 +676,241 @@ class CommanderASGI:
             await _send_json(send, 401, {"error": "unauthorized"}, [(b"www-authenticate", b"Bearer")])
             return
         await app(scope, receive, send)
+    # Operator-only HORUS Studio runtime management routes (never exposed as MCP tools).
+    async def _read_json_object(self, receive: Any, send: Any, *, allow_empty: bool = False) -> dict[str, Any] | None:
+        try:
+            body = await _read_body(receive)
+        except _ClientDisconnected:
+            return None
+        if not body.strip() and allow_empty:
+            return {}
+        try:
+            payload = json.loads(body)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            await _send_json(send, 400, {"error": "request body must be valid JSON"})
+            return None
+        if not isinstance(payload, dict):
+            await _send_json(send, 400, {"error": "request body must be a JSON object"})
+            return None
+        return payload
+
+    async def _studio_status(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, self.studio.status())
+
+    async def _studio_bootstrap(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send, allow_empty=True)
+        if payload is None:
+            return
+        try:
+            result = await self.studio.bootstrap_assets(
+                include_models=bool(payload.get("include_models", True)),
+                include_sitl=bool(payload.get("include_sitl", True)),
+            )
+        except Exception as exc:
+            await _send_json(send, 500, {"error": redact_secret(str(exc), self._token)})
+            return
+        await _send_json(send, 200, result)
+
+    async def _studio_session_start(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send, allow_empty=True)
+        if payload is None:
+            return
+        try:
+            result = await self.studio.start_session(payload)
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, result)
+
+    async def _studio_session_stop(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, await self.studio.stop_session())
+
+    async def _studio_session_restart(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        try:
+            result = await self.studio.restart_session()
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, result)
+
+    async def _studio_spectator_frame(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        preset = (query.get("preset") or ["follow"])[0]
+        show_tof = (query.get("tof") or ["1"])[0] not in {"0", "false", "no"}
+        try:
+            jpeg = await self.studio.spectator_frame(preset=preset, show_tof=show_tof)
+        except Exception as exc:
+            await _send_json(send, 503, {"error": str(exc)})
+            return
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", b"image/jpeg"),
+                (b"content-length", str(len(jpeg)).encode("ascii")),
+                (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+            ],
+        })
+        await send({"type": "http.response.body", "body": jpeg})
+
+    async def _studio_spectator_stream(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        preset = (query.get("preset") or ["follow"])[0]
+        show_tof = (query.get("tof") or ["1"])[0] not in {"0", "false", "no"}
+        try:
+            fps = max(1, min(30, int((query.get("fps") or ["25"])[0])))
+        except ValueError:
+            fps = 25
+        if not self.studio.status().get("spectator_url"):
+            await _send_json(send, 503, {"error": "No 3D spectator stream is active"})
+            return
+
+        disconnect = asyncio.create_task(_wait_for_disconnect(receive))
+        stream_gen = self.studio.stream_spectator_mjpeg(preset=preset, show_tof=show_tof, fps=fps)
+        try:
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"multipart/x-mixed-replace; boundary=horusframe"),
+                    (b"cache-control", b"no-store"),
+                    (b"x-accel-buffering", b"no"),
+                ],
+            })
+            async for chunk in stream_gen:
+                if disconnect.done() or self.event_hub.closed:
+                    break
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            if not disconnect.done():
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            if not disconnect.done():
+                try:
+                    await send({"type": "http.response.body", "body": b"", "more_body": False})
+                except Exception:
+                    pass
+        finally:
+            await stream_gen.aclose()
+            if not disconnect.done():
+                disconnect.cancel()
+            await asyncio.gather(disconnect, return_exceptions=True)
+
+    async def _studio_settings(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("method", "GET").upper() == "GET":
+            await _send_json(send, 200, self.studio.settings_store.public_view())
+            return
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        try:
+            view = self.studio.update_settings(payload)
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        await _send_json(send, 200, view)
+
+    async def _studio_ai_test(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, await self.studio.test_ai())
+
+    async def _studio_link_shaper(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        try:
+            updated = self.studio.link_shaper.configure(
+                delay_ms=payload.get("delay_ms"),
+                jitter_ms=payload.get("jitter_ms"),
+                link_cut=payload.get("link_cut"),
+            )
+        except (TypeError, ValueError) as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        state = {"delay_ms": updated.delay_ms, "jitter_ms": updated.jitter_ms, "link_cut": updated.link_cut}
+        self.event_hub.publish({"kind": "link_shaper_updated", **state})
+        await _send_json(send, 200, state)
+
+    async def _studio_manual_move(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        action = payload.get("action")
+        params = payload.get("params") if isinstance(payload.get("params"), Mapping) else {}
+        if not isinstance(action, str) or not action.strip():
+            await _send_json(send, 400, {"error": "action must be a non-empty string"})
+            return
+        try:
+            result = await self.studio.manual_move(action.strip(), params)
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, result)
+
+    async def _studio_preflight(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, {"items": await self.studio.preflight()})
+
+    async def _studio_hardware_ports(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, {"ports": self.studio.hardware_ports()})
+
+    async def _studio_runs(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, {"runs": self.studio.list_runs()})
+
+    async def _studio_capabilities(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        probe = (query.get("probe") or ["1"])[0] not in {"0", "false", "no"}
+        caps = await asyncio.to_thread(self.studio.capabilities, probe_external_tools=probe)
+        await _send_json(send, 200, {"capabilities": caps})
+
+    async def _studio_mcp_configs(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        include_token = (query.get("include_token") or ["0"])[0] in {"1", "true", "yes"}
+        await _send_json(send, 200, self.studio.mcp_configs(include_token=include_token))
+
+    async def _studio_grounder(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, self.studio.grounder_status())
+
+    async def _studio_grounder_start(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send, allow_empty=True)
+        if payload is None:
+            return
+        backend = str(payload.get("backend") or "auto")
+        port = int(payload.get("port") or 8100)
+        try:
+            res = self.studio.start_grounder(backend=backend, port=port)
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, res)
+
+    async def _studio_grounder_stop(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, self.studio.stop_grounder())
+
+    async def _studio_phone(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        status = await asyncio.to_thread(self.studio.phone_status)
+        await _send_json(send, 200, status)
+
+    async def _studio_phone_serve(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        action = str(payload.get("action") or "status").strip().lower()
+        try:
+            res = await asyncio.to_thread(self.studio.phone_serve_action, action)
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, res)
 
     async def _lifespan(self, receive: Any, send: Any) -> None:
         # The crew endpoint's MCP session manager runs from start-up to shutdown.
@@ -517,12 +934,14 @@ def create_app(
     history_size: int = _DEFAULT_HISTORY_SIZE,
     display: Any = None,
     phone_token: str | None = None,
+    studio: Any = None,
 ) -> CommanderASGI:
     """Create the HTTP/SSE app; a non-empty token is always required.
 
     ``display`` (a :class:`DisplayReader`) answers the control app's ``/api/*`` reads; without
     one they return 503. ``phone_token``, when given, is accepted as a second bearer token for
-    the phone app.
+    the phone app. ``studio`` attaches operator-only runtime management routes under
+    ``/api/studio/*``.
     """
     if token is None:
         token = os.environ.get("HORUS_COMMANDER_TOKEN")
@@ -530,7 +949,7 @@ def create_app(
         raise ValueError("HORUS_COMMANDER_TOKEN must be set to a non-empty value")
     if phone_token is not None and not phone_token.strip():
         phone_token = None
-    return CommanderASGI(commander, token, history_size, display, phone_token)
+    return CommanderASGI(commander, token, history_size, display, phone_token, studio=studio)
 
 
 def _accepts_gzip(scope: Mapping[str, Any]) -> bool:
@@ -598,6 +1017,14 @@ async def _wait_for_disconnect(receive: Any) -> None:
 
 class _ClientDisconnected(Exception):
     pass
+
+
+def _unwrap_error(exc: BaseException) -> BaseException:
+    sub = getattr(exc, "exceptions", None)
+    while isinstance(sub, (list, tuple)) and sub and isinstance(sub[0], BaseException):
+        exc = sub[0]
+        sub = getattr(exc, "exceptions", None)
+    return exc
 
 
 def _event_cursor(scope: Mapping[str, Any], headers: Mapping[bytes, bytes]) -> int | None:
@@ -725,6 +1152,11 @@ def main(argv: list[str] | None = None) -> None:
     commander = HorusCommander(server_url, mcp_token, config.commander, crew=crew)
     # The phone app's own token (optional); scripts/phone_serve.sh prints the phone address.
     phone_token = (os.environ.get("HORUS_COMMANDER_PHONE_TOKEN") or "").strip() or None
+    configure_logging(
+        component="commander",
+        extra_secrets=[command_token, mcp_token, phone_token],
+    )
+    install_unhandled_exception_hooks("horus.commander")
     # The control app's reads use their own session, never the AI pilot's.
     display = DisplayReader(server_url, mcp_token)
     app = create_app(commander, command_token, display=display, phone_token=phone_token)
@@ -743,17 +1175,36 @@ def main(argv: list[str] | None = None) -> None:
                 host=DEFAULT_HOST,
                 port=args.port,
                 log_level="info",
+                log_config=None,
+                access_log=False,
                 # An open control app keeps its /events stream open forever; without a bound,
                 # shutdown would wait for that page and the page would never see the restart.
                 timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_S,
             )
         )
+        loop = asyncio.get_running_loop()
+        orig_handle_exit = server.handle_exit
+
+        def _on_exit(sig: int, frame: Any) -> Any:
+            try:
+                loop.call_soon_threadsafe(app.begin_shutdown)
+            except RuntimeError:
+                pass
+            return orig_handle_exit(sig, frame)
+
+        server.handle_exit = _on_exit  # type: ignore[method-assign]
+
+        def _on_sigterm(signum: int, frame: Any) -> None:
+            try:
+                loop.call_soon_threadsafe(app.begin_shutdown)
+            except RuntimeError:
+                pass
+            server.should_exit = True
+
         # uvicorn re-raises a captured SIGTERM after its own shutdown, which would kill the process
         # before the cleanup below ends the Claude Code process; stop gracefully instead, as on
         # Ctrl-C (also while uvicorn's own handlers are not installed yet or no longer).
-        previous_sigterm = signal.signal(
-            signal.SIGTERM, lambda signum, frame: setattr(server, "should_exit", True)
-        )
+        previous_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
         commander_task = asyncio.create_task(commander.run())
         display_task = asyncio.create_task(display.run())
         server_task = asyncio.create_task(server.serve())
@@ -774,6 +1225,7 @@ def main(argv: list[str] | None = None) -> None:
                 raise RuntimeError("commander MCP session stopped unexpectedly")
             await server_task
         finally:
+            app.begin_shutdown()
             server.should_exit = True
             await commander.stop()
             display_task.cancel()

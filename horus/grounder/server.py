@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 
 from horus.grounder.backends import MODEL_IDS, create_backend
+from horus.logging import configure_logging, install_unhandled_exception_hooks
 from horus.perception.grounding import DEFAULT_BOX_THRESHOLD, DEFAULT_TEXT_THRESHOLD
 
 _LOG = logging.getLogger(__name__)
@@ -181,13 +182,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8100)
-    parser.add_argument("--model", choices=tuple(MODEL_IDS), default="grounding-dino-tiny")
+    parser.add_argument(
+        "--model",
+        "--backend",
+        dest="model",
+        choices=(*MODEL_IDS, "grounding-dino", "owlv2"),
+        default="grounding-dino-tiny",
+    )
     parser.add_argument("--threads", type=int, default=6)
     args = parser.parse_args(argv)
     if args.threads < 1:
         parser.error("--threads must be a positive integer")
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging(component="grounder")
+    install_unhandled_exception_hooks("horus.grounder")
     backend = create_backend(args.model, args.threads)
     _LOG.info("Loading %s on CPU with %d Torch threads", backend.model_id, args.threads)
     backend.load(warmup=True)

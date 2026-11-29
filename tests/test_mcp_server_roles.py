@@ -149,7 +149,9 @@ def test_without_a_planner_token_the_board_has_no_planner_role_and_logs_no_token
         with_planner = _board(serve, monkeypatch, create_mcp(HorusConfig(), _Executor(), FakeFlight(), None))
         with_pilot = _board(
             serve, monkeypatch, create_mcp(HorusConfig(), _Executor(), FakeFlight(), None), FULL_CREW)
-    messages = [record.getMessage() for record in caplog.records]
+    messages = [
+        record.getMessage() for record in caplog.records if record.name == "horus.mcp_server.server"
+    ]
     assert messages == [
         "Drone board roles: main",
         "Drone board flight authority: main (no pilot configured: the main token flies)",
