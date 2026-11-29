@@ -1,0 +1,28 @@
+---
+title: HORUS-Bench
+description: The evaluation bench, its port-filtered link emulation, compensation arms and evidence logs.
+---
+
+[HORUS-Bench](https://github.com/horus-drone/horus/blob/main/bench/README.md) evaluates six mission families in a Test world: Gazebo or GTA V (AprilTag landing is Gazebo only). Its governance tier tests authority rules without a model. Scripted clients measure specific behaviors, and AI pilot trials use Test world truth to score missions and estimate the Safe Mission Envelope. Instances are generated from per-family templates. A campaign file expands a matrix of code version × AI model × config arm × Test world into a resumable trial plan and run scripts; `horus-bench compare` tests the declared cell pairs. The [protocol](https://github.com/horus-drone/horus/blob/main/bench/README.md) defines the CLI, evidence bundle, and success criteria. It is not a report of results or a hardware safety claim.
+
+## Port-filtered link emulation
+
+HORUS-Bench uses port mode instead. It filters IPv4 loopback traffic to and from the Drone board's MCP port (normally 8000) and sets the uplink and downlink separately. This mode refuses protected simulator ports and a loopback root qdisc it does not own. Run `scripts/koko/netem/install.sh` once with `sudo` on Koko to install the restricted `/usr/local/sbin/horus-netem` wrapper. The following commands show its port mode:
+
+```text
+sudo -n /usr/local/sbin/horus-netem port-up PORT --up DELAY --down DELAY [--loss PCT | --gemodel P R 1-H 1-K] [--seed N] [--limit N]
+sudo -n /usr/local/sbin/horus-netem port-cut PORT
+sudo -n /usr/local/sbin/horus-netem port-restore PORT
+sudo -n /usr/local/sbin/horus-netem port-show
+sudo -n /usr/local/sbin/horus-netem port-down
+```
+
+`port-cut` drops both directions, including operator emergencies sent through the AI pilot. `port-restore` reapplies the previous delay and loss. `port-show` reports qdisc statistics. The queue limit defaults to 10,000 packets, there is no jitter, and seed support depends on `tc`.
+
+## Compensation arms
+
+The Drone board sets `perception.point_compensation`. `full` is the default and uses the compensation described above. `track_only` accepts an old-frame reference only if it can associate it with an existing track. `none` applies the old box to the latest frame without compensation and is a bench arm. The tool reports `compensation`; the AI pilot cannot set it in a call.
+
+## Evidence logs
+
+Both evidence logs are off by default. `server.evidence_log: true` keeps full non-image results for non-passive Drone board calls and writes JPEGs to `frames/` beside the board event log. Their paths are listed under `evidence_images`. Board events include `monotonic_s` for joining camera timestamps to wall time. `commander.evidence_log: true` writes the images delivered to the AI pilot to `ai_views/` beside its event log, with metadata in `ai_views.jsonl`. This archive is written before the in-memory view cap.

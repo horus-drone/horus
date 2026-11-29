@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { horusApi, initToken, saveToken, subscribeEvents } from "./api";
+import { FlightSettingsPanel } from "./components/FlightSettingsPanel";
 import { ManualFlightPanel } from "./components/ManualFlightPanel";
 import { PhoneView } from "./components/PhoneView";
 import { PreflightPanel } from "./components/PreflightPanel";
@@ -22,6 +23,8 @@ import { SystemLogsView } from "./components/SystemLogsView";
 import { TacticalMap } from "./components/TacticalMap";
 import { VisualStage } from "./components/VisualStage";
 import { WorldsView } from "./components/WorldsView";
+import { crewMember, eventHeading, eventText, shortTool } from "./feed";
+import { getAltitudeM, getBatteryPct, getGroundRangeM, getHorizontalSpeedMS } from "./telemetry";
 import { Button, StopSessionButton } from "./components/common/Button";
 import { CapabilityRequirements } from "./components/common/CapabilityRequirements";
 import { StatusBanner } from "./components/common/StatusBanner";
@@ -43,7 +46,7 @@ import type {
 } from "./types";
 
 type StageTab = "camera" | "3d" | "map" | "aiviews";
-type FlightPanelTab = "mission" | "manual" | "preflight";
+type FlightPanelTab = "mission" | "manual" | "preflight" | "settings";
 type ThemeMode = "system" | "dark" | "light";
 
 const NAV_GROUPS: Array<{
@@ -425,6 +428,10 @@ export function App() {
   }
 
   const veh = droneState?.vehicle;
+  const altM = getAltitudeM(veh);
+  const gndM = getGroundRangeM(veh);
+  const spdMS = getHorizontalSpeedMS(veh);
+  const batPct = getBatteryPct(veh);
   const activeScene = studioStatus?.scenes.find((s) => s.name === studioStatus?.scene);
   const running = sseState === "live" && studioStatus?.lifecycle === "running";
   const hasActiveSession =
@@ -626,19 +633,19 @@ export function App() {
               <div className="flex items-center gap-1.5">
                 <dt className="text-muted">ALT</dt>
                 <dd className="font-semibold text-primary">
-                  {typeof veh?.altitude_m === "number" ? `${veh.altitude_m.toFixed(2)}m` : "--"}
+                  {altM !== null ? `${altM.toFixed(2)}m` : "--"}
                 </dd>
               </div>
               <div className="flex items-center gap-1.5">
                 <dt className="text-muted">GND</dt>
                 <dd className="font-semibold text-primary">
-                  {typeof veh?.ground_range_m === "number" ? `${veh.ground_range_m.toFixed(2)}m` : "--"}
+                  {gndM !== null ? `${gndM.toFixed(2)}m` : "--"}
                 </dd>
               </div>
               <div className="flex items-center gap-1.5">
                 <dt className="text-muted">SPD</dt>
                 <dd className="font-semibold text-primary">
-                  {typeof veh?.speed_m_s === "number" ? `${veh.speed_m_s.toFixed(1)}m/s` : "--"}
+                  {spdMS !== null ? `${spdMS.toFixed(1)}m/s` : "--"}
                 </dd>
               </div>
               <div className="flex items-center gap-1.5">
@@ -648,7 +655,7 @@ export function App() {
               <div className="flex items-center gap-1.5">
                 <dt className="text-muted">BAT</dt>
                 <dd className="font-semibold text-primary">
-                  {typeof veh?.battery_pct === "number" ? `${veh.battery_pct.toFixed(0)}%` : "--"}
+                  {batPct !== null ? `${batPct.toFixed(0)}%` : "--"}
                 </dd>
               </div>
             </dl>
@@ -697,19 +704,19 @@ export function App() {
             <span>
               <span className="text-muted">ALT </span>
               <strong className="text-primary">
-                {typeof veh?.altitude_m === "number" ? `${veh.altitude_m.toFixed(1)}m` : "--"}
+                {altM !== null ? `${altM.toFixed(1)}m` : "--"}
               </strong>
             </span>
             <span>
               <span className="text-muted">GND </span>
               <strong className="text-primary">
-                {typeof veh?.ground_range_m === "number" ? `${veh.ground_range_m.toFixed(1)}m` : "--"}
+                {gndM !== null ? `${gndM.toFixed(1)}m` : "--"}
               </strong>
             </span>
             <span>
               <span className="text-muted">SPD </span>
               <strong className="text-primary">
-                {typeof veh?.speed_m_s === "number" ? `${veh.speed_m_s.toFixed(1)}` : "--"}
+                {spdMS !== null ? `${spdMS.toFixed(1)}` : "--"}
               </strong>
             </span>
             <span>
@@ -717,7 +724,7 @@ export function App() {
             </span>
             <span>
               <strong className="text-primary">
-                {typeof veh?.battery_pct === "number" ? `${veh.battery_pct.toFixed(0)}%` : "--"}
+                {batPct !== null ? `${batPct.toFixed(0)}%` : "--"}
               </strong>
             </span>
           </dl>
@@ -887,7 +894,7 @@ export function App() {
                   )}
                 </div>
 
-                {/* Right Flight Control Panel: Mission | Manual | Pre-Flight */}
+                {/* Right Flight Control Panel: Mission | Manual | Pre-Flight | Settings */}
                 <div className="flex min-h-[440px] flex-col bg-surface lg:min-h-0 lg:overflow-hidden">
                   <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4">
                     <div className="flex gap-5" role="tablist" aria-label="Flight control panel">
@@ -934,6 +941,20 @@ export function App() {
                         <span>Pre-Flight</span>
                         {preflightWorstStatus !== "idle" && <StatusDot status={preflightWorstStatus} />}
                       </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={flightPanelTab === "settings"}
+                        onClick={() => setFlightPanelTab("settings")}
+                        className={`inline-flex items-center gap-1.5 border-b-2 py-3 text-[13.5px] font-medium transition-colors cursor-pointer ${
+                          flightPanelTab === "settings"
+                            ? "border-primary text-primary"
+                            : "border-transparent text-secondary hover:text-primary"
+                        }`}
+                      >
+                        <span>Settings</span>
+                        {(linkCut || linkDelayMs > 0) && <StatusDot status={linkCut ? "danger" : "warn"} />}
+                      </button>
                     </div>
 
                     {flightPanelTab === "mission" && (
@@ -961,16 +982,19 @@ export function App() {
                             <div key={ev.id} className="px-4 py-3 text-[14px]">
                               <div
                                 className={`mb-1 font-mono text-[11.5px] uppercase tracking-wide ${
-                                  ev.kind === "emergency" ? "text-danger" : "text-muted"
+                                  ev.kind === "emergency" || ev.kind === "crew_error"
+                                    ? "text-danger"
+                                    : crewMember(ev)
+                                      ? "text-crew"
+                                      : "text-muted"
                                 }`}
                               >
-                                #{ev.id} · {ev.kind}
-                                {ev.tool ? ` · ${ev.tool}` : ""}
+                                #{ev.id} · {eventHeading(ev)}
                               </div>
                               {ev.kind === "tool_use" || ev.kind === "tool_result" ? (
                                 <details>
                                   <summary className="cursor-pointer font-medium text-secondary">
-                                    {String(ev.summary || ev.tool || ev.kind)}
+                                    {String(ev.summary || shortTool(ev.tool) || ev.kind)}
                                   </summary>
                                   <pre className="mt-2 overflow-x-auto font-mono text-[12px] text-muted">
                                     {JSON.stringify(ev, null, 2)}
@@ -978,7 +1002,7 @@ export function App() {
                                 </details>
                               ) : (
                                 <span className="leading-relaxed text-primary">
-                                  {String(ev.text || ev.summary || ev.error || ev.action || ev.target_label || "")}
+                                  {eventText(ev)}
                                 </span>
                               )}
                             </div>
@@ -1056,6 +1080,14 @@ export function App() {
                       items={preflight}
                       loading={loadingPreflight}
                       onRefresh={() => void loadPreflight(true)}
+                    />
+                  )}
+
+                  {flightPanelTab === "settings" && (
+                    <FlightSettingsPanel
+                      token={token}
+                      studioStatus={studioStatus}
+                      onUpdated={refreshStudio}
                     />
                   )}
                 </div>

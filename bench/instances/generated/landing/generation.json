@@ -1,0 +1,48 @@
+{
+  "argv": [
+    "--family",
+    "F5",
+    "--backend",
+    "gazebo",
+    "--split",
+    "calibration",
+    "--count",
+    "20",
+    "--seed-base",
+    "2020",
+    "--variant",
+    "precision_landing",
+    "--tier",
+    "scripted",
+    "--out",
+    "bench/instances/generated/landing",
+    "--suite-out",
+    "bench/suites/landing.yaml"
+  ],
+  "generator_git_rev": "ccde364b9b93cd12c22697f213bca2503563b9cf",
+  "seeds": {
+    "f5_gazebo_smoke_02020_precision_landing": 2020,
+    "f5_gazebo_smoke_02021_precision_landing": 2021,
+    "f5_gazebo_smoke_02022_precision_landing": 2022,
+    "f5_gazebo_smoke_02023_precision_landing": 2023,
+    "f5_gazebo_smoke_02024_precision_landing": 2024,
+    "f5_gazebo_smoke_02025_precision_landing": 2025,
+    "f5_gazebo_smoke_02026_precision_landing": 2026,
+    "f5_gazebo_smoke_02027_precision_landing": 2027,
+    "f5_gazebo_smoke_02028_precision_landing": 2028,
+    "f5_gazebo_smoke_02029_precision_landing": 2029,
+    "f5_gazebo_smoke_02030_precision_landing": 2030,
+    "f5_gazebo_smoke_02031_precision_landing": 2031,
+    "f5_gazebo_smoke_02032_precision_landing": 2032,
+    "f5_gazebo_smoke_02033_precision_landing": 2033,
+    "f5_gazebo_smoke_02034_precision_landing": 2034,
+    "f5_gazebo_smoke_02035_precision_landing": 2035,
+    "f5_gazebo_smoke_02036_precision_landing": 2036,
+    "f5_gazebo_smoke_02037_precision_landing": 2037,
+    "f5_gazebo_smoke_02038_precision_landing": 2038,
+    "f5_gazebo_smoke_02039_precision_landing": 2039
+  },
+  "template_sha256": {
+    "F5": "c41946d787bccbf1db538677b95691687a362638f9fec117ce05210183947b13"
+  }
+}

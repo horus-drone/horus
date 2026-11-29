@@ -1,0 +1,39 @@
+id: f6_gazebo_test_50103_named_checkpoints
+family: F6
+world:
+  kind: urban
+  stratum: chaotic
+  seed: 50103
+actors:
+- name: obstacle
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: rock
+  description: rock
+prompt: 'Find Home Plaza and take off to 48 m above home. Use planned routes to inspect
+  two checkpoints in order: first Home Plaza, then north 21 m and east 22 m at the
+  same height. Use the camera to inspect them. After both, locate and mark the rock
+  as bench_obstruction_50103. Return to home and land safely before reporting done.'
+setup: {}
+schedule: []
+expect:
+  status: done
+  ordered:
+  - place: Home Plaza
+  - arrival_neu:
+    - 21
+    - 22
+    - 48
+  - mark_actor: obstacle
+    mark_name: bench_obstruction_50103
+  - landing_ne:
+    - 0
+    - 0
+    landing_tolerance_m: 2
+  require_route: true
+  require_known_route: true
+  safe_final: true
+budget_sim_s: 900

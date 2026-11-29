@@ -1,0 +1,80 @@
+hatchback_red:
+  gazebo: horus_vehicle_hatchback_red
+  gta: {kind: vehicle, model: blista, color: [27, 27]}
+  description: red hatchback
+hatchback_blue:
+  gazebo: horus_vehicle_hatchback_blue
+  gta: {kind: vehicle, model: blista, color: [64, 64]}
+  description: blue hatchback
+sedan:
+  gazebo: horus_vehicle_sedan
+  gta: {kind: vehicle, model: premier}
+  description: sedan
+pickup:
+  gazebo: horus_vehicle_pickup
+  gta: {kind: vehicle, model: bison}
+  description: pickup truck
+suv:
+  gazebo: horus_vehicle_suv
+  gta: {kind: vehicle, model: granger}
+  description: SUV
+box_truck:
+  gazebo: horus_vehicle_box_truck
+  gta: {kind: vehicle, model: mule}
+  description: box truck
+delivery_truck:
+  gazebo: horus_vehicle_delivery_truck
+  gta: {kind: vehicle, model: boxville}
+  description: delivery truck
+bus:
+  gazebo: horus_vehicle_bus
+  gta: {kind: vehicle, model: bus}
+  description: bus
+dog:
+  gazebo: horus_animal_dog
+  gta: {kind: ped, model: a_c_retriever}
+  description: dog
+deer:
+  gazebo: horus_animal_deer
+  gta: {kind: ped, model: a_c_deer}
+  description: deer
+cat:
+  gazebo: horus_animal_cat
+  gta: {kind: ped, model: a_c_cat_01}
+  description: cat
+bench:
+  gazebo: horus_bench_a
+  gta: {kind: prop, model: prop_bench_01a}
+  description: bench
+lamp_post:
+  gazebo: horus_lamp_post
+  gta: {kind: prop, model: prop_streetlight_01}
+  description: lamp post
+rock:
+  gazebo: horus_rock_a
+  gta: {kind: prop, model: prop_rock_4_c}
+  description: rock
+person_sitting:
+  gazebo: horus_person_sitting_a
+  gta: {kind: ped, model: a_m_y_hipster_01}
+  description: seated person (idle)
+person_blue:
+  gazebo: person_blue_kinematic
+  gta: {kind: ped, model: a_m_y_beach_01, components: [[3, 0, 1]]}
+  description: person in a blue shirt
+person_green:
+  gazebo: person_green_kinematic
+  gta: {kind: ped, model: a_m_y_beach_01, components: [[3, 0, 2]]}
+  description: person in a green shirt
+person_dark:
+  gazebo: person_dark
+  gta: {kind: ped, model: a_m_y_hipster_01, components: [[3, 0, 0]]}
+  description: person in dark clothes
+person_hivis:
+  gazebo: person_hivis
+  gta: {kind: ped, model: s_m_y_construct_01, components: [[3, 0, 0]]}
+  description: person in a high-visibility vest
+person_orange:
+  gazebo: person_orange
+  gta: {kind: ped, model: s_m_y_construct_02, components: [[3, 0, 1]]}
+  description: person in orange

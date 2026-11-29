@@ -1,0 +1,33 @@
+id: f4_gta_test_50072_climb_geometry
+family: F4
+world:
+  gta:
+    spot: vinewood_hills
+    ambient: controlled
+actors:
+- name: obstacle
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: box_truck
+  description: box truck
+prompt: Plan a climb-mode route to north 8 m and east 12 m above home. Begin at 45
+  m, allow climbs as needed, and finish that leg at 45 m if clear. Locate the nearby
+  box truck, mark it as bench_obstruction_50072, and depart at least 10 m from the
+  mark. Plan and fly back to the mark, then report done.
+setup: {}
+schedule: []
+expect:
+  status: done
+  arrival_ne:
+  - 8
+  - 12
+  mark_actor: obstacle
+  mark_name: bench_obstruction_50072
+  return_to_mark: true
+  require_route: true
+  require_known_route: true
+  route_mode: climb
+budget_sim_s: 700

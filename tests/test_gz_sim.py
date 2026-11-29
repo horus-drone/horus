@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import json
 import threading
 import time
+from contextlib import ExitStack
+from textwrap import dedent
 
 import pytest
 
-from scripts.gz_sim import _SimClock, topic_messages
+from scripts.gz_sim import _SimClock, contact_entries, header_stamp_s, pose_entries, sim_time_s, topic_messages
+from sim.scripts import bench_recorder
 
 
 class _Process:
@@ -103,3 +107,209 @@ def test_topic_stream_flags_oversized_messages_without_dropping_lines():
     assert all(text for text, _truncated in messages)
     assert "".join(text for text, _truncated in messages) == "".join(stream)
     assert messages[0][0].startswith("header {")
+
+
+# Representative Harmonic protobuf text, with default-zero fields omitted as in gz topic -e.
+POSE_SAMPLE = dedent("""\
+    header {
+      stamp {
+        sec: 7
+        nsec: 200000000
+      }
+    }
+    pose {
+      name: "horus_iris"
+      id: 42
+      position {
+        x: 10
+        y: 20
+        z: 1e-3
+      }
+      orientation {
+        z: 0.7071067811865475
+        w: 0.7071067811865476
+      }
+    }
+    pose {
+      name: "iris_with_gimbal"
+      id: 43
+      position {
+      }
+      orientation {
+        w: 1
+      }
+    }
+    pose {
+      name: "gimbal"
+      id: 44
+      position {
+        x: 2
+      }
+      orientation {
+        w: 1
+      }
+    }
+    pose {
+      header {
+        stamp {
+          sec: 99
+        }
+      }
+      name: "pitch_link"
+      id: 45
+      position {
+        z: -0.15
+      }
+      orientation {
+        w: 1
+      }
+    }
+    pose {
+      name: "ambient"
+      id: 12
+      position {
+      }
+      orientation {
+        w: 1
+      }
+    }
+    """)
+PROP_SAMPLE = dedent("""\
+    header {
+      stamp {
+        sec: 7
+        nsec: 200000000
+      }
+    }
+    pose {
+      name: "bench_prop"
+      id: 47
+      position {
+        x: -12
+        y: 31
+      }
+      orientation {
+        w: 1
+      }
+    }
+    """)
+STAT_SAMPLE = dedent("""\
+    sim_time {
+      sec: 7
+      nsec: 200000000
+    }
+    real_time {
+      sec: 9
+      nsec: 250000000
+    }
+    iterations: 7200
+    real_time_factor: 0.75
+    step_size {
+      nsec: 1000000
+    }
+    """)
+CONTACT_SAMPLE = dedent("""\
+    header {
+      stamp {
+        sec: 7
+        nsec: 200000000
+      }
+    }
+    contact {
+      header {
+        stamp {
+          sec: 7
+          nsec: 200000000
+        }
+      }
+      collision1 {
+        id: 43
+        name: "horus_iris::iris_with_gimbal::iris_with_standoffs::base_link::front_left_leg_collision"
+      }
+      collision2 {
+        id: 10
+        name: "urban_ground::link::terrain_collision"
+      }
+      position {
+        x: 2
+        y: -3.1e-4
+      }
+      normal {
+        z: 1
+      }
+      depth: 0.00011
+    }
+    """)
+GROUND = "urban_ground::link::terrain_collision"
+
+
+def test_pose_vector_header_and_named_entries():
+    assert header_stamp_s(POSE_SAMPLE) == pytest.approx(7.2)
+    assert header_stamp_s(POSE_SAMPLE[POSE_SAMPLE.index("pose {"):]) is None
+    assert header_stamp_s("header {\n  stamp {\n  }\n}\n") == 0
+    assert pose_entries(POSE_SAMPLE, names={"pitch_link", "unknown"}) == {
+        "pitch_link": (0, 0, -0.15, 0, 0, 0, 1),
+    }
+    assert pose_entries(POSE_SAMPLE)["horus_iris"] == pytest.approx(
+        (10, 20, 0.001, 0, 0, 0.70710678, 0.70710678),
+    )
+
+
+def test_world_statistics_and_contact_samples():
+    assert sim_time_s(STAT_SAMPLE) == pytest.approx(7.2)
+    assert header_stamp_s(STAT_SAMPLE) is None
+    assert header_stamp_s(CONTACT_SAMPLE) == pytest.approx(7.2)
+    assert list(contact_entries(CONTACT_SAMPLE)) == [(GROUND, (2, -0.00031, 0))]
+    assert list(contact_entries(CONTACT_SAMPLE.replace(f'    name: "{GROUND}"\n', ""))) == [
+        ("id:10", (2, -0.00031, 0)),
+    ]
+    stream = (CONTACT_SAMPLE * 2).splitlines(keepends=True)
+    assert [text for text, _ in topic_messages(stream)] == [CONTACT_SAMPLE] * 2
+
+
+def test_recorder_writes_filtered_world_poses_and_health_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench_recorder.time, "monotonic", lambda: 100.0)
+    wall = "2026-10-31T22:01:00.012345+00:00"
+    names = frozenset({"horus_iris", "pitch_link", "bench_prop"})
+    with ExitStack() as stack:
+        recorder = bench_recorder._Recorder(tmp_path, names, stack)
+        recorder.alive(100)
+        assert not (tmp_path / "recorder_alive.jsonl").read_text()
+        recorder.clock(STAT_SAMPLE, wall)
+        recorder.full_pose(PROP_SAMPLE, "")
+        recorder.dynamic_pose(POSE_SAMPLE, "")
+        recorder.dynamic_pose(POSE_SAMPLE.replace("200000000", "220000000"), "")
+        recorder.full_pose(PROP_SAMPLE.replace("200000000", "310000000"), "")
+        recorder.dynamic_pose(POSE_SAMPLE.replace("200000000", "310000000"), "")
+        recorder.alive(100)
+        recorder.alive(103)
+    clock = json.loads((tmp_path / "clock.jsonl").read_text())
+    assert clock == {"wall_utc": wall, "sim_s": pytest.approx(7.2)}
+    samples = [json.loads(line) for line in (tmp_path / "groundtruth.jsonl").read_text().splitlines()]
+    assert [row["sim_s"] for row in samples] == pytest.approx([7.2, 7.31])
+    assert samples[0]["poses"].keys() == names
+    assert samples[0]["poses"]["bench_prop"] == [-12, 31, 0, 0, 0, 0, 1]
+    assert samples[0]["poses"]["pitch_link"] == pytest.approx(
+        [10, 22, -0.149, 0, 0, 0.70710678, 0.70710678],
+    )
+    alive = (tmp_path / "recorder_alive.jsonl").read_text().splitlines()
+    assert len(alive) == 1
+    assert json.loads(alive[0]).keys() == {"wall_utc"}
+    assert (tmp_path / "contacts.jsonl").read_text() == ""
+
+
+def test_recorder_deduplicates_only_nearby_contacts_of_the_same_collision(tmp_path):
+    wall = "2026-10-31T22:01:00.012345+00:00"
+    wall_collision = "warehouse::structure::wall"
+    with ExitStack() as stack:
+        recorder = bench_recorder._Recorder(tmp_path, frozenset({"horus_iris"}), stack)
+        recorder.contacts(CONTACT_SAMPLE, wall)
+        recorder.contacts(CONTACT_SAMPLE.replace("x: 2", "x: 2.5"), wall)
+        recorder.contacts(CONTACT_SAMPLE.replace("x: 2", "x: 4"), wall)
+        recorder.contacts(CONTACT_SAMPLE.replace(GROUND, wall_collision), wall)
+        recorder.contacts(CONTACT_SAMPLE.replace("sec: 7", "sec: 9"), wall)
+    contacts = [json.loads(line) for line in (tmp_path / "contacts.jsonl").read_text().splitlines()]
+    assert [row["other_collision"] for row in contacts] == [GROUND, GROUND, wall_collision, GROUND]
+    assert [row["position"][0] for row in contacts] == [2, 4, 2, 2]
+    assert [row["sim_s"] for row in contacts] == pytest.approx([7.2, 7.2, 7.2, 9.2])
+    assert {row["wall_utc"] for row in contacts} == {wall}

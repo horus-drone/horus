@@ -196,6 +196,42 @@ The outdoor camera is 640×480 with an 84° horizontal FOV. The Gazebo gimbal
 holds −45° until HORUS sends a setpoint, and `take_off` applies the outdoor config's
 `default_gimbal_pitch_deg: -45`; the indoor default remains 0°.
 
+## HORUS-Bench truth and maps
+
+The canonical and derived procedural airframes publish contact messages on
+`/horus/airframe/contact`. The world's Gazebo Contact system enables the sensor.
+The canonical airframes add it to the included `iris_with_standoffs` base link
+via [SDFormat parameter passing](https://sdformat.org/tutorials/specification/param_passing_tutorial/);
+the procedural derivation writes it directly into the base link.
+
+`sim/scripts/bench_recorder.py` writes the Test world evidence:
+
+| File | Source and purpose |
+| :--- | :--- |
+| `clock.jsonl` | `/world/<world>/stats`; joins wall UTC to simulation time. |
+| `groundtruth.jsonl` | `/world/<world>/dynamic_pose/info`; poses for the drone, camera link and instance actors, at up to 10 Hz in simulation time. |
+| `contacts.jsonl` | `/horus/airframe/contact`; simulation time, wall time, other collision and position. Repeated contacts within 1 m and 1 s are deduplicated. |
+| `recorder_alive.jsonl` | A liveness row each second. An empty contact log alone does not establish no contact. |
+
+`sim/scripts/bench_world.py` spawns and removes instance actors. Procedural
+placements use the instance seed and the world layout. Moving actors run
+through [`civilian_life.py`](scenarios/README.md) in group `bench`, with
+`actors.jsonl` as the trace.
+
+For the route and composed families, `sim/scripts/bench_maps.py <layout.json>
+--out DIR` builds `places.json` (an Overpass-style extract) and `heights/`
+(5 m HSRV cells with home ground at zero). The trial config sets the map
+provider to `osm`, loads those files and sets the SITL origin. Ordinary
+procedural profiles keep `map.provider: none`.
+
+See the [HORUS-Bench protocol](../bench/README.md) for launch commands, campaign
+files and scoring. GTA V bench trials use the mod's bench channel
+(`gta/horus_mod/README.md` "Bench channel"), `sim/scripts/bench_gta_tail.py` and
+per-spot maps built on the laptop by `scripts/koko/gta_spot_maps.sh SPOT SURVEY_DIR` and copied
+to Koko's `~/horus-bench/data/maps/gta/spots/`. A rebased GTA height
+map marks cells outside the source survey `UNSURVEYED` (-32767): `plan_route`
+treats them as unknown, not as water.
+
 ## GTA V world (no Gazebo)
 
 GTA V Enhanced can be the test world instead of Gazebo (`gta/horus_mod/README.md`). `run.sh start
@@ -230,8 +266,12 @@ scripts/koko/gta_game.sh start    # GTA with HorusGta.dll answers SITL on udp 90
   Gazebo profiles) that relays HORUS's setpoints to HorusGta.dll on udp
   `${HORUS_GTA_PHYSICS_ADDRESS}:5613` and the mod's measured attitude back from udp 5614
   (`gta/horus_mod/README.md` "Gimbal"). ArduPilot takes no part. Until HORUS points it the gimbal
-  rests at −45° pitch, yaw 0. The device publishes only what the mod measures, so before the
-  game's first status HORUS has no gimbal attitude and refuses `look`.
+  rests at −45° pitch, yaw 0. The device publishes only what the mod measures, so `look` works
+  once the game's first status has reached it; `get_state` reports that measured `gimbal`.
+- **Camera:** `look(pitch_deg, yaw_deg)` points the gimbal, yaw relative to the nose; the direction
+  holds through later moves until changed. In game on 2026-11-03 the measured attitude reached
+  each setpoint within 0.5° and the frames differed as commanded (`gta/horus_mod/README.md`
+  "Checked in game").
 - ArduPilot's clock is the sum of HorusGta's timestamp steps. Its `time_boot_ms` is physics
   time, which runs slower than wall time when the real-time factor is below 1 (0.46–1.00 per 5 s
   in a checked session). Compare telemetry with GTA traces by physics time, not by receive time.
@@ -271,6 +311,36 @@ Checked on Koko on 2026-10-20:
   FOV (84°) must match HorusGta.ini's `[physics] hfov_deg`. GTA has no geofence: no boundary
   around home, no ceiling and no floor. Obstacles are left to ArduPilot's proximity avoidance on
   the emulated ToF beams.
+
+### GTA height survey
+
+`plan_route` needs the top-surface heights of the GTA map, which no map file has (the navmesh has
+holes where buildings stand). HorusGta's survey mode measures them (the game running, SITL not):
+it casts one ray straight down per 5 m cell, 250 m tile by 250 m tile, and writes the top surface
+(buildings, terrain, trees) to the mod's `scripts/HorusGtaSurvey/` folder. `gta/horus_mod/README.md`
+"Survey" has the file formats.
+
+```bash
+scripts/koko/gta_survey.sh start --box -500,-500,500,500   # metres N/E of home: min_n,min_e,max_n,max_e
+scripts/koko/gta_survey.sh start --whole-map               # bounds of data/maps/gta/tiles/index.json
+scripts/koko/gta_survey.sh status
+scripts/koko/gta_survey.sh stop
+scripts/koko/gta_survey.sh fetch /tmp/gta-survey           # tiles, survey.json, progress.json
+python scripts/maps/build_gta_heights.py /tmp/gta-survey   # -> data/maps/gta/heights/
+```
+
+The script refuses to start while a `horus-sim` container runs (the survey suspends while SITL
+frames arrive), and the mod never surveys while SITL is connected. A survey resumes after the tiles
+already in its folder, retrying unloaded tiles. `build_gta_heights.py` checks every tile and the
+survey's origin, and writes `index.json` and gzipped `<x>_<y>.bin.gz` tiles; the same survey gives
+the same bytes and version. `config/horus_gta.yaml` reads the result through
+`map.heights_path: data/maps/gta/heights`; `data/` is gitignored and rsync to Koko leaves it out,
+so copy the directory to Koko's `~/horus-loop/data/maps/gta/heights` by hand (done for the
+2026-11-14 map). That survey covers the whole map bounds: 2,927 of 2,928 250 m tiles, 7,317,500
+cells, 65.17 % no-hit (the ocean), index version `757a498bed9b5d01`, 12 MB on disk; tile `[-9, 6]`
+is unloaded and listed in the index. On it `plan_route` measured 0.41 s fixed and 1.32 s
+climb-over for a 1 km route (ledger C4). A world with no `index.json` there has no heights, and
+`plan_route` answers `no height map for this world`.
 
 HORUS itself runs in the same container, against SITL on 5760 and GTA frames on 5610. A GTA run
 is smoked like this, with Gazebo stopped (`run.sh` refuses otherwise). Run it on Koko in `~/horus`,

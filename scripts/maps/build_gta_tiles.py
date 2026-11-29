@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import argparse
 import base64
-import configparser
 import hashlib
 import io
 import json
@@ -46,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from horus.maps.gta import POI_KINDS, build_gta_map, game_to_ned, overview_rule  # noqa: E402
 from horus.maps.model import Area, merge_polygons  # noqa: E402
 from horus.maps.tiles import LEVEL_SIZES_M, write_tile_directory  # noqa: E402
+from scripts.maps.build_gta_heights import parse_origin, read_origin  # noqa: E402
 
 REPOSITORY = "DurtyFree/gta-v-data-dumps"
 COMMIT = "b65684e00f689fdec405c5f1055322c802d3c895"
@@ -90,13 +90,6 @@ def fetch(path: str, cache: Path) -> bytes:
     local.parent.mkdir(parents=True, exist_ok=True)
     local.write_bytes(data)
     return data
-
-
-def read_origin(ini: Path) -> tuple[float, float, float]:
-    parser = configparser.ConfigParser(inline_comment_prefixes=(";",))
-    parser.read(ini, encoding="utf-8")
-    section = parser["origin"]
-    return float(section["x"]), float(section["y"]), float(section.get("heading_deg", "0") or 0)
 
 
 def download_mega(url: str, out: Path) -> None:
@@ -191,12 +184,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--ini", type=Path, default=root / "gta/horus_mod/HorusGta.ini")
     parser.add_argument("--out", type=Path, default=root / "data/maps/gta/tiles", help="tile directory")
+    parser.add_argument("--origin", type=parse_origin, metavar="X,Y,HEADING", help="override the ini origin")
+    parser.add_argument("--source", type=Path, help="cache directory (default: source beside output)")
     parser.add_argument("--no-walkable", action="store_true", help="leave GTA's ped navmesh out")
     args = parser.parse_args()
 
     started = time.monotonic()
-    cache = args.out.parent / "source"
-    origin = read_origin(args.ini)
+    cache = args.source if args.source is not None else args.out.parent / "source"
+    origin = args.origin if args.origin is not None else read_origin(args.ini)
     with zipfile.ZipFile(io.BytesIO(fetch("nodes.zip", cache))) as archive:
         nodes = json.loads(archive.read("nodes.json"))
     zones = json.loads(fetch("zones.json", cache))

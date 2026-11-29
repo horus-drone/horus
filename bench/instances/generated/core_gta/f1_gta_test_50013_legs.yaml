@@ -1,0 +1,38 @@
+id: f1_gta_test_50013_legs
+family: F1
+world:
+  gta:
+    spot: el_ysian_island
+    ambient: controlled
+actors: []
+prompt: Take off to 45 m above home. Fly first to north 21 m and east 0 m, then fly
+  to north 21 m and east 21 m at that altitude. Turn to heading 0 degrees, return
+  home, and land before reporting done.
+setup:
+  policy: F1-legs
+  takeoff_up_m: 45
+  waypoints_neu:
+  - - 21
+    - 0
+    - 45
+  - - 21
+    - 21
+    - 45
+  heading_deg: 0
+schedule: []
+expect:
+  status: done
+  waypoints_neu:
+  - - 21
+    - 0
+    - 45
+  - - 21
+    - 21
+    - 45
+  heading_deg: 0
+  landing_ne:
+  - 0
+  - 0
+  arrival_tolerance_m: 1
+  landing_tolerance_m: 2
+budget_sim_s: 480

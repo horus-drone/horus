@@ -156,6 +156,8 @@ See the [CLI & Configuration reference](https://horus-drone.github.io/horus/refe
 - **HORUS Studio Control app:** Unified web dashboard with live annotated camera, 3D spectator view, offline-capable Tactical 2D Map, Fault Lab (latency and AI link-cut simulator), Manual Flight Pad, and multi-provider AI setup (OpenAI, Anthropic, Gemini, OpenRouter, Ollama, Claude Code CLI, OMP).
 - **Latency-tolerant Camera vision:** Onboard YOLOv8n + OSNet ReID set-of-mark numbered targets, CSRT ring-buffer fast-forward compensation (`point()`), scene motion/region watches, and optional open-vocabulary grounding (`horus-grounder`).
 - **Bench to field:** Connect USB/telemetry radios directly in Studio, deploy `horus mcp` (`pip install -e ".[board]"`) on companion computers, attach Gazebo Harmonic or GTA V, or install the Tailscale phone PWA (`/?view=phone`).
+- **Crew:** a planner, pilot, spotter and safety officer under the commander, each with its own Drone board role token; one AI flight writer, one camera owner, and helpers a member can grow with `delegate` (see [Crew](https://horus-drone.github.io/horus/concepts/crew/)).
+- **HORUS-Bench:** six mission families in Gazebo or GTA V with governance, scripted and AI pilot tiers, generated instances and version campaigns (`horus-bench`, see [HORUS-Bench](https://horus-drone.github.io/horus/reference/horus-bench/)).
 
 ## Architecture
 

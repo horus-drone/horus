@@ -162,6 +162,8 @@ def _manifest(layout: ForestLayout | UrbanLayout, kind: str, stem: str,
         "areas": areas,
         "attempts": layout.attempts,
         "dressing": dressing.manifest(),
+        # The existing collision sidecar holds the world-space footprints and heights.
+        **({} if layout.canonical else {"scenery_collision": f"{stem}.scenery.json"}),
         **extras,
     }
 

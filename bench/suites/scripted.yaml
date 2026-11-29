@@ -1,0 +1,35 @@
+id: scripted
+tier: scripted
+split: calibration
+families:
+  - F1
+  - F2
+  - F3
+  - F5
+instances:
+  - instances/generated/scripted/F1/*.yaml
+  - instances/generated/scripted/F2/*.yaml
+  - instances/generated/scripted/F3/*.yaml
+  - instances/generated/scripted/F5/*.yaml
+arms:
+  - id: full
+    crew: full
+    config_overrides:
+      perception:
+        point_compensation: full
+  - id: track_only
+    crew: full
+    config_overrides:
+      perception:
+        point_compensation: track_only
+  - id: none
+    crew: full
+    config_overrides:
+      perception:
+        point_compensation: none
+impairments:
+  - id: clean
+    up: 0ms
+    down: 0ms
+n_per_condition: 20
+tau: 0.70

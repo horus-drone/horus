@@ -352,7 +352,7 @@ def test_large_box_around_a_small_person_seeds_instead_of_claiming_that_person()
     observation = feed_frame(system, image, 30.0)
     person_id = observation.candidates[0].id
 
-    result = system.point(observation.frame_id, box=[250, 150, 450, 400], compensate=False)
+    result = system.point(observation.frame_id, box=[250, 150, 450, 400], mode="track_only")
 
     assert result.candidate.id != person_id
     assert result.candidate.source == "point"

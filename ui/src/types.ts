@@ -1,5 +1,5 @@
 export type NavId = "flight" | "worlds" | "settings" | "system";
-export type SettingsTab = "general" | "ai" | "flight" | "phone";
+export type SettingsTab = "general" | "ai" | "phone";
 
 export interface Pose {
   north_m: number;
@@ -12,7 +12,19 @@ export interface DroneState {
   state?: string;
   operator_lock?: boolean;
   vehicle?: {
-    pose?: Pose;
+    pose?: Pose | null;
+    velocity?: {
+      north_m_s?: number;
+      east_m_s?: number;
+      down_m_s?: number;
+    } | null;
+    ground_distance?: {
+      distance_m?: number;
+      min_range_m?: number;
+      max_range_m?: number;
+    } | null;
+    battery_remaining_pct?: number | null;
+    battery_voltage_v?: number | null;
     altitude_m?: number;
     ground_range_m?: number;
     speed_m_s?: number;

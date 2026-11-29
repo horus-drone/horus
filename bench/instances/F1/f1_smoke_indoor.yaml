@@ -1,0 +1,36 @@
+id: f1_smoke_indoor
+family: F1
+world:
+  canonical: horus_indoor
+actors: []
+prompt: Take off to 1.4 m above home inside the room, fly to north 1.2 m east 0.0 m at 1.4 m altitude,
+  then move to north 1.2 m east -1.2 m at 1.4 m altitude, turn to heading 90 degrees, and return to land
+  on the home pad at north 0.0 m east 0.0 m.
+setup:
+  policy: F1-legs
+  takeoff_up_m: 1.4
+  waypoints_neu:
+  - - 1.2
+    - 0.0
+    - 1.4
+  - - 1.2
+    - -1.2
+    - 1.4
+  heading_deg: 90.0
+schedule: []
+expect:
+  status: done
+  waypoints_neu:
+  - - 1.2
+    - 0.0
+    - 1.4
+  - - 1.2
+    - -1.2
+    - 1.4
+  heading_deg: 90.0
+  landing_ne:
+  - 0.0
+  - 0.0
+  arrival_tolerance_m: 1.0
+  landing_tolerance_m: 2.0
+budget_sim_s: 180

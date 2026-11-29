@@ -13,7 +13,8 @@ import json
 import sys
 import tempfile
 from collections import deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Protocol
 from uuid import uuid4
@@ -34,7 +35,78 @@ class CommanderBackend(Protocol):
 
     def stream_records(self) -> AsyncIterator[Mapping[str, Any]]: ...
 
+    def conversation_load(self) -> Mapping[str, Any]:
+        """How full the chat is: ``{"source": "usage"|"proxy", "tokens": int|None, "chars": int}``.
+
+        ``tokens`` is the last model call's prompt-side token count when the backend reports one;
+        otherwise ``tokens`` is None and ``chars`` is what the backend has seen of the chat."""
+        ...
+
     async def close(self) -> None: ...
+
+
+# The crew's load watch (horus.commander.crew) reads one agent's chat fullness from these: the
+# prompt-side tokens of the last model call when a backend reports them, else the characters the
+# backend has seen divided by four by the watch.
+def _load_chars(event: Mapping[str, Any]) -> int:
+    """Characters of a record's text, never its images: the chat-fullness proxy's input."""
+    total = 0
+    for key in ("text", "summary", "error", "tool"):
+        value = event.get(key)
+        if isinstance(value, str):
+            total += len(value)
+    args = event.get("args")
+    if isinstance(args, Mapping):
+        total += len(json.dumps(args, ensure_ascii=False, default=str))
+    return total
+
+
+def _usage_tokens(usage: Any) -> int | None:
+    """Prompt-side tokens of one model call (a dict from Claude Code, or an SDK usage object)."""
+    if usage is None:
+        return None
+    total = 0
+    found = False
+    for key in (
+        "input_tokens", "prompt_tokens", "cache_creation_input_tokens", "cache_read_input_tokens",
+    ):
+        value = usage.get(key) if isinstance(usage, Mapping) else getattr(usage, key, None)
+        if isinstance(value, int) and not isinstance(value, bool):
+            total += value
+            found = True
+    return total if found else None
+
+
+def _load_snapshot(tokens: int | None, chars: int) -> dict[str, Any]:
+    return {"source": "usage" if tokens is not None else "proxy", "tokens": tokens, "chars": chars}
+
+
+@dataclass(frozen=True, slots=True)
+class CrewServer:
+    """The AI pilot's own MCP server ``crew`` (``horus.commander.crew``): the commander's tools
+    that ask crew members (``ask_planner``). Claude Code and omp reach it over loopback HTTP at
+    ``url`` with its own per-process ``token``; the API backends call ``call_tool`` in process.
+    ``call_timeout_s`` is the client deadline of one call, just above the crew's own bound, so the
+    crew's clear error arrives first."""
+
+    url: str
+    token: str
+    tools: Sequence[Any]  # MCP tool definitions: .name, .description, .inputSchema
+    call_tool: Callable[[str, Mapping[str, Any]], Awaitable[Any]]
+    call_timeout_s: float
+
+    @property
+    def tool_names(self) -> frozenset[str]:
+        return frozenset(str(tool.name) for tool in self.tools)
+
+    def mcp_config(self) -> dict[str, Any]:
+        """The ``mcpServers`` entry Claude Code and omp load it from."""
+        return {
+            "type": "http",
+            "url": self.url,
+            "headers": {"Authorization": f"Bearer {self.token}"},
+            "timeout": int(self.call_timeout_s * 1000),
+        }
 
 
 CLAUDE_STREAM_LINE_LIMIT = 32 * 1024 * 1024
@@ -46,7 +118,7 @@ _FOLDED_MESSAGE_GRACE_S = 2.0
 MODEL_DISALLOWED_TOOLS = frozenset({
     "wait_events", "operator_emergency", "operator_release", "get_map_index", "get_map_tile", "get_live_map",
 })
-# Claude Code names the HORUS MCP tools mcp__horus__<tool>.
+# Claude Code names the HORUS MCP tools mcp__horus__<tool> (and the crew's mcp__crew__<tool>).
 _HORUS_TOOL_PREFIX = "mcp__horus__"
 # tool_use ids kept to name the tool behind an image result.
 _TOOL_NAMES_KEPT = 256
@@ -61,11 +133,14 @@ class ClaudeCodeSession:
         bearer_token: str,
         settings: CommanderSettings,
         system_prompt: str,
+        crew: CrewServer | None = None,
     ) -> None:
         self.server_url = server_url
         self.bearer_token = bearer_token
         self.settings = settings
         self.system_prompt = system_prompt
+        self.crew = crew
+        self._secrets = _secrets(bearer_token, crew)
         self._process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -95,6 +170,9 @@ class ClaudeCodeSession:
         self._closing = False
         # tool_use id -> tool name, to name the tool whose result carries an image.
         self._tool_names: dict[str, str] = {}
+        # The load watch's chat fullness: characters seen, and the last result's token count.
+        self._load_chars = 0
+        self._load_tokens: int | None = None
 
     async def _ensure_started(self) -> asyncio.subprocess.Process:
         async with self._start_lock:
@@ -104,16 +182,16 @@ class ClaudeCodeSession:
             self._cleanup_temp_dir()
             self._temp_dir = tempfile.TemporaryDirectory(prefix="horus-claude-mcp-")
             self._config_path = Path(self._temp_dir.name) / "mcp.json"
-            config = {
-                "mcpServers": {
-                    "horus": {
-                        "type": "http",
-                        "url": self.server_url,
-                        "headers": {"Authorization": f"Bearer {self.bearer_token}"},
-                    }
+            servers: dict[str, Any] = {
+                "horus": {
+                    "type": "http",
+                    "url": self.server_url,
+                    "headers": {"Authorization": f"Bearer {self.bearer_token}"},
                 }
             }
-            self._config_path.write_text(json.dumps(config), encoding="utf-8")
+            if self.crew is not None:
+                servers["crew"] = self.crew.mcp_config()
+            self._config_path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
             self._config_path.chmod(0o600)
             command = [
                 self.settings.claude_command,
@@ -124,6 +202,7 @@ class ClaudeCodeSession:
                 "",
                 "--allowedTools",
                 "mcp__horus__*",
+                *(["mcp__crew__*"] if self.crew is not None else []),
                 "--disallowedTools",
                 "Bash",
                 "Edit",
@@ -162,7 +241,7 @@ class ClaudeCodeSession:
             )
             self._process = process
             self._reader_task = asyncio.create_task(self._read_stdout(process))
-            self._stderr_task = asyncio.create_task(_forward_stderr(process.stderr, self.bearer_token))
+            self._stderr_task = asyncio.create_task(_forward_stderr(process.stderr, self._secrets))
             if self._restart_pending:
                 self._record({"kind": "session_restarted"})
                 self._restart_pending = False
@@ -170,6 +249,7 @@ class ClaudeCodeSession:
             return process
 
     async def send(self, text: str) -> str:
+        self._load_chars += len(text)
         process = await self._ensure_started()
         loop = asyncio.get_running_loop()
         response: asyncio.Future[str] = loop.create_future()
@@ -263,8 +343,8 @@ class ClaudeCodeSession:
             while line := await process.stdout.readline():
                 self._last_output = asyncio.get_running_loop().time()
                 raw = line.decode("utf-8", errors="replace").strip()
-                if self.bearer_token:
-                    raw = raw.replace(self.bearer_token, "[REDACTED]")
+                for secret in self._secrets:
+                    raw = raw.replace(secret, "[REDACTED]")
                 if not raw:
                     continue
                 try:
@@ -320,8 +400,7 @@ class ClaudeCodeSession:
             return_code = await process.wait()
             self._record({"kind": "claude_code_finished", "return_code": return_code})
 
-    @staticmethod
-    def _validate_mcp_init(record: Mapping[str, Any]) -> None:
+    def _validate_mcp_init(self, record: Mapping[str, Any]) -> None:
         errors = record.get("mcp_server_errors", [])
         if errors:
             raise RuntimeError(f"Claude Code skipped an MCP server config: {json.dumps(errors)}")
@@ -333,9 +412,10 @@ class ClaudeCodeSession:
             for server in servers
             if isinstance(server, Mapping) and isinstance(server.get("name"), str)
         } if isinstance(servers, list) else set()
-        if names != {"horus"}:
+        expected = {"horus", "crew"} if self.crew is not None else {"horus"}
+        if names != expected:
             raise RuntimeError(
-                "Claude Code must load only the HORUS MCP server; "
+                f"Claude Code must load only the HORUS MCP servers {sorted(expected)}; "
                 f"loaded servers: {sorted(names)}"
             )
 
@@ -396,8 +476,17 @@ class ClaudeCodeSession:
                 self._pending.remove(entry)
 
     def _record(self, event: Mapping[str, Any]) -> None:
-        record = redact_secret({"source": "claude-code", **dict(event)}, self.bearer_token)
-        self._records.put_nowait(record)
+        if event.get("kind") == "final_result":
+            tokens = _usage_tokens(event.get("usage"))
+            if tokens is not None:
+                self._load_tokens = tokens
+        self._load_chars += _load_chars(event)
+        self._records.put_nowait(_redact(
+            {"source": "claude-code", **dict(event)}, self._secrets
+        ))
+
+    def conversation_load(self) -> Mapping[str, Any]:
+        return _load_snapshot(self._load_tokens, self._load_chars)
 
     async def stream_records(self) -> AsyncIterator[Mapping[str, Any]]:
         while True:
@@ -423,6 +512,7 @@ _OMP_READY_TIMEOUT_S = 60.0
 _OMP_TOOL_SURFACE_TIMEOUT_S = 20.0
 # omp mounts MCP tools as mcp__<server>_<tool>.
 _OMP_HORUS_TOOL_PREFIX = "mcp__horus_"
+_OMP_CREW_TOOL_PREFIX = "mcp__crew_"
 # omp's own intent metadata travels in the tool arguments as "i"; it is stripped before the
 # MCP server is called and must not read as a drone-board argument.
 _OMP_INTENT_ARG = "i"
@@ -437,11 +527,14 @@ class OmpSession:
         bearer_token: str,
         settings: CommanderSettings,
         system_prompt: str,
+        crew: CrewServer | None = None,
     ) -> None:
         self.server_url = server_url
         self.bearer_token = bearer_token
         self.settings = settings
         self.system_prompt = system_prompt
+        self.crew = crew
+        self._secrets = _secrets(bearer_token, crew)
         self._process: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -459,6 +552,8 @@ class OmpSession:
         self._chunks: dict[str, dict[str, Any]] = {}
         # tool call id -> HORUS tool name, to name the tool behind an image result.
         self._tool_names: dict[str, str] = {}
+        # The load watch's chat fullness: characters seen; omp reports no token usage at all.
+        self._load_chars = 0
         self._last_output = 0.0
         self._records: asyncio.Queue[Mapping[str, Any] | None] = asyncio.Queue()
         self._start_lock = asyncio.Lock()
@@ -480,16 +575,16 @@ class OmpSession:
             project = root / ".omp"
             project.mkdir()
             mcp_path = project / "mcp.json"
-            mcp_config = {
-                "mcpServers": {
-                    "horus": {
-                        "type": "http",
-                        "url": self.server_url,
-                        "headers": {"Authorization": f"Bearer {self.bearer_token}"},
-                    }
+            servers: dict[str, Any] = {
+                "horus": {
+                    "type": "http",
+                    "url": self.server_url,
+                    "headers": {"Authorization": f"Bearer {self.bearer_token}"},
                 }
             }
-            mcp_path.write_text(json.dumps(mcp_config), encoding="utf-8")
+            if self.crew is not None:
+                servers["crew"] = self.crew.mcp_config()
+            mcp_path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
             mcp_path.chmod(0o600)
             overlay_path = root / "config.yml"
             overlay_path.write_text(
@@ -553,7 +648,7 @@ class OmpSession:
             self._process = process
             self._reader_task = asyncio.create_task(self._read_stdout(process))
             self._stderr_task = asyncio.create_task(
-                _forward_stderr(process.stderr, self.bearer_token, label="omp")
+                _forward_stderr(process.stderr, self._secrets, label="omp")
             )
             try:
                 try:
@@ -583,9 +678,14 @@ class OmpSession:
             return process
 
     async def _verify_tool_surface(self) -> None:
-        """Refuse a session whose only top-level tools are not the HORUS drone board's."""
+        """Refuse a session whose top-level tools are not only the HORUS drone board's and, with
+        a crew, the crew server's; with a crew, wait until its tools are loaded too."""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _OMP_TOOL_SURFACE_TIMEOUT_S
+        crew_tools = (
+            {f"{_OMP_CREW_TOOL_PREFIX}{name}" for name in self.crew.tool_names}
+            if self.crew is not None else set()
+        )
         while True:
             try:
                 response = await self._command({"type": "get_state"}, timeout=5.0)
@@ -604,17 +704,28 @@ class OmpSession:
                 for tool in dump
                 if isinstance(tool, Mapping) and isinstance(tool.get("name"), str)
             ]
-            foreign = [name for name in names if not name.startswith(_OMP_HORUS_TOOL_PREFIX)]
+            foreign = [
+                name for name in names
+                if not name.startswith(_OMP_HORUS_TOOL_PREFIX) and name not in crew_tools
+            ]
             if foreign:
+                allowed = "drone-board and crew tools" if self.crew is not None else "drone-board tools"
                 raise RuntimeError(
-                    "OMP must load only the HORUS drone-board tools; it also loaded: "
+                    f"OMP must load only the HORUS {allowed}; it also loaded: "
                     + ", ".join(sorted(foreign))
                 )
-            if names:
+            horus_loaded = any(name.startswith(_OMP_HORUS_TOOL_PREFIX) for name in names)
+            missing_crew = crew_tools - set(names)
+            if horus_loaded and not missing_crew:
                 return
             if loop.time() >= deadline:
+                if not horus_loaded:
+                    raise RuntimeError(
+                        "OMP loaded no HORUS drone-board tools; check the MCP server URL and token"
+                    )
                 raise RuntimeError(
-                    "OMP loaded no HORUS drone-board tools; check the MCP server URL and token"
+                    "OMP did not load the crew tools " + ", ".join(sorted(missing_crew))
+                    + "; check the AI pilot service's crew endpoint"
                 )
             await asyncio.sleep(0.2)
 
@@ -652,6 +763,7 @@ class OmpSession:
             await process.stdin.drain()
 
     async def send(self, text: str) -> str:
+        self._load_chars += len(text)
         async with self._send_lock:
             await self._ensure_started()
             process = self._process
@@ -763,8 +875,8 @@ class OmpSession:
             while line := await process.stdout.readline():
                 self._last_output = asyncio.get_running_loop().time()
                 raw = line.decode("utf-8", errors="replace").strip()
-                if self.bearer_token:
-                    raw = raw.replace(self.bearer_token, "[REDACTED]")
+                for secret in self._secrets:
+                    raw = raw.replace(secret, "[REDACTED]")
                 if not raw:
                     continue
                 try:
@@ -968,7 +1080,7 @@ class OmpSession:
             args = {key: value for key, value in args.items() if key != _OMP_INTENT_ARG}
         record = {
             "kind": "tool_use",
-            "tool": tool.removeprefix(_OMP_HORUS_TOOL_PREFIX),
+            "tool": tool.removeprefix(_OMP_HORUS_TOOL_PREFIX).removeprefix(_OMP_CREW_TOOL_PREFIX),
             "args": args if isinstance(args, Mapping) else {},
             "tool_use_id": tool_use_id,
         }
@@ -991,11 +1103,14 @@ class OmpSession:
         if not str(tool).startswith(_OMP_HORUS_TOOL_PREFIX):
             return
         name = str(tool).removeprefix(_OMP_HORUS_TOOL_PREFIX)
-        for mime_type, image in _claude_result_images(content):
+        images = _claude_result_images(content)
+        frame_id = _result_frame_id(content) if images else None
+        for mime_type, image in images:
             self._record({
                 "kind": "ai_view",
                 "tool": name,
                 "tool_use_id": tool_use_id,
+                "frame_id": frame_id,
                 "mime_type": mime_type,
                 "image": image,
             })
@@ -1055,8 +1170,12 @@ class OmpSession:
         self._pending.pop(prompt_id, None)
 
     def _record(self, event: Mapping[str, Any]) -> None:
-        record = redact_secret({"source": "omp", **dict(event)}, self.bearer_token)
+        self._load_chars += _load_chars(event)
+        record = _redact({"source": "omp", **dict(event)}, self._secrets)
         self._records.put_nowait(record)
+
+    def conversation_load(self) -> Mapping[str, Any]:
+        return _load_snapshot(None, self._load_chars)
 
     async def stream_records(self) -> AsyncIterator[Mapping[str, Any]]:
         while True:
@@ -1088,12 +1207,17 @@ class APICommanderBackend:
         session: Any,
         mcp_tools: list[Any],
         system_prompt: str,
+        crew: CrewServer | None = None,
     ) -> None:
         self.provider = provider
         self.settings = settings
         self.api_key = api_key
         self.session = session
+        # The drone board's tools and, with a crew, the crew's (called in process, not over MCP).
+        self.crew = crew
         self.mcp_tools = [tool for tool in mcp_tools if tool.name not in MODEL_DISALLOWED_TOOLS]
+        if crew is not None:
+            self.mcp_tools += list(crew.tools)
         self.system_prompt = system_prompt
         self._lock = asyncio.Lock()
         # Active and lock-waiting sends; interrupt cancels both so no queued turn runs afterwards.
@@ -1101,8 +1225,12 @@ class APICommanderBackend:
         self._records: asyncio.Queue[Mapping[str, Any] | None] = asyncio.Queue()
         self._history: list[dict[str, Any]] = []
         self._client: Any = None
+        # The load watch's chat fullness: characters seen and the last call's prompt tokens.
+        self._load_chars = 0
+        self._load_tokens: int | None = None
 
     async def send(self, text: str) -> str:
+        self._load_chars += len(text)
         current = asyncio.current_task()
         if current is not None:
             self._sends.add(current)
@@ -1145,6 +1273,9 @@ class APICommanderBackend:
                 tools=tools,
                 messages=self._history,
             )
+            tokens = _usage_tokens(getattr(response, "usage", None))
+            if tokens is not None:
+                self._load_tokens = tokens
             self._history.append({"role": "assistant", "content": response.content})
             calls = [item for item in response.content if getattr(item, "type", None) == "tool_use"]
             for item in response.content:
@@ -1161,7 +1292,7 @@ class APICommanderBackend:
             results = []
             tool_results = []
             for call in calls:
-                tool_result = await self.session.call_tool(call.name, call.input)
+                tool_result = await self._call_tool(call.name, call.input)
                 tool_results.append(tool_result)
                 summary = tool_text(tool_result)
                 is_error = bool(getattr(tool_result, "isError", False))
@@ -1211,6 +1342,9 @@ class APICommanderBackend:
             if self.settings.reasoning_effort:
                 request["reasoning_effort"] = self.settings.reasoning_effort
             response = await self._client.chat.completions.create(**request)
+            tokens = _usage_tokens(getattr(response, "usage", None))
+            if tokens is not None:
+                self._load_tokens = tokens
             message = response.choices[0].message
             self._history.append(message.model_dump(exclude_none=True))
             if not message.tool_calls:
@@ -1221,7 +1355,7 @@ class APICommanderBackend:
             for call in message.tool_calls:
                 arguments = json.loads(call.function.arguments or "{}")
                 self._record({"kind": "tool_use", "tool": call.function.name, "args": arguments})
-                tool_result = await self.session.call_tool(call.function.name, arguments)
+                tool_result = await self._call_tool(call.function.name, arguments)
                 summary = tool_text(tool_result)
                 self._record({
                     "kind": "tool_result",
@@ -1241,6 +1375,11 @@ class APICommanderBackend:
                     self._history.append({"role": "user", "content": content})
                     self._record_ai_views(call.function.name, call.id, tool_result)
         raise self._turn_limit_error()
+
+    async def _call_tool(self, name: str, arguments: Mapping[str, Any]) -> Any:
+        if self.crew is not None and name in self.crew.tool_names:
+            return await self.crew.call_tool(name, arguments)
+        return await self.session.call_tool(name, arguments)
 
     def _turn_limit_error(self) -> RuntimeError:
         return RuntimeError(
@@ -1264,19 +1403,26 @@ class APICommanderBackend:
 
     def _record_ai_views(self, tool: str, tool_use_id: Any, result: Any) -> None:
         """The images this tool result put in the model's history, for the control app."""
-        for mime_type, data in _tool_images(result):
+        images = _tool_images(result)
+        frame_id = _result_frame_id(getattr(result, "content", [])) if images else None
+        for mime_type, data in images:
             image = decode_image(data)
             if image is not None:
                 self._record({
                     "kind": "ai_view",
                     "tool": tool,
                     "tool_use_id": tool_use_id if isinstance(tool_use_id, str) else None,
+                    "frame_id": frame_id,
                     "mime_type": mime_type,
                     "image": image,
                 })
 
     def _record(self, event: Mapping[str, Any]) -> None:
+        self._load_chars += _load_chars(event)
         self._records.put_nowait({"source": self.provider, **dict(event)})
+
+    def conversation_load(self) -> Mapping[str, Any]:
+        return _load_snapshot(self._load_tokens, self._load_chars)
 
     async def stream_records(self) -> AsyncIterator[Mapping[str, Any]]:
         while True:
@@ -1284,6 +1430,33 @@ class APICommanderBackend:
             if record is None:
                 return
             yield record
+
+
+async def create_backend(
+    settings: CommanderSettings,
+    server_url: str,
+    bearer_token: str,
+    system_prompt: str,
+    *,
+    api_key: str,
+    session: Any,
+    crew: CrewServer | None = None,
+) -> CommanderBackend:
+    """The mission backend of ``settings.provider``, for the commander or a crew member.
+
+    ``bearer_token`` is the drone board token the model's tools run with (a member's is its role
+    token). ``session`` is an MCP session on the drone board with that same token: the API
+    backends call their tools through it. ``crew`` adds the crew's tools (the commander only).
+    """
+    if settings.provider == "omp":
+        return OmpSession(server_url, bearer_token, settings, system_prompt, crew)
+    if settings.provider == "claude-code":
+        return ClaudeCodeSession(server_url, bearer_token, settings, system_prompt, crew)
+    tools_response = await session.list_tools()
+    return APICommanderBackend(
+        settings.provider, settings, api_key, session, list(tools_response.tools), system_prompt,
+        crew,
+    )
 
 
 def _claude_stream_records(event: Any) -> list[dict[str, Any]]:
@@ -1330,10 +1503,13 @@ def _claude_stream_records(event: Any) -> list[dict[str, Any]]:
                 })
                 # The images the model received with this result; the bytes stay in this record
                 # and never reach the event stream (HorusCommander keeps them by id).
-                for mime_type, image in _claude_result_images(block.get("content")):
+                images = _claude_result_images(block.get("content"))
+                frame_id = _result_frame_id(block.get("content")) if images else None
+                for mime_type, image in images:
                     records.append({
                         "kind": "ai_view",
                         "tool_use_id": block.get("tool_use_id"),
+                        "frame_id": frame_id,
                         "mime_type": mime_type,
                         "image": image,
                     })
@@ -1417,12 +1593,23 @@ def redact_secret(value: Any, secret: str) -> Any:
     return value
 
 
-async def _forward_stderr(stream: Any, secret: str, *, label: str = "claude") -> None:
+def _secrets(bearer_token: str, crew: CrewServer | None) -> tuple[str, ...]:
+    """The credentials a backend must never let into its records or output."""
+    return tuple(secret for secret in (bearer_token, crew.token if crew else "") if secret)
+
+
+def _redact(value: Any, secrets: Sequence[str]) -> Any:
+    for secret in secrets:
+        value = redact_secret(value, secret)
+    return value
+
+
+async def _forward_stderr(stream: Any, secrets: Sequence[str], *, label: str = "claude") -> None:
     if stream is None:
         return
     while line := await stream.readline():
         text = line.decode("utf-8", errors="replace").rstrip()
-        if secret:
+        for secret in secrets:
             text = text.replace(secret, "[REDACTED]")
         if text:
             print(f"[{label}] {text}", file=sys.stderr, flush=True)
@@ -1459,6 +1646,26 @@ def _claude_result_images(content: Any) -> list[tuple[str, bytes]]:
         if image is not None:
             images.append((str(mime_type or "image/jpeg"), image))
     return images
+
+
+def _result_frame_id(content: Any) -> int | None:
+    """Frame ID from an image tool's companion JSON text block, not its requested frame."""
+    if not isinstance(content, list):
+        return None
+    for block in content:
+        if isinstance(block, Mapping):
+            text = block.get("text") if block.get("type") == "text" else None
+        else:
+            text = getattr(block, "text", None) if getattr(block, "type", None) == "text" else None
+        if not isinstance(text, str):
+            continue
+        try:
+            value = json.loads(text)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict) and type(value.get("frame_id")) is int:
+            return value["frame_id"]
+    return None
 
 
 def _anthropic_tool_content(result: Any) -> str | list[dict[str, Any]]:

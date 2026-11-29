@@ -1,0 +1,18 @@
+versions:
+  - {id: main, git: origin/main}
+  - {id: wip, worktree: true}
+models:
+  - id: ds-flash
+    commander: {provider: omp, omp_model: deepseek-v4.1-flash, omp_thinking: max}
+configs:
+  - {id: baseline, crew: full}
+  - {id: no_pilot, crew: no_pilot}
+worlds: [gazebo, gta]
+suites: [core, envelope, core_gta, envelope_gta]
+matrix: full
+compare:
+  - [main.ds-flash.baseline.gazebo, wip.ds-flash.baseline.gazebo]
+  - [main.ds-flash.baseline.gta, wip.ds-flash.baseline.gta]
+  - [wip.ds-flash.baseline.gazebo, wip.ds-flash.no_pilot.gazebo]
+  - [wip.ds-flash.baseline.gta, wip.ds-flash.no_pilot.gta]
+repeats: 1

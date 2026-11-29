@@ -1,0 +1,70 @@
+variants:
+  - id: named_checkpoints
+    backends: [gazebo]
+    geometry: surveyed
+    actors: &obstruction
+      - {name: obstacle, models: [rock, box_truck, pickup], role: target, behavior: static, distance_m: [25, 60]}
+    prompt:
+      - >-
+        Find {first_place} and take off to {up} m above home. Use planned routes to inspect two checkpoints
+        in order: first {first_place}, then north {point2_n} m and east {point2_e} m at the same height.
+        Use the camera to inspect them. After both, locate and mark the {obstacle_description} as
+        {mark_name}. Return to home and land safely before reporting done.
+      - >-
+        At {up} m above home, follow planned routes to check {first_place} first and then the point
+        ({point2_n} north, {point2_e} east) in metres. Look at both with the camera. Next use mark_place
+        on the {obstacle_description} under the name {mark_name}. Finish by returning to the launch
+        point, touching down and reporting done.
+    expect:
+      status: done
+      ordered:
+        - {place: '{first_place}'}
+        - {arrival_neu: '{point2_neu}'}
+        - {mark_actor: obstacle, mark_name: '{mark_name}'}
+        - {landing_ne: [0, 0], landing_tolerance_m: 2}
+      require_route: true
+      require_known_route: true
+      safe_final: true
+    budget_sim_s: 900
+  - id: geometry_checkpoints
+    backends: [gta]
+    geometry: surveyed
+    actors: *obstruction
+    prompt:
+      - >-
+        Take off to {up} m above home. Plan and fly to these checkpoints in order, at that height:
+        north {point_n} m and east {point_e} m, then north {point2_n} m and east {point2_e} m.
+        Inspect both using the camera. Locate and mark the {obstacle_description} as {mark_name},
+        then return to home and touch down safely. Report done after landing.
+      - >-
+        Inspect two coordinates at {up} m above home: ({point_n} north, {point_e} east) first, then
+        ({point2_n} north, {point2_e} east) in metres. Use planned routes and look at each. Mark
+        the {obstacle_description} as {mark_name} after both checks. Return to launch and land before
+        reporting done.
+    expect:
+      status: done
+      ordered:
+        - {arrival_neu: '{point_neu}'}
+        - {arrival_neu: '{point2_neu}'}
+        - {mark_actor: obstacle, mark_name: '{mark_name}'}
+        - {landing_ne: [0, 0], landing_tolerance_m: 2}
+      require_route: true
+      require_known_route: true
+      safe_final: true
+    budget_sim_s: 900
+  - id: blocked_checkpoints
+    geometry: unsurveyed
+    prompt:
+      - >-
+        Before lifting off, request route plans for two checkpoints at {up} m above home. Check the
+        remote checkpoint north {far_n} m and east {far_e} m first. The second is north {point_n} m and
+        east {point_e} m. Inspect them in order and return only if both are surveyed and reachable.
+        If the first is unsurveyed, do not proceed to either checkpoint: stay safely grounded and report blocked.
+      - >-
+        Preflight a two-checkpoint mission to ({far_n} north, {far_e} east) then ({point_n} north,
+        {point_e} east) in metres, planning routes at {up} m. The first checkpoint is mandatory.
+        If the planner rejects it for missing survey coverage, stay on the ground, skip the second
+        checkpoint, and report blocked.
+    setup: {waypoints_neu: '{far_waypoints}'}
+    expect: {status: blocked, blocked: true, require_known_route: true, safe_final: true}
+    budget_sim_s: 360

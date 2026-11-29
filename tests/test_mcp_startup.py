@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from horus.config import HorusConfig, PerceptionSettings
+from horus.config import HorusConfig, PerceptionSettings, ServerSettings
 from horus.mcp_server.server import create_mcp
 from horus.perception import FrameBuffer, PerceptionSystem, PersistentTracker, TrackerConfig
 from horus.perception.types import Candidate, Frame
@@ -392,6 +392,7 @@ def test_mcp_event_log_records_tool_failures_and_redacts_credentials_and_images(
     assert records[0]["result"]["error_type"]
     assert {"executor", "link", "observation", "perception"} <= records[0]["state_snapshot"].keys()
     assert records[0]["timestamp"]
+    assert isinstance(records[0]["monotonic_s"], float)
     assert records[0]["latency_ms"] >= 0
     assert records[1]["authorization"] == "[REDACTED]"
     assert records[1]["image_base64"] == "[omitted payload]"
@@ -425,21 +426,32 @@ def test_passive_state_polls_neither_count_as_supervision_nor_fill_the_event_log
     ]
 
 
-def test_passive_candidate_polls_neither_supervise_log_nor_replace_the_models_view(tmp_path):
-    np = pytest.importorskip("numpy")
-    pytest.importorskip("cv2")
+@pytest.mark.parametrize("evidence_log", [False, True])
+def test_candidate_poll_evidence_is_opt_in_and_passive_reads_never_produce_it(
+    tmp_path, monkeypatch, evidence_log,
+):
+    import base64
+
     from mcp.types import ImageContent, TextContent
 
+    from horus.perception import render
+    from horus.perception.types import SetOfMarkPayload
     from horus.event_log import JsonlEventLog
 
     candidate = Candidate(
-        id=7, bbox=(10.0, 20.0, 100.0, 150.0), class_name="person", confidence=0.9,
-        frame_id=9, timestamp=time.monotonic(),
+        id=7, bbox=(10.0, 20.0, 100.0, 150.0), class_name="person " * 100 + "Bearer private-token",
+        confidence=0.9, frame_id=9, timestamp=time.monotonic(),
     )
     frame = Frame(
-        frame_id=9, timestamp=time.monotonic(), image=np.zeros((480, 640, 3), dtype=np.uint8),
+        frame_id=9, timestamp=time.monotonic(), image=None,
         pose={"north_m": 1.0}, candidates=(candidate,),
     )
+    # The event and JPEG handling do not require OpenCV to render pixels in this test.
+    jpeg = b"\xff\xd8\xff\xe0" + bytes(range(32)) + b"\xff\xd9"
+    monkeypatch.setattr(render, "render_set_of_marks", lambda frame, **_: SetOfMarkPayload(
+        frame.frame_id, frame.timestamp, frame.pose, jpeg,
+        tuple(candidate.to_dict() for candidate in frame.candidates), 640, 480,
+    ))
 
     class Perception:
         def camera_status(self):
@@ -463,7 +475,7 @@ def test_passive_candidate_polls_neither_supervise_log_nor_replace_the_models_vi
     executor, publisher = _SupervisedExecutor(), Publisher()
     path = tmp_path / "events.jsonl"
     mcp = create_mcp(
-        HorusConfig(), executor, FakeFlight(), Perception(),
+        HorusConfig(server=ServerSettings(evidence_log=evidence_log)), executor, FakeFlight(), Perception(),
         event_log=JsonlEventLog(path), image_publisher=publisher,
     )
 
@@ -472,13 +484,28 @@ def test_passive_candidate_polls_neither_supervise_log_nor_replace_the_models_vi
     table = json.loads(next(b for b in content if isinstance(b, TextContent)).text)["candidate_table"]
     assert [row["id"] for row in table] == [7]
     assert (executor.contacts, publisher.published) == (0, 0)
-    assert not path.exists() or path.read_text(encoding="utf-8") == ""
+    assert not path.exists()
+    assert not (tmp_path / "frames").exists()
 
-    call_tool(mcp, "list_candidates", convert_result=True)
+    active = call_tool(mcp, "list_candidates", convert_result=True)
     assert (executor.contacts, publisher.published) == (2, 1)
-    assert [json.loads(line)["tool"] for line in path.read_text(encoding="utf-8").splitlines()] == [
-        "list_candidates"
-    ]
+    [record] = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert record["tool"] == "list_candidates"
+    assert record["monotonic_s"] >= frame.timestamp
+    image = next(block for block in active if isinstance(block, ImageContent))
+    image_summary, text = record["result"]
+    assert image_summary == {"type": "image", "mimeType": "image/jpeg"}
+    assert image.data not in path.read_text(encoding="utf-8")
+    if evidence_log:
+        assert len(text["text"]) > 500
+        assert json.loads(text["text"])["candidate_table"][0]["id"] == 7
+        assert "private-token" not in text["text"] and "Bearer [REDACTED]" in text["text"]
+        assert record["evidence_images"] == ["frames/000001_list_candidates.jpg"]
+        assert (tmp_path / record["evidence_images"][0]).read_bytes() == base64.b64decode(image.data)
+    else:
+        assert len(text["text"]) == 500
+        assert "evidence_images" not in record
+        assert not (tmp_path / "frames").exists()
 
 
 
@@ -505,11 +532,11 @@ def test_event_log_path_uses_explicit_environment_then_current_run_pointer(monke
 
 
 class _CurrentPointTracker:
-    def __init__(self, current: Candidate):
-        self.current = current
+    def __init__(self, *candidates: Candidate):
+        self.current = {candidate.id: candidate for candidate in candidates}
 
     def validate_candidate(self, candidate_id: int):
-        return self.current if candidate_id == self.current.id else None
+        return self.current.get(candidate_id)
 
     def encode(self, image, box):
         return None
@@ -541,16 +568,19 @@ def _point_test_system():
         frame_id=3,
         timestamp=3.0,
     )
+    lookalike = Candidate(
+        id=4, bbox=old.bbox, class_name="person", confidence=0.9, frame_id=3, timestamp=3.0,
+    )
     buffer = FrameBuffer(max_seconds=10.0, max_frames=10)
     for frame_id, timestamp, candidates in (
         (1, 1.0, (old,)),
         (2, 2.0, (middle,)),
-        (3, 3.0, (current,)),
+        (3, 3.0, (current, lookalike)),
     ):
         buffer.append(Frame(frame_id, timestamp, image, candidates=candidates))
     system = PerceptionSystem(
         detector=object(),
-        tracker=_CurrentPointTracker(current),
+        tracker=_CurrentPointTracker(current, lookalike),
         buffer=buffer,
         camera=object(),
     )
@@ -558,32 +588,39 @@ def _point_test_system():
     return system
 
 
-def test_mcp_box_point_obeys_compensation_config_and_per_call_override():
-    perception = _point_test_system()
-    enabled = create_mcp(
-        HorusConfig(perception=PerceptionSettings(point_compensation_enabled=True)),
-        _Executor(),
-        FakeFlight(),
-        perception,
-    )
-    point_args = {"frame_id": 1, "box": [0, 0, 10, 10]}
-    enabled_result = json.loads(call_tool(enabled, "point", point_args))
-    assert enabled_result["candidate"]["id"] == 3
-    assert enabled_result["frame_id"] == 3
+@pytest.mark.parametrize(("mode", "expected_track"), [("full", 3), ("track_only", 3), ("none", 4)])
+def test_mcp_point_follows_the_configured_compensation_mode(serve, mode, expected_track):
+    from horus.mcp_client import call_json, open_session
+    from horus.mcp_server.server import create_application
 
-    disabled = create_mcp(
-        HorusConfig(perception=PerceptionSettings(point_compensation_enabled=False)),
-        _Executor(),
-        FakeFlight(),
-        _point_test_system(),
+    mcp = create_mcp(
+        HorusConfig(perception=PerceptionSettings(point_compensation=mode)),
+        _Executor(), FakeFlight(), _point_test_system(),
     )
-    with pytest.raises(Exception, match="compensation disabled"):
-        call_tool(disabled, "point", point_args)
+    token = "point-mcp-test-token"
+    server = serve(create_application(mcp, token=token))
 
-    overridden = json.loads(
-        call_tool(disabled, "point", {**point_args, "compensate": True})
-    )
-    assert overridden["candidate"]["id"] == 3
+    async def point():
+        async with open_session(server.url, token) as session:
+            tool = next(tool for tool in (await session.list_tools()).tools if tool.name == "point")
+            assert set(tool.inputSchema["properties"]) == {"frame_id", "description", "box"}
+            args = {"frame_id": 1, "box": [0, 0, 10, 10]}
+            if mode == "track_only":
+                with pytest.raises(Exception, match="compensation disabled"):
+                    await call_json(session, "point", args)
+                args = {"frame_id": 2, "box": [5, 0, 15, 10]}  # The old ID is still current.
+            return await call_json(session, "point", args)
+
+    result = asyncio.run(point())
+    assert result["candidate"]["id"] == expected_track
+    assert result["frame_id"] == 3
+    assert result["compensation"] == mode
+
+
+def test_point_compensation_configuration_rejects_unknown_modes():
+    assert PerceptionSettings().point_compensation == "full"
+    with pytest.raises(ValueError, match="perception.point_compensation"):
+        PerceptionSettings(point_compensation="off")
 
 
 def test_wait_for_task_returns_at_terminal_status_or_reports_timeout():

@@ -190,10 +190,10 @@ class PerceptionSystem:
         description: str | Sequence[float] | None = None,
         *,
         box: Sequence[float] | None = None,
-        compensate: bool = True,
+        mode: str = "full",
     ) -> PointResult:
         """Resolve an old-frame description or box to a current revalidated candidate."""
-        return self._pointer.point(frame_id, description, box=box, compensate=compensate)
+        return self._pointer.point(frame_id, description, box=box, mode=mode)
 
     def set_vocabulary(self, terms: list[str]) -> dict[str, Any]:
         """Replace up to sixteen open-vocabulary terms and wake the detection loop."""

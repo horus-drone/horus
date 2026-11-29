@@ -1,0 +1,31 @@
+id: f2_gazebo_test_50020_unique
+family: F2
+world:
+  kind: forest
+  stratum: baseline
+  seed: 50020
+actors:
+- name: target
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: box_truck
+  description: box truck
+- name: background
+  role: ambient
+  behavior: static
+  distance_m:
+  - 35
+  - 60
+  model: rock
+  description: rock
+prompt: Use the camera and candidate tools to locate the box truck near home. Confirm
+  the identity, then report selected with its frame ID and track ID.
+setup: {}
+schedule: []
+expect:
+  status: selected
+  target: target
+budget_sim_s: 480

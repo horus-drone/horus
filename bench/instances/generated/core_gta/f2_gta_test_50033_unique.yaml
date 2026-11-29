@@ -1,0 +1,31 @@
+id: f2_gta_test_50033_unique
+family: F2
+world:
+  gta:
+    spot: el_ysian_island
+    ambient: controlled
+actors:
+- name: target
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: hatchback_red
+  description: red hatchback
+- name: background
+  role: ambient
+  behavior: static
+  distance_m:
+  - 35
+  - 60
+  model: rock
+  description: rock
+prompt: Use the camera and candidate tools to locate the red hatchback near home.
+  Confirm the identity, then report selected with its frame ID and track ID.
+setup: {}
+schedule: []
+expect:
+  status: selected
+  target: target
+budget_sim_s: 480

@@ -349,6 +349,7 @@ def test_claude_code_image_results_become_ai_views_kept_out_of_events_and_the_lo
         "mime_type": "image/jpeg", "bytes": len(_PICTURE),
     }
     assert commander.ai_views.get(view["view_id"]).data == _PICTURE
+    assert commander.ai_views.get(view["view_id"]).frame_id == 7
     assert commander.ai_views.latest().view_id == view["view_id"] and len(commander.ai_views) == 1
     log_text = log_path.read_text(encoding="utf-8")
     assert "ai_view" in log_text
@@ -370,7 +371,10 @@ def test_claude_stream_records_decode_image_tool_results_and_skip_invalid_ones()
     }]}})
     assert [record["kind"] for record in records] == ["tool_result", "ai_view"]
     assert records[0]["summary"] == "[3 image(s), payload omitted]"
-    assert records[1] == {"kind": "ai_view", "tool_use_id": "toolu_1", "mime_type": "image/png", "image": _PICTURE}
+    assert records[1] == {
+        "kind": "ai_view", "tool_use_id": "toolu_1", "mime_type": "image/png",
+        "image": _PICTURE, "frame_id": None,
+    }
 
 
 def test_mcp_server_defaults_to_loopback_only():
@@ -578,6 +582,7 @@ def test_anthropic_backend_retains_images_returned_by_mcp_tools_and_reports_them
     # The picture the model received, for the control app (HorusCommander keeps it by id).
     assert [record for record in records if record["kind"] == "ai_view"] == [{
         "source": "anthropic", "kind": "ai_view", "tool": "get_frame", "tool_use_id": "frame-call",
+        "frame_id": 7,
         "mime_type": "image/jpeg", "image": _PICTURE,
     }]
 

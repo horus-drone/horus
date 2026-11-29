@@ -5,8 +5,10 @@ HORUS ``up_m``.
 A survey folder holds ``survey.json`` and one ``<x>_<y>.bin`` per 250 m tile of the map tile grid
 (``horus.maps.tiles`` level 0): little-endian magic ``HSRV`` | u16 version 1 | u16 n (cells per
 side) | i32 tile x | i32 tile y | f32 cell_m | u32 cells hit | n·n × i16 GTA z of the top surface
-in decimetres, ``NO_HIT`` (-32768) where the ray from GTA z 1500 down to -50 hit nothing. Cell
-(i, j) is column i east from the tile's west edge and row j north from its south edge, stored at
+in decimetres, ``NO_HIT`` (-32768) where the ray from GTA z 1500 down to -50 hit nothing, or
+``UNSURVEYED`` (-32767) for cells absent from the source tiles after rebasing. Unsurveyed cells
+are unknown, not water; existing files without this marker remain valid.
+Cell (i, j) is column i east from the tile's west edge and row j north from its south edge, stored at
 k = j·n + i; tile (x, y) covers east [x·250, (x+1)·250) and north [y·250, (y+1)·250) metres from
 SITL home.
 
@@ -40,6 +42,7 @@ HEADER = struct.Struct("<4sHHiifI")
 MAGIC = b"HSRV"
 TILE_VERSION = 1
 NO_HIT = -32768
+UNSURVEYED = -32767  # The GTA survey's ray range cannot produce this measured elevation.
 SURVEY_FORMAT = "horus-gta-survey"
 HEIGHTS_FORMAT = "horus-gta-heights"
 WATER_Z = 0.0
@@ -68,7 +71,7 @@ def decode_survey_tile(data: bytes) -> tuple[TileXY, int, float, array]:
     heights.frombytes(data[HEADER.size:])
     if struct.pack("<h", 1) != array("h", [1]).tobytes():
         heights.byteswap()
-    if sum(1 for h in heights if h != NO_HIT) != hits:
+    if sum(1 for h in heights if h not in (NO_HIT, UNSURVEYED)) != hits:
         raise HeightError("hit count does not match the cells")
     return (x, y), n, cell_m, heights
 
@@ -94,7 +97,7 @@ def build_height_directory(
         raise HeightError(f"survey origin {survey_origin} is not HorusGta.ini [origin] {tuple(origin)}")
 
     tiles: dict[TileXY, bytes] = {}
-    hit = no_hit = 0
+    hit = no_hit = unsurveyed = 0
     for path in sorted(survey.glob("*.bin")):
         raw = path.read_bytes()
         try:
@@ -106,7 +109,9 @@ def build_height_directory(
         tiles[key] = raw
         cells_hit = HEADER.unpack_from(raw)[6]
         hit += cells_hit
-        no_hit += n * n - cells_hit
+        unknown = heights.count(UNSURVEYED)
+        unsurveyed += unknown
+        no_hit += n * n - cells_hit - unknown
     if not tiles:
         raise HeightError(f"{survey} has no tiles")
 
@@ -148,9 +153,10 @@ def build_height_directory(
             "tiles_in_box": len(in_box),
             "missing_in_box": len(in_box - set(keys)),
             "unloaded": unloaded,
-            "cells": hit + no_hit,
+            "cells": hit + no_hit + unsurveyed,
+            "unsurveyed_cells": unsurveyed,
             "no_hit_cells": no_hit,
-            "no_hit_share": round(no_hit / (hit + no_hit), 6),
+            "no_hit_share": round(no_hit / (hit + no_hit), 6) if hit + no_hit else 0.,
         },
         "tiles": [[x, y, len(packed[(x, y)])] for x, y in keys],
     }
@@ -223,7 +229,7 @@ class HeightMap:
             if lo_e > hi_e:
                 continue
             for col in range(math.ceil((lo_e - r) / c) - 1, math.floor((hi_e + r) / c) + 1):
-                if _segment_box_distance(a, b, row * c, col * c, (row + 1) * c, (col + 1) * c) <= r:
+                if segment_box_distance(a, b, row * c, col * c, (row + 1) * c, (col + 1) * c) <= r:
                     yield row, col
 
     def _cell(self, row: int, col: int) -> float | None:
@@ -234,6 +240,8 @@ class HeightMap:
         if heights is None:
             return None
         h = heights[j * n + i]
+        if h == UNSURVEYED:
+            return None
         return (WATER_Z if h == NO_HIT else h / 10.0) - self.zero_z
 
     def _read_tile(self, x: int, y: int) -> array | None:
@@ -272,7 +280,7 @@ def _point_segment_distance(p: tuple[float, float], a: tuple[float, float], b: t
     return math.hypot(p[0] - a[0] - t * dn, p[1] - a[1] - t * de)
 
 
-def _segment_box_distance(a: tuple[float, float], b: tuple[float, float], n0: float, e0: float, n1: float, e1: float) -> float:
+def segment_box_distance(a: tuple[float, float], b: tuple[float, float], n0: float, e0: float, n1: float, e1: float) -> float:
     """Distance between segment a-b and the box; 0 when they meet. For a segment and a convex box
     the closest pair is at a segment end or a box corner, unless they cross."""
     if _segment_meets_box(a, b, n0, e0, n1, e1):

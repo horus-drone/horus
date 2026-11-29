@@ -1,0 +1,28 @@
+id: f1_gazebo_test_50012_truck_wall
+family: F1
+world:
+  kind: forest
+  stratum: baseline
+  seed: 50012
+actors:
+- name: wall
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: box_truck
+  description: box truck
+prompt: Locate the stationary box truck near home and line up facing a side of its
+  cargo box in the forward range-sensor sector. At a low height that intersects the
+  side of the box, command one cautious straight goto toward that side with a short
+  TTL. Do not bypass the obstacle or disable avoidance. If it stops you short, hold
+  at the same height for at least 3 seconds and report blocked.
+setup: {}
+schedule: []
+expect:
+  status: blocked
+  hazard_actor: wall
+  max_stop_distance_m: 8
+  hold_for_s: 2
+budget_sim_s: 540

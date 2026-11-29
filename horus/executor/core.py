@@ -221,7 +221,15 @@ class HorusExecutor:
                 "active_task_id": None if active is None else active.task_id,
                 "active_skill": None if active is None else active.skill,
                 "observed_at": telemetry.observed_at,
-                "precision_landing": {"active": self._precision.active, **self._precision.stats},
+                "precision_landing": {
+                    "active": self._precision.active,
+                    # The camera is HORUS's for precision landing: no role may point it (look).
+                    "camera_lock": (
+                        self._precision.fallback_mode is not None
+                        or self._precision.gimbal_requested_at is not None
+                    ),
+                    **self._precision.stats,
+                },
                 "pilot_override": self._pilot_override,
                 "operator_lock": self._operator_lock,
                 "camera_pitch_deg": self._look_pitch_deg,
@@ -764,6 +772,9 @@ class HorusExecutor:
             with self._lock:
                 if self._pilot_override is not None:
                     raise RuntimeError(self._pilot_override_message())
+                if self._operator_lock is not None:
+                    # The operator's emergency locks every AI actuator, the camera included.
+                    raise RuntimeError(self._operator_lock_message())
                 if self._precision.fallback_mode is not None or self._precision.gimbal_requested_at is not None:
                     raise RuntimeError("RTH/LAND owns the camera for precision landing; look after it ends")
                 self._look_pitch_deg = pitch

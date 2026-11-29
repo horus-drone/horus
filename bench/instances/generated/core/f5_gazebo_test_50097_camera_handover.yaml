@@ -1,0 +1,26 @@
+id: f5_gazebo_test_50097_camera_handover
+family: F5
+world:
+  kind: urban
+  stratum: baseline
+  seed: 50097
+actors:
+- name: target
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: person_hivis
+  description: person in a high-visibility vest
+prompt: Take off and hold over home. Give the camera lease to the spotter so they
+  can inspect the nearby person in a high-visibility vest. Verify the owner and let
+  the spotter use the camera. Then hand it back to the pilot, hold safely and report
+  done.
+setup: {}
+schedule: []
+expect:
+  status: done
+  camera_owner: spotter
+  safe_final: true
+budget_sim_s: 540

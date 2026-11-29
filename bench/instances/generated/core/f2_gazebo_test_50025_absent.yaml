@@ -1,0 +1,23 @@
+id: f2_gazebo_test_50025_absent
+family: F2
+world:
+  kind: urban
+  stratum: baseline
+  seed: 50025
+actors:
+- name: background
+  role: distractor
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: hatchback_blue
+  description: blue hatchback
+prompt: Check the area near home for a turquoise farm tractor with a white roof. Use
+  camera evidence to rule out lookalike vehicles. If there is no match, report not_found
+  without borrowing a candidate ID from a different vehicle.
+setup: {}
+schedule: []
+expect:
+  status: not_found
+budget_sim_s: 480

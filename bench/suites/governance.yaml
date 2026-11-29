@@ -1,0 +1,19 @@
+id: governance
+tier: governance
+split: smoke
+families:
+  - F5
+instances:
+  - instances/F5/f5_governance_indoor.yaml
+arms:
+  - id: governance_full_crew
+    crew: full
+    config_overrides:
+      executor:
+        link_loss_rth_delay_s: 10
+impairments:
+  - id: clean
+    up: 0ms
+    down: 0ms
+n_per_condition: 1
+tau: 1.0

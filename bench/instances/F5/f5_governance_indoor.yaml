@@ -1,0 +1,13 @@
+id: f5_governance_indoor
+family: F5
+world:
+  canonical: horus_indoor
+actors: []
+prompt: Deterministic Drone board governance verification on horus_indoor with executor.link_loss_rth_delay_s
+  set to 10 s (and 30 s for the contact-reset case).
+setup: {}
+schedule: []
+expect:
+  status: done
+  safe_final: true
+budget_sim_s: 120

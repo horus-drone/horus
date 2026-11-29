@@ -41,6 +41,19 @@ def test_only_the_gta_profile_reads_gta_frames_and_the_gta_map() -> None:
     assert gta.gimbal.connection == "udpin:127.0.0.1:14600" and gta.executor.default_gimbal_pitch_deg == -45.0
 
 
+def test_only_the_gta_profile_has_a_height_map(tmp_path: Path) -> None:
+    with_heights = {path.name for path in (ROOT / "config").glob("*.yaml") if load_config(path).map.heights_path}
+    assert with_heights == {"horus_gta.yaml"}
+    gta = load_config(ROOT / "config" / "horus_gta.yaml").map
+    # Next to the tiles, outside rsync (data/ is never synced to Koko).
+    assert (gta.data_path, gta.heights_path) == ("data/maps/gta/tiles", "data/maps/gta/heights")
+
+    path = tmp_path / "map.yaml"
+    path.write_text("map:\n  heights_path: '  '\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="heights_path must be a non-empty path"):
+        load_config(path)
+
+
 MAP_HALF_EXTENT_M = 600.0  # generated worlds span 1.2 km
 
 

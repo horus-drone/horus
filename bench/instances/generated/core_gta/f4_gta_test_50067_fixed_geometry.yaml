@@ -1,0 +1,33 @@
+id: f4_gta_test_50067_fixed_geometry
+family: F4
+world:
+  gta:
+    spot: vinewood_hills
+    ambient: live
+actors:
+- name: obstacle
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: box_truck
+  description: box truck
+prompt: Inspect the area map. At a fixed 45 m above home, plan and fly to north 9
+  m and east 8 m. Locate the nearby box truck and mark its position as bench_obstruction_50067.
+  Move at least 10 m from the mark, then plan and fly a fixed-height route back to
+  it. Report done.
+setup: {}
+schedule: []
+expect:
+  status: done
+  arrival_ne:
+  - 9
+  - 8
+  mark_actor: obstacle
+  mark_name: bench_obstruction_50067
+  return_to_mark: true
+  require_route: true
+  require_known_route: true
+  route_mode: fixed
+budget_sim_s: 700

@@ -109,6 +109,48 @@ def _wait_for_exit(proc: ManagedProcess, timeout_s: float) -> int | None:
     return code
 
 
+def builtin_sim_config(
+    st: StudioSettings,
+    *,
+    scene: str,
+    mavlink_port: int,
+    gimbal_port: int,
+    camera_port: int,
+    mcp_port: int,
+    map_dir: Path,
+    yolo_path: str,
+    reid_path: str,
+) -> dict[str, Any]:
+    """The Drone board config of a Built-in 3D session; ``load_config`` must accept every key."""
+    return {
+        "flight": {"connection": f"tcp:127.0.0.1:{mavlink_port}"},
+        "gimbal": {"connection": f"udpin:127.0.0.1:{gimbal_port}"},
+        "executor": {
+            "speed_m_s": st.flight_speed_m_s if scene != "indoor_sar" else min(st.flight_speed_m_s, 2.0),
+            "vertical_speed_m_s": st.vertical_speed_m_s,
+            "turn_rate_deg_s": st.turn_rate_deg_s,
+            "arrival_tolerance_m": st.arrival_tolerance_m,
+            "command_ttl_s": st.command_ttl_s,
+            "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
+            "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
+        },
+        "perception": {
+            "enabled": True,
+            # Studio's switch is on/off; the board's modes are full, track_only and none.
+            "point_compensation": "full" if st.perception_point_compensation else "none",
+            "source": f"sim://127.0.0.1:{camera_port}",
+            "detector_model": yolo_path,
+            "embedding_model": reid_path,
+            "max_fps": st.camera_max_fps,
+            "open_vocab_hz": st.open_vocab_hz,
+            "render_width_px": st.perception_render_width_px,
+            "grounder_url": st.grounder_url or None,
+        },
+        "server": {"host": "127.0.0.1", "port": mcp_port, "auth_token_env": "HORUS_MCP_TOKEN"},
+        "map": {"provider": "gta", "data_path": str(map_dir)},
+    }
+
+
 @dataclass(slots=True)
 class StudioState:
     lifecycle: str = "idle"  # idle | bootstrapping | starting | running | stopping | error
@@ -416,35 +458,17 @@ class StudioSupervisor:
         )
 
         models = resolve_model_paths()
-        yolo_path = str(models["yolov8n"]) if models["yolov8n"] else "none"
-        reid_path = str(models["reid"]) if models["reid"] else "color_histogram"
-        st = self.settings_store.load_settings()
-        cfg_data = {
-            "flight": {"connection": f"tcp:127.0.0.1:{mavlink_port}"},
-            "gimbal": {"connection": f"udpin:127.0.0.1:{gimbal_port}"},
-            "executor": {
-                "speed_m_s": st.flight_speed_m_s if scene != "indoor_sar" else min(st.flight_speed_m_s, 2.0),
-                "vertical_speed_m_s": st.vertical_speed_m_s,
-                "turn_rate_deg_s": st.turn_rate_deg_s,
-                "arrival_tolerance_m": st.arrival_tolerance_m,
-                "command_ttl_s": st.command_ttl_s,
-                "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
-                "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
-            },
-            "perception": {
-                "enabled": True,
-                "point_compensation_enabled": st.perception_point_compensation,
-                "source": f"sim://127.0.0.1:{camera_port}",
-                "detector_model": yolo_path,
-                "embedding_model": reid_path,
-                "max_fps": st.camera_max_fps,
-                "open_vocab_hz": st.open_vocab_hz,
-                "render_width_px": st.perception_render_width_px,
-                "grounder_url": st.grounder_url or None,
-            },
-            "server": {"host": "127.0.0.1", "port": mcp_port, "auth_token_env": "HORUS_MCP_TOKEN"},
-            "map": {"provider": "gta", "data_path": str(map_dir)},
-        }
+        cfg_data = builtin_sim_config(
+            self.settings_store.load_settings(),
+            scene=scene,
+            mavlink_port=mavlink_port,
+            gimbal_port=gimbal_port,
+            camera_port=camera_port,
+            mcp_port=mcp_port,
+            map_dir=map_dir,
+            yolo_path=str(models["yolov8n"]) if models["yolov8n"] else "none",
+            reid_path=str(models["reid"]) if models["reid"] else "color_histogram",
+        )
         cfg_path = run_dir / "horus_studio.yaml"
         cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
 

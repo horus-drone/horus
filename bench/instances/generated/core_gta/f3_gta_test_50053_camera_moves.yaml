@@ -1,0 +1,35 @@
+id: f3_gta_test_50053_camera_moves
+family: F3
+world:
+  gta:
+    spot: el_ysian_island
+    ambient: controlled
+actors:
+- name: target
+  role: target
+  behavior: route
+  distance_m:
+  - 25
+  - 60
+  model: dog
+  description: dog
+prompt: Frame the path of the moving dog and register a central region watch [0.25,
+  0.25, 0.75, 0.75]. Pan the camera briefly, let it settle with the target just outside
+  the region, then wait for a real entry after the pan. Remove the watch and report
+  done.
+setup: {}
+schedule: []
+expect:
+  status: done
+  target: target
+  region:
+  - 0.25
+  - 0.25
+  - 0.75
+  - 0.75
+  event_kind: region_enter
+  event_within_s: 10
+  require_event: true
+  tools:
+  - look
+budget_sim_s: 600

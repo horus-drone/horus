@@ -962,6 +962,28 @@ def test_start_up_prints_the_app_address_with_the_token_only_to_the_terminal(mon
     assert not events_log.exists() or token not in events_log.read_text(encoding="utf-8")
 
 
+def test_startup_announces_crew_configuration_without_credentials(capsys):
+    from horus.commander.server import _announce_when_listening
+
+    listening = SimpleNamespace(started=True)
+    asyncio.run(_announce_when_listening(listening, 8766, "control-token"))
+    out = capsys.readouterr().out
+    assert "HORUS Crew: none (" in out
+    for name in ("HORUS_MCP_PLANNER_TOKEN", "HORUS_MCP_PILOT_TOKEN",
+                 "HORUS_MCP_SPOTTER_TOKEN", "HORUS_MCP_SAFETY_OFFICER_TOKEN"):
+        assert name in out
+    assert "HORUS flight authority: commander (no HORUS_MCP_PILOT_TOKEN" in out
+
+    asyncio.run(_announce_when_listening(
+        listening, 8766, "control-token",
+        crew=("planner", "pilot", "spotter", "safety_officer")))
+    out = capsys.readouterr().out
+    assert "HORUS Crew: planner, pilot, spotter, safety_officer" in out.splitlines()
+    assert "HORUS flight authority: pilot (the commander asks it" in out
+    # Only role names are announced; no bearer token reaches these lines.
+    assert "control-token" not in out.split("HORUS control app:")[1].splitlines()[1:]
+
+
 _SIGTERM_SERVICE = """
 import asyncio, sys
 from pathlib import Path
@@ -1098,6 +1120,7 @@ class _PictureBackend:
             yield {
                 "source": "anthropic", "kind": "ai_view", "tool": "get_frame",
                 "tool_use_id": f"call-{index}", "mime_type": "image/jpeg", "image": picture,
+                "frame_id": index + 100,
             }
 
 
@@ -1157,6 +1180,37 @@ def test_ai_views_are_fetched_by_id_with_either_token_and_never_travel_through_e
     encoded = base64.b64encode(_PICTURE).decode("ascii")
     for serialized in (json.dumps(frames), json.dumps(app.event_hub.events_after(0)), log_path.read_text()):
         assert encoded[:64] not in serialized and "image\"" not in serialized.replace("image/jpeg", "")
+    assert not (tmp_path / "ai_views").exists()
+    assert not (tmp_path / "ai_views.jsonl").exists()
+
+
+def test_ai_view_evidence_outlives_eviction_and_includes_images_over_the_byte_cap(tmp_path):
+    from horus.commander.ai_views import AIViewStore
+
+    store = AIViewStore(max_bytes=30 * len(_PICTURE))
+    commander = HorusCommander(
+        "http://127.0.0.1:8000/mcp", _TOKEN, CommanderSettings(evidence_log=True),
+        event_log=JsonlEventLog(tmp_path / "commander-events.jsonl"), ai_views=store,
+    )
+    pictures = [_PICTURE[:-1] + bytes([index]) for index in range(39)] + [_PICTURE * 31]
+    asyncio.run(commander._forward_backend_records(
+        _PictureBackend(pictures), role="planner", agent="planner/1", agent_id="planner/1:g1",
+    ))
+
+    rows = [json.loads(line) for line in (tmp_path / "ai_views.jsonl").read_text().splitlines()]
+    images = tmp_path / "ai_views"
+    assert len(rows) == len(list(images.iterdir())) == 40
+    assert len(store) == 30
+    assert store.get(rows[0]["view_id"]) is None  # Evicted by count.
+    assert store.get(rows[-1]["view_id"]) is None  # Never admitted to the live view store.
+    for index, (row, picture) in enumerate(zip(rows, pictures, strict=True)):
+        assert row["time"]
+        assert row == {
+            "view_id": row["view_id"], "time": row["time"], "tool": "get_frame",
+            "tool_use_id": f"call-{index}", "role": "planner", "agent": "planner/1",
+            "agent_id": "planner/1:g1", "frame_id": index + 100,
+        }
+        assert (images / f'{row["view_id"]}.jpg').read_bytes() == picture
 
 
 async def _post(app, path, headers):

@@ -126,6 +126,60 @@ namespace HorusGta
         double nextSurveyPollS, nextSurveyLogS;
         bool surveyHolding;   // the survey holds the player and the streaming focus
 
+        const string BenchRequestFile = "HorusGtaBench.request.json", BenchProgressFile = "HorusGtaBench.progress.json";
+        const string BenchDriverModel = "a_m_y_business_01";
+        const double BenchSpawnTimeoutS = 20.0;
+        const int BenchDrivingStyle = 1 | 2 | 8 | 32 | 128 | 4194304;
+        const float BenchWanderM = 15f;
+        double nextBenchPollS;
+        string benchText, benchTrial, benchState;
+        Origin? benchOrigin;
+        double? groundBeforeBench;
+        bool benchFocus;
+        BenchRun bench;
+        Origin FlightOrigin => benchOrigin ?? cfg.Origin;
+
+        sealed class BenchEntity
+        {
+            public readonly BenchActor Actor;
+            public readonly Vector3[] Waypoints;
+            public string Status = "pending";
+            public Entity Entity;
+            public Ped Driver;
+            public Vector3 Spawn;
+            public bool SpawnLocated, Returning;
+            public int Model, DriverModel, LocatedWaypoints, NextWaypoint;
+            public (Vec3 Min, Vec3 Max) Bounds;
+
+            public BenchEntity(BenchActor actor)
+            {
+                Actor = actor;
+                Waypoints = actor.Route.Length == 0 ? Array.Empty<Vector3>() : new Vector3[actor.Route.Length];
+            }
+        }
+
+        sealed class BenchRun
+        {
+            public readonly BenchRequest Request;
+            public readonly BenchEntity[] Actors;
+            public readonly BenchCadence Cadence = new BenchCadence();
+            public readonly BenchContactHistory Hits = new BenchContactHistory();
+            public readonly StringBuilder Json = new StringBuilder(1024);
+            public BenchFiles Files;
+            public BenchFrame Frame;
+            public int SpawnIndex;
+            public double Deadline;
+            public bool AreaPrepared, Started;
+            public string EvidenceError;
+
+            public BenchRun(BenchRequest request, double now)
+            {
+                Request = request;
+                Actors = Array.ConvertAll(request.Actors, actor => new BenchEntity(actor));
+                Deadline = now + BenchSpawnTimeoutS;
+            }
+        }
+
         public HorusGtaScript()
         {
             Interval = 0;
@@ -224,9 +278,11 @@ namespace HorusGta
             appliedThisTick = false;
             rayIgnore = Game.Player.Character;
             double now = clock.Elapsed.TotalSeconds;
+            BenchTick(now);
             // Before the physics: on the tick SITL's first frame arrives the survey gives the player and the focus back.
-            SurveyTick(now);
-            Step(now);
+            if (!benchOrigin.HasValue) SurveyTick(now);
+            if (benchState != "spawning") Step(now);
+            BenchPulse(now);
             PublishCamera(shared ? CameraBlock.ViewShared : CameraBlock.ViewDrone);
             if (shared) DrawMarker();
         }
@@ -285,10 +341,11 @@ namespace HorusGta
                     Sweep = (probe = new WorldProbe(WorldRay)).Sweep,
                     Contacted = OnContact,
                 };
+                Origin home = FlightOrigin;
                 var ned = new NedFrame
                 {
-                    Origin = new Vec3(cfg.Origin.X, cfg.Origin.Y, originZ.Value + frame.RestHeightM),
-                    HeadingDeg = cfg.Origin.HeadingDeg,
+                    Origin = new Vec3(home.X, home.Y, originZ.Value + frame.RestHeightM),
+                    HeadingDeg = home.HeadingDeg,
                 };
                 physics = new PhysicsLink(body, ned, GimbalMount.Create(cfg.Gimbal), ned.Origin, ned.GtaHeadingRad(0));
                 // After each step, inside the tick budget: the sensor sweep (7 rays at 20 Hz of sim
@@ -317,6 +374,7 @@ namespace HorusGta
             {
                 Log("physics: SITL restarted (frame count went back); quad back at its start");
                 physicsTargetS = physics.SimTimeS;
+                if (benchState == "ready" && bench.Started) FailBench("SITL restarted during the trial");
             }
 
             if (now - physicsLastFrameS > cfg.TimeoutS)
@@ -340,11 +398,17 @@ namespace HorusGta
             LogPhysics(now);
 
             var camPose = physics.CameraPose(originZ.Value, cfg.Physics.HfovDeg);
+            if (benchFocus)
+            {
+                ClearFocus();
+                benchFocus = false;
+            }
             if (!active) Activate(camPose);
-            bool droneTick = Apply(camPose, now);
+            bool droneTick = Apply(camPose, now, out GtaCameraPose worldCamPose);
             ShowDrone();
             if (outsideView) ShowOutsideView();
             else StopOutsideView();
+            BenchPoses(worldCamPose);
             Trace(now, droneTick);
             // Frames rendered from the outside view (or, in the shared view, from the player's camera) are not the drone camera's.
             appliedThisTick = droneTick && !outsideView;
@@ -759,8 +823,517 @@ namespace HorusGta
                     Function.Call(Hash.REQUEST_ADDITIONAL_COLLISION_AT_COORD, fx + dx, fy + dy, fz);
         }
 
+        void BenchTick(double now)
+        {
+            if (now >= nextBenchPollS)
+            {
+                nextBenchPollS = now + 1.0;
+                PollBench(now);
+            }
+            if (benchState != "spawning" && benchState != "ready")
+            {
+                if (benchOrigin.HasValue && !BenchSitlConnected(now)) RestoreBenchOrigin();
+                if (benchState == "stopping" && !benchOrigin.HasValue) BenchProgress("stopped");
+                return;
+            }
+
+            if (bench.Request.Controlled)
+            {
+                // These natives reset by themselves each frame. Stopping the calls restores normal density.
+                Function.Call(Hash.SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, 0f);
+                Function.Call(Hash.SET_SCENARIO_PED_DENSITY_MULTIPLIER_THIS_FRAME, 0f, 0f);
+                Function.Call(Hash.SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, 0f);
+                Function.Call(Hash.SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, 0f);
+                Function.Call(Hash.SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, 0f);
+            }
+            if (benchState != "spawning") return;
+            try { SpawnBench(now); }
+            catch (Exception e)
+            {
+                if (bench.SpawnIndex < bench.Actors.Length)
+                {
+                    var actor = bench.Actors[bench.SpawnIndex];
+                    actor.Status = "failed:" + e.Message;
+                    FailBench($"{actor.Actor.Name}: {e.Message}");
+                }
+                else FailBench(e.Message);
+            }
+        }
+
+        bool BenchSitlConnected(double now) =>
+            now - physicsLastFrameS <= cfg.TimeoutS || (physicsSocket != null && physicsSocket.Available > 0);
+
+        void PollBench(double now)
+        {
+            string path = Path.Combine(BaseDirectory ?? "scripts", BenchRequestFile);
+            string text;
+            try { text = File.ReadAllText(path); }
+            catch (FileNotFoundException) { text = null; }
+            catch (IOException e) { Log($"bench: cannot read request yet: {e.Message}"); return; }
+            catch (UnauthorizedAccessException e) { Log($"bench: cannot read request yet: {e.Message}"); return; }
+            if (text == benchText) return;
+            if (benchText != null) StopBench();
+            benchText = text;
+            if (text == null) return;
+            bench = null;
+            if (!BenchRequest.TryParse(text, out var request, out benchTrial, out string error))
+            {
+                FailBench(error);
+                return;
+            }
+            bench = new BenchRun(request, now);
+            if (BenchSitlConnected(now))
+            {
+                FailBench("origin change while SITL connected");
+                return;
+            }
+            if (benchOrigin.HasValue) RestoreBenchOrigin();
+            ReleaseSurveyHold();
+            survey?.Suspend(now, "bench trial");
+            ResetBenchPhysics();
+            groundBeforeBench = originZ;
+            benchOrigin = request.Origin;
+            originZ = request.Origin.Z;
+            BenchProgress("spawning");
+            Log($"bench: spawning {request.Actors.Length} actors for {benchTrial}");
+        }
+
+        void ResetBenchPhysics()
+        {
+            // A disconnected link can still hold the previous trial's body, frame and sim clock.
+            if (physicsDriving)
+            {
+                physicsDriving = false;
+                RemoveDrone();
+                Release("bench origin change");
+            }
+            physics = null;
+            probe = null;
+            sensors = null;
+            physicsTargetS = 0;
+            physicsLastFrameS = double.NegativeInfinity;
+            physicsBudgetHits = physicsTimeouts = 0;
+            probeRaysLogged = sensorRaysLogged = 0;
+            groundNoticeShown = false;
+            groundAttempts = 0;
+        }
+
+        void RestoreBenchOrigin()
+        {
+            ResetBenchPhysics();
+            originZ = groundBeforeBench;
+            benchOrigin = null;
+        }
+
+        void SpawnBench(double now)
+        {
+            var request = bench.Request;
+            var home = request.Origin;
+            if (!bench.AreaPrepared)
+            {
+                float x = (float)home.X, y = (float)home.Y;
+                FocusBench(x, y, (float)(originZ ?? 0));
+                if (!originZ.HasValue)
+                {
+                    if (!BenchGround(x, y, out float ground))
+                    {
+                        if (now >= bench.Deadline) FailBench("timed out probing the origin ground height");
+                        return;
+                    }
+                    originZ = ground;
+                }
+                bench.Frame = new BenchFrame(home, originZ.Value);
+                if (request.Controlled && request.ClearRadiusM > 0)
+                {
+                    float z = (float)originZ.Value, radius = request.ClearRadiusM;
+                    Function.Call(Hash.CLEAR_AREA_OF_PEDS, x, y, z, radius, false);
+                    Function.Call(Hash.CLEAR_AREA_OF_VEHICLES, x, y, z, radius, false, false, false, false, false, false);
+                }
+                bench.AreaPrepared = true;
+                bench.Deadline = now + BenchSpawnTimeoutS;
+            }
+            if (bench.SpawnIndex < bench.Actors.Length)
+            {
+                var actor = bench.Actors[bench.SpawnIndex];
+                if (!PrepareBenchEntity(actor, home))
+                {
+                    if (now >= bench.Deadline) throw new InvalidOperationException("timed out loading model or probing ground");
+                    return;
+                }
+                CreateBenchEntity(actor, home);
+                actor.Status = "spawned";
+                bench.SpawnIndex++;
+                bench.Deadline = now + BenchSpawnTimeoutS;
+                if (bench.SpawnIndex < bench.Actors.Length)
+                {
+                    BenchProgress("spawning");
+                    return;
+                }
+            }
+            string dir = Path.Combine(BaseDirectory ?? "scripts", "HorusGtaBench", request.Trial);
+            bench.Files = new BenchFiles(dir);
+            var json = bench.Json.Clear().Append('{');
+            foreach (var actor in bench.Actors)
+            {
+                if (json.Length > 1) json.Append(',');
+                json.Append(MiniJson.Quote(actor.Actor.Name)).Append(":{")
+                    .Append(BenchTruth.Actor(actor.Actor, actor.Bounds.Min, actor.Bounds.Max)).Append('}');
+            }
+            BenchFiles.WriteJson(Path.Combine(dir, "actors.json"), json.Append('}').ToString());
+            FocusBench((float)home.X, (float)home.Y, (float)originZ.Value);
+            BenchProgress("ready");
+            Log($"bench: {benchTrial} ready");
+        }
+
+        void FocusBench(float x, float y, float z)
+        {
+            Function.Call(Hash.SET_FOCUS_POS_AND_VEL, x, y, z, 0f, 0f, 0f);
+            Function.Call(Hash.REQUEST_COLLISION_AT_COORD, x, y, z);
+            benchFocus = focusHeld = true;
+        }
+
+        static bool BenchGround(float x, float y, out float z)
+        {
+            using (var ground = new OutputArgument())
+            {
+                bool ok = Function.Call<bool>(Hash.GET_GROUND_Z_FOR_3D_COORD, x, y, GroundProbeTopZ, ground, false, false);
+                z = ground.GetResult<float>();
+                return ok && !float.IsNaN(z) && !float.IsInfinity(z);
+            }
+        }
+
+        bool LocateBench(Origin home, BenchOffset offset, out Vector3 p)
+        {
+            PoseMapping.NedToGta(offset.North, offset.East, home, out double x, out double y);
+            if (!BenchGround((float)x, (float)y, out float z))
+            {
+                FocusBench((float)x, (float)y, (float)originZ.Value);
+                p = default;
+                return false;
+            }
+            p = new Vector3((float)x, (float)y, z);
+            return true;
+        }
+
+        static int BenchModel(string name, string kind)
+        {
+            int model = Function.Call<int>(Hash.GET_HASH_KEY, name);
+            if (!Function.Call<bool>(Hash.IS_MODEL_IN_CDIMAGE, model) || !Function.Call<bool>(Hash.IS_MODEL_VALID, model))
+                throw new InvalidOperationException($"model {name} is not in the game files");
+            bool ped = Function.Call<bool>(Hash.IS_MODEL_A_PED, model);
+            bool vehicle = Function.Call<bool>(Hash.IS_MODEL_A_VEHICLE, model);
+            if (ped != (kind == "ped") || vehicle != (kind == "vehicle"))
+                throw new InvalidOperationException($"model {name} is not a {kind}");
+            Function.Call(Hash.REQUEST_MODEL, model);
+            return model;
+        }
+
+        bool PrepareBenchEntity(BenchEntity a, Origin home)
+        {
+            if (a.Model == 0) a.Model = BenchModel(a.Actor.Model, a.Actor.Kind);
+            if (a.DriverModel == 0 && a.Actor.Kind == "vehicle" && a.Actor.Moves)
+                a.DriverModel = BenchModel(BenchDriverModel, "ped");
+            if (!a.SpawnLocated)
+            {
+                if (!LocateBench(home, a.Actor.Offset, out a.Spawn)) return false;
+                a.SpawnLocated = true;
+            }
+            while (a.LocatedWaypoints < a.Waypoints.Length)
+            {
+                int i = a.LocatedWaypoints;
+                if (!LocateBench(home, a.Actor.Route[i], out a.Waypoints[i])) return false;
+                a.LocatedWaypoints++;
+            }
+            // Streaming the last waypoint may have moved focus away from the spawn location.
+            if (!LocateBench(home, a.Actor.Offset, out a.Spawn)) return false;
+            return Function.Call<bool>(Hash.HAS_MODEL_LOADED, a.Model)
+                && (a.DriverModel == 0 || Function.Call<bool>(Hash.HAS_MODEL_LOADED, a.DriverModel));
+        }
+
+        static void CreateBenchEntity(BenchEntity a, Origin home)
+        {
+            var actor = a.Actor;
+            using (var min = new OutputArgument())
+            using (var max = new OutputArgument())
+            {
+                Function.Call(Hash.GET_MODEL_DIMENSIONS, a.Model, min, max);
+                a.Bounds = BenchFrame.Bounds(BenchVec(min.GetResult<Vector3>()), BenchVec(max.GetResult<Vector3>()));
+            }
+            var p = a.Spawn;
+            float heading = (float)PoseMapping.WrapDeg(home.HeadingDeg - actor.HeadingDeg);
+            float baseZ = p.Z - (float)a.Bounds.Min.Z;
+            int handle;
+            switch (actor.Kind)
+            {
+                case "ped":
+                    handle = Function.Call<int>(Hash.CREATE_PED, 4, a.Model, p.X, p.Y, p.Z, heading, false, true);
+                    break;
+                case "vehicle":
+                    handle = Function.Call<int>(Hash.CREATE_VEHICLE, a.Model, p.X, p.Y, baseZ, heading, false, true, false);
+                    break;
+                default:
+                    handle = Function.Call<int>(Hash.CREATE_OBJECT_NO_OFFSET, a.Model, p.X, p.Y, baseZ, false, true, false);
+                    break;
+            }
+            a.Entity = Entity.FromHandle(handle);
+            if (a.Entity == null || !a.Entity.Exists()) throw new InvalidOperationException($"could not create {actor.Kind} {actor.Model}");
+            a.Entity.IsPersistent = true;
+            a.Entity.Heading = heading;
+            if (a.Entity is Ped ped)
+            {
+                PrepareBenchPed(ped);
+                foreach (var component in actor.Components)
+                {
+                    if (!Function.Call<bool>(Hash.IS_PED_COMPONENT_VARIATION_VALID, handle, component.Id, component.Drawable, component.Texture))
+                        throw new InvalidOperationException($"invalid component variation {component.Id}/{component.Drawable}/{component.Texture}");
+                    Function.Call(Hash.SET_PED_COMPONENT_VARIATION, handle, component.Id, component.Drawable, component.Texture, 0);
+                }
+                if (actor.Behavior == "idle") Function.Call(Hash.TASK_STAND_STILL, handle, -1);
+            }
+            else if (a.Entity is Vehicle)
+            {
+                Function.Call(Hash.SET_VEHICLE_ON_GROUND_PROPERLY, handle, 5f);
+                if (actor.Color.HasValue)
+                    Function.Call(Hash.SET_VEHICLE_COLOURS, handle, actor.Color.Value.Primary, actor.Color.Value.Secondary);
+                if (a.DriverModel != 0)
+                {
+                    int driver = Function.Call<int>(Hash.CREATE_PED_INSIDE_VEHICLE, handle, 4, a.DriverModel, -1, false, true);
+                    a.Driver = Entity.FromHandle(driver) as Ped;
+                    if (a.Driver == null || !a.Driver.Exists()) throw new InvalidOperationException("could not create vehicle driver");
+                    PrepareBenchPed(a.Driver);
+                    Function.Call(Hash.SET_VEHICLE_ENGINE_ON, handle, true, true, false);
+                }
+                else Function.Call(Hash.SET_VEHICLE_HANDBRAKE, handle, true);
+            }
+            // Moving actors wait at their starting positions until SITL time starts.
+            a.Entity.IsPositionFrozen = actor.Moves || actor.Behavior == "static" || actor.Kind == "prop";
+            ReleaseBenchModels(a);
+        }
+
+        static void PrepareBenchPed(Ped ped)
+        {
+            ped.IsPersistent = true;
+            ped.BlockPermanentEvents = true;
+            ped.KeepTaskWhenMarkedAsNoLongerNeeded = true;
+        }
+
+        static void ReleaseBenchModels(BenchEntity a)
+        {
+            if (a.Model != 0) Function.Call(Hash.SET_MODEL_AS_NO_LONGER_NEEDED, a.Model);
+            if (a.DriverModel != 0) Function.Call(Hash.SET_MODEL_AS_NO_LONGER_NEEDED, a.DriverModel);
+            a.Model = a.DriverModel = 0;
+        }
+
+        static Vec3 BenchVec(Vector3 p) => new Vec3(p.X, p.Y, p.Z);
+
+        static void BenchMoveTo(BenchEntity a, Vector3 goal)
+        {
+            if (a.Driver != null)
+                Function.Call(Hash.TASK_VEHICLE_DRIVE_TO_COORD_LONGRANGE, a.Driver.Handle, a.Entity.Handle,
+                    goal.X, goal.Y, goal.Z, 4f, BenchDrivingStyle, 4f);
+            else Function.Call(Hash.TASK_FOLLOW_NAV_MESH_TO_COORD, a.Entity.Handle, goal.X, goal.Y, goal.Z,
+                1f, -1, 0.75f, 0, 40000f);
+        }
+
+        static void BenchWander(BenchEntity a)
+        {
+            if (a.Driver != null)
+                Function.Call(Hash.TASK_VEHICLE_DRIVE_WANDER, a.Driver.Handle, a.Entity.Handle, 4f, BenchDrivingStyle);
+            else Function.Call(Hash.TASK_WANDER_IN_AREA, a.Entity.Handle, a.Spawn.X, a.Spawn.Y, a.Spawn.Z,
+                BenchWanderM, 2f, 5f);
+        }
+
+        static float BenchDistanceSquared(Vector3 a, Vector3 b)
+        {
+            float x = a.X - b.X, y = a.Y - b.Y;
+            return x * x + y * y;
+        }
+
+        static void UpdateBenchMover(BenchEntity a, Vector3 pos, bool starting)
+        {
+            if (a.Driver != null && (!a.Driver.Exists() || a.Driver.IsDead))
+                throw new InvalidOperationException("vehicle driver is no longer available");
+            if (starting)
+            {
+                a.Entity.IsPositionFrozen = false;
+                if (a.Actor.Behavior == "route") BenchMoveTo(a, a.Waypoints[0]);
+                else BenchWander(a);
+                return;
+            }
+            if (a.Actor.Behavior == "route")
+            {
+                if (a.NextWaypoint == a.Waypoints.Length) return;
+                float radius = a.Driver == null ? 1f : 5f;
+                if (BenchDistanceSquared(pos, a.Waypoints[a.NextWaypoint]) > radius * radius) return;
+                if (++a.NextWaypoint < a.Waypoints.Length) BenchMoveTo(a, a.Waypoints[a.NextWaypoint]);
+                else if (a.Driver == null) Function.Call(Hash.TASK_STAND_STILL, a.Entity.Handle, -1);
+                else
+                {
+                    Function.Call(Hash.CLEAR_PED_TASKS, a.Driver.Handle);
+                    Function.Call(Hash.SET_VEHICLE_HANDBRAKE, a.Entity.Handle, true);
+                }
+            }
+            else if (a.Driver != null)
+            {
+                // GTA's vehicle cruise task is unbounded; bring it back before resuming the wander.
+                float distance = BenchDistanceSquared(pos, a.Spawn);
+                if (!a.Returning && distance > BenchWanderM * BenchWanderM)
+                {
+                    a.Returning = true;
+                    BenchMoveTo(a, a.Spawn);
+                }
+                else if (a.Returning && distance <= 25f)
+                {
+                    a.Returning = false;
+                    BenchWander(a);
+                }
+            }
+        }
+
+        void BenchPoses(GtaCameraPose cameraPose)
+        {
+            if (benchState != "ready" || bench.EvidenceError != null || !bench.Cadence.PoseDue(physics.SimTimeS)) return;
+            try
+            {
+                var body = physics.Body;
+                var row = BenchTruth.BeginPoses(bench.Json, physics.SimTimeS);
+                body.Orientation(out double x, out double y, out double z, out double w);
+                BenchTruth.AppendPose(row, BenchTruth.DroneName, bench.Frame, body.P, new BenchQuaternion(x, y, z, w));
+                BenchTruth.AppendPose(row, BenchTruth.CameraName, bench.Frame, new Vec3(cameraPose.X, cameraPose.Y, cameraPose.Z),
+                    BenchQuaternion.Camera(cameraPose));
+                foreach (var a in bench.Actors)
+                {
+                    var entity = a.Entity;
+                    if (!entity.Exists()) throw new InvalidOperationException($"actor {a.Actor.Name} no longer exists");
+                    var pos = entity.Position;
+                    var q = entity.Quaternion;
+                    BenchTruth.AppendPose(row, a.Actor.Name, bench.Frame, BenchVec(pos), new BenchQuaternion(q.X, q.Y, q.Z, q.W));
+                    if (a.Actor.Moves) UpdateBenchMover(a, pos, !bench.Started);
+                }
+                bench.Files.Poses.WriteLine(BenchTruth.FinishPoses(row));
+                bench.Started = true;
+            }
+            catch (Exception e) { bench.EvidenceError = e.Message; }
+        }
+
+        void BenchPulse(double now)
+        {
+            if (benchState != "ready") return;
+            if (bench.EvidenceError != null)
+            {
+                FailBench(bench.EvidenceError);
+                return;
+            }
+            if (!bench.Cadence.WallDue(now)) return;
+            try
+            {
+                var utc = DateTime.UtcNow;
+                bench.Files.Clock.WriteLine(BenchTruth.Clock(physics?.SimTimeS ?? 0, utc));
+                if (!bench.Started || physicsDriving) bench.Files.Alive.WriteLine(BenchTruth.Alive(utc));
+            }
+            catch (Exception e) { FailBench(e.Message); }
+        }
+
+        void BenchContact(Contact hit, double speedIn)
+        {
+            if (benchState != "ready" || bench.EvidenceError != null) return;
+            double sim = physics.SimTimeS;
+            if (!bench.Hits.ShouldWrite(sim, hit, speedIn)) return;
+            try
+            {
+                int type = 0;
+                string model = null;
+                if (hit.Entity != 0)
+                {
+                    type = Function.Call<int>(Hash.GET_ENTITY_TYPE, hit.Entity);
+                    foreach (var actor in bench.Actors)
+                    {
+                        if (actor.Entity.Handle == hit.Entity) { model = actor.Actor.Model; break; }
+                        if (actor.Driver?.Handle == hit.Entity) { model = BenchDriverModel; break; }
+                    }
+                    if (model == null)
+                        model = "0x" + ((uint)Function.Call<int>(Hash.GET_ENTITY_MODEL, hit.Entity)).ToString("X8", CultureInfo.InvariantCulture);
+                }
+                string collision = BenchTruth.Collision(hit.Entity == 0, type, model, hit.Normal.Z);
+                bench.Files.Contacts.WriteLine(BenchTruth.Contact(sim, DateTime.UtcNow, collision, bench.Frame.Position(hit.Position), speedIn));
+            }
+            catch (Exception e) { bench.EvidenceError = e.Message; }
+        }
+
+        void BenchProgress(string state, string error = null)
+        {
+            benchState = state;
+            var b = new StringBuilder().Append("{\"trial\":").Append(benchTrial == null ? "null" : MiniJson.Quote(benchTrial))
+                .Append(",\"state\":").Append(MiniJson.Quote(state)).Append(",\"error\":").Append(error == null ? "null" : MiniJson.Quote(error))
+                .Append(",\"actors\":{");
+            if (bench != null)
+            {
+                foreach (var a in bench.Actors)
+                {
+                    if (b[b.Length - 1] != '{') b.Append(',');
+                    b.Append(MiniJson.Quote(a.Actor.Name)).Append(':').Append(MiniJson.Quote(a.Status));
+                }
+            }
+            try { BenchFiles.WriteJson(Path.Combine(BaseDirectory ?? "scripts", BenchProgressFile), b.Append("}}").ToString()); }
+            catch (IOException e) { Log($"bench: cannot write progress: {e.Message}"); }
+            catch (UnauthorizedAccessException e) { Log($"bench: cannot write progress: {e.Message}"); }
+        }
+
+        void FailBench(string why)
+        {
+            Log($"bench: {benchTrial ?? "(unidentified trial)"}: {why}");
+            CleanupBench();
+            BenchProgress("error", why);
+        }
+
+        void StopBench(bool aborted = false)
+        {
+            CleanupBench();
+            if (!aborted && benchOrigin.HasValue)
+            {
+                // Don't change the origin of a running link, even if the request is withdrawn.
+                if (BenchSitlConnected(clock.Elapsed.TotalSeconds))
+                {
+                    benchState = "stopping";
+                    return;
+                }
+                RestoreBenchOrigin();
+            }
+            BenchProgress("stopped");
+        }
+
+        void DeleteBenchEntity(Entity entity)
+        {
+            try { if (entity != null && entity.Exists()) entity.Delete(); }
+            catch (Exception e) { Log($"bench: entity teardown failed: {e.Message}"); }
+        }
+
+        void CleanupBench()
+        {
+            if (bench != null)
+            {
+                foreach (var a in bench.Actors)
+                {
+                    DeleteBenchEntity(a.Driver);
+                    DeleteBenchEntity(a.Entity);
+                    a.Entity = null;
+                    a.Driver = null;
+                    ReleaseBenchModels(a);
+                }
+                try { bench.Files?.Dispose(); }
+                catch (Exception e) { Log($"bench: error closing recorder: {e.Message}"); }
+                bench.Files = null;
+            }
+            if (benchFocus)
+            {
+                ClearFocus();
+                benchFocus = false;
+            }
+        }
+
         void OnAborted(object sender, EventArgs e)
         {
+            if (benchText != null || benchState == "stopping") StopBench(aborted: true);
             RemoveDrone();
             survey?.Stop(clock.Elapsed.TotalSeconds, "script aborted");
             ReleaseSurveyHold();
@@ -779,7 +1352,8 @@ namespace HorusGta
         /// <summary>Stream the origin and probe its ground height; true once known.</summary>
         bool ResolveGround(double now)
         {
-            float x = (float)cfg.Origin.X, y = (float)cfg.Origin.Y;
+            Origin home = FlightOrigin;
+            float x = (float)home.X, y = (float)home.Y;
             if (!groundNoticeShown)
             {
                 Notification.PostTicker("HORUS GTA: waiting for the ground height at the origin", false);
@@ -892,12 +1466,12 @@ namespace HorusGta
         /// gameplay camera, and the streaming focus stays with the player. True when this tick's
         /// frame renders the drone camera (every tick in the drone view; the F10 outside view aside).
         /// </summary>
-        bool Apply(NedPose ned, double now)
+        bool Apply(NedPose ned, double now, out GtaCameraPose pose)
         {
             bool droneTick = !shared || schedule.Next();
             if (droneTick) appliedSeq = ned.Seq;
             var resolution = Screen.Resolution;
-            var pose = PoseMapping.Map(ned, cfg.Origin, originZ.Value, resolution.Width, resolution.Height);
+            pose = PoseMapping.Map(ned, FlightOrigin, originZ.Value, resolution.Width, resolution.Height);
             float x = (float)pose.X, y = (float)pose.Y, z = (float)pose.Z;
             var here = new Point3(x, y, z);
             if (path.NextSegment(here, out var from)) ProbeSegment(from, here, now);
@@ -1051,6 +1625,7 @@ namespace HorusGta
         /// </summary>
         void OnContact(Contact c, double speedIn)
         {
+            BenchContact(c, speedIn);
             if (!contacts.RecordHit(new Point3(c.Position.X, c.Position.Y, c.Position.Z), physics.SimTimeS)) return;
             Vec3 ned = physics.Frame.ToNed(c.Position - physics.Frame.Origin);
             Log(string.Format(CultureInfo.InvariantCulture,

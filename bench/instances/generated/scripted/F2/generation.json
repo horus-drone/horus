@@ -1,0 +1,29 @@
+{
+  "argv": [
+    "--family",
+    "F2",
+    "--backend",
+    "gazebo",
+    "--split",
+    "calibration",
+    "--count",
+    "5",
+    "--seed-base",
+    "2002",
+    "--tier",
+    "scripted",
+    "--out",
+    "bench/instances/generated/scripted/F2"
+  ],
+  "generator_git_rev": "ccde364b9b93cd12c22697f213bca2503563b9cf",
+  "seeds": {
+    "f2_gazebo_calibration_02002_stale_point": 2002,
+    "f2_gazebo_calibration_02003_stale_point": 2003,
+    "f2_gazebo_calibration_02004_stale_point": 2004,
+    "f2_gazebo_calibration_02005_stale_point": 2005,
+    "f2_gazebo_calibration_02006_stale_point": 2006
+  },
+  "template_sha256": {
+    "F2": "7a0663c1a244d5f688b87121d7fd447ffb6759f102b40560acd800bf27e6b69d"
+  }
+}
