@@ -213,7 +213,7 @@ export function VisualStage({
           <span className="text-[12.5px] font-medium text-muted">Detected:</span>
           {activeCandidates.map((c) => (
             <StatusBadge key={c.id} tone="ok" className="tabular-nums">
-              #{c.id} {c.label}
+              #{c.id} {c.label || c.class_name || "object"}
               {typeof c.distance_m === "number" ? ` · ${c.distance_m.toFixed(1)}m` : ""}
             </StatusBadge>
           ))}

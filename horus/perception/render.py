@@ -151,7 +151,12 @@ def render_set_of_marks(
         mark = str(candidate.id)
         color = (40, 220, 80)
         cv2.rectangle(rendered, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
-        label = f"{mark} {candidate.confidence:.2f}"
+        class_name = candidate.class_name.strip() if candidate.class_name else ""
+        label = (
+            f"#{mark} {class_name} {candidate.confidence:.2f}"
+            if class_name
+            else f"#{mark} {candidate.confidence:.2f}"
+        )
         (text_width, text_height), baseline = cv2.getTextSize(
             label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1
         )

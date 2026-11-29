@@ -649,6 +649,39 @@ def test_payload_contains_scaled_numbered_candidate_table_and_jpeg() -> None:
     assert "class" not in record
 
 
+def test_render_set_of_marks_handles_named_and_unnamed_candidates() -> None:
+    np = pytest.importorskip("numpy")
+    pytest.importorskip("cv2")
+
+    named = Candidate(
+        id=6,
+        class_name="bench",
+        bbox=(40.0, 50.0, 140.0, 120.0),
+        confidence=0.53,
+        frame_id=2,
+        timestamp=1.5,
+        source="detector",
+    )
+    unnamed = Candidate(
+        id=9,
+        class_name="",
+        bbox=(160.0, 60.0, 220.0, 130.0),
+        confidence=0.41,
+        frame_id=2,
+        timestamp=1.5,
+        source="detector",
+    )
+    frame = Frame(
+        frame_id=2,
+        timestamp=1.5,
+        image=np.zeros((240, 320, 3), dtype=np.uint8),
+        candidates=(named, unnamed),
+    )
+    payload = render_set_of_marks(frame)
+    assert payload.image_jpeg.startswith(b"\xff\xd8")
+    assert [c["class_name"] for c in payload.candidates] == ["bench", ""]
+
+
 def test_any_80_class_yolo_export_reports_coco_labels_whatever_its_file_name():
     np = pytest.importorskip("numpy")
     pytest.importorskip("cv2")
