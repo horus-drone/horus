@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { horusApi } from "../api";
 import type { CameraFrame, DroneState, LiveMap, TimelineEvent } from "../types";
 import { crewMember, eventHeading, eventText, shortTool } from "../feed";
+import { getAltitudeM } from "../telemetry";
 import { TacticalMap } from "./TacticalMap";
 import { Button } from "./common/Button";
 import { Textarea } from "./common/Surface";
@@ -56,8 +57,8 @@ export function PhoneView({
   }, [latestAi?.view_id, token]);
 
   const mode = droneState?.vehicle?.mode || "--";
-  const alt =
-    typeof droneState?.vehicle?.altitude_m === "number" ? `${droneState.vehicle.altitude_m.toFixed(1)}m` : "--";
+  const altM = getAltitudeM(droneState?.vehicle);
+  const alt = altM !== null ? `${altM.toFixed(1)}m` : "--";
   const exec = droneState?.state || "idle";
 
   return (

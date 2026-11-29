@@ -23,6 +23,7 @@ import { TacticalMap } from "./components/TacticalMap";
 import { VisualStage } from "./components/VisualStage";
 import { WorldsView } from "./components/WorldsView";
 import { crewMember, eventHeading, eventText, shortTool } from "./feed";
+import { getAltitudeM, getBatteryPct, getGroundRangeM, getHorizontalSpeedMS } from "./telemetry";
 import { Button, StopSessionButton } from "./components/common/Button";
 import { CapabilityRequirements } from "./components/common/CapabilityRequirements";
 import { StatusBanner } from "./components/common/StatusBanner";
@@ -426,6 +427,10 @@ export function App() {
   }
 
   const veh = droneState?.vehicle;
+  const altM = getAltitudeM(veh);
+  const gndM = getGroundRangeM(veh);
+  const spdMS = getHorizontalSpeedMS(veh);
+  const batPct = getBatteryPct(veh);
   const activeScene = studioStatus?.scenes.find((s) => s.name === studioStatus?.scene);
   const running = sseState === "live" && studioStatus?.lifecycle === "running";
   const hasActiveSession =
@@ -627,19 +632,19 @@ export function App() {
               <div className="flex items-center gap-1.5">
                 <dt className="text-muted">ALT</dt>
                 <dd className="font-semibold text-primary">
-                  {typeof veh?.altitude_m === "number" ? `${veh.altitude_m.toFixed(2)}m` : "--"}
+                  {altM !== null ? `${altM.toFixed(2)}m` : "--"}
                 </dd>
               </div>
               <div className="flex items-center gap-1.5">
                 <dt className="text-muted">GND</dt>
                 <dd className="font-semibold text-primary">
-                  {typeof veh?.ground_range_m === "number" ? `${veh.ground_range_m.toFixed(2)}m` : "--"}
+                  {gndM !== null ? `${gndM.toFixed(2)}m` : "--"}
                 </dd>
               </div>
               <div className="flex items-center gap-1.5">
                 <dt className="text-muted">SPD</dt>
                 <dd className="font-semibold text-primary">
-                  {typeof veh?.speed_m_s === "number" ? `${veh.speed_m_s.toFixed(1)}m/s` : "--"}
+                  {spdMS !== null ? `${spdMS.toFixed(1)}m/s` : "--"}
                 </dd>
               </div>
               <div className="flex items-center gap-1.5">
@@ -649,7 +654,7 @@ export function App() {
               <div className="flex items-center gap-1.5">
                 <dt className="text-muted">BAT</dt>
                 <dd className="font-semibold text-primary">
-                  {typeof veh?.battery_pct === "number" ? `${veh.battery_pct.toFixed(0)}%` : "--"}
+                  {batPct !== null ? `${batPct.toFixed(0)}%` : "--"}
                 </dd>
               </div>
             </dl>
@@ -698,19 +703,19 @@ export function App() {
             <span>
               <span className="text-muted">ALT </span>
               <strong className="text-primary">
-                {typeof veh?.altitude_m === "number" ? `${veh.altitude_m.toFixed(1)}m` : "--"}
+                {altM !== null ? `${altM.toFixed(1)}m` : "--"}
               </strong>
             </span>
             <span>
               <span className="text-muted">GND </span>
               <strong className="text-primary">
-                {typeof veh?.ground_range_m === "number" ? `${veh.ground_range_m.toFixed(1)}m` : "--"}
+                {gndM !== null ? `${gndM.toFixed(1)}m` : "--"}
               </strong>
             </span>
             <span>
               <span className="text-muted">SPD </span>
               <strong className="text-primary">
-                {typeof veh?.speed_m_s === "number" ? `${veh.speed_m_s.toFixed(1)}` : "--"}
+                {spdMS !== null ? `${spdMS.toFixed(1)}` : "--"}
               </strong>
             </span>
             <span>
@@ -718,7 +723,7 @@ export function App() {
             </span>
             <span>
               <strong className="text-primary">
-                {typeof veh?.battery_pct === "number" ? `${veh.battery_pct.toFixed(0)}%` : "--"}
+                {batPct !== null ? `${batPct.toFixed(0)}%` : "--"}
               </strong>
             </span>
           </dl>
