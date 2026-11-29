@@ -559,6 +559,7 @@ class CommanderASGI:
                         break
                 frame_id = payload.get("frame_id")
                 now = time.monotonic()
+                sent_frame = False
                 if frame_id is None or frame_id != last_frame_id or (now - last_sent_at) >= 1.0:
                     img_b64 = payload.get("image_base64")
                     if isinstance(img_b64, str) and img_b64:
@@ -583,11 +584,17 @@ class CommanderASGI:
                         await send({"type": "http.response.body", "body": part, "more_body": True})
                         last_frame_id = frame_id
                         last_sent_at = now
+                        sent_frame = True
                 payload = None
-                remaining = period - (time.monotonic() - started)
-                if remaining > 0:
+                if sent_frame:
+                    wait_s = period - (time.monotonic() - started)
+                else:
+                    # Frame hasn't advanced yet: retry shortly instead of sleeping a full frame period
+                    # so producer/poller cadence mismatches don't halve the stream FPS.
+                    wait_s = min(0.012, period * 0.25)
+                if wait_s > 0:
                     try:
-                        await asyncio.wait_for(asyncio.shield(disconnect), timeout=remaining)
+                        await asyncio.wait_for(asyncio.shield(disconnect), timeout=wait_s)
                     except asyncio.TimeoutError:
                         pass
             if not disconnect.done():

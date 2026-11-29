@@ -82,6 +82,9 @@ export function streamMjpeg(url: string, token: string, options: StreamMjpegOpti
             continue;
           }
 
+          let latestJpeg: Uint8Array<ArrayBuffer> | null = null;
+          let latestMeta: MjpegMeta | null = null;
+
           while (!stopped) {
             const bIdx = indexOfBytes(buf, boundaryBytes, 0);
             if (bIdx === -1) {
@@ -146,20 +149,24 @@ export function streamMjpeg(url: string, token: string, options: StreamMjpegOpti
             }
 
             const jpegBytes = buf.slice(bodyStart, bodyEnd);
-            buf = buf.slice(contentLength > 0 ? bodyEnd : bodyEnd);
-
+            buf = buf.slice(bodyEnd);
             if (jpegBytes.length > 0) {
-              const blob = new Blob([jpegBytes], { type: "image/jpeg" });
-              try {
-                const bitmap = await createImageBitmap(blob);
-                if (stopped) {
-                  bitmap.close();
-                  return;
-                }
-                options.onFrame(bitmap, meta);
-              } catch {
-                // skip corrupt frame
+              latestJpeg = jpegBytes;
+              latestMeta = meta;
+            }
+          }
+
+          if (latestJpeg && !stopped) {
+            const blob = new Blob([latestJpeg], { type: "image/jpeg" });
+            try {
+              const bitmap = await createImageBitmap(blob);
+              if (stopped) {
+                bitmap.close();
+                return;
               }
+              options.onFrame(bitmap, latestMeta);
+            } catch {
+              // skip corrupt frame
             }
           }
         }

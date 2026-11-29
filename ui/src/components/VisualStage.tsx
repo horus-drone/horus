@@ -60,7 +60,7 @@ export function VisualStage({
     if (mode === "3d" && has3d) {
       streamUrl = `/api/studio/spectator-stream?preset=${encodeURIComponent(preset)}&tof=${showTof ? 1 : 0}&fps=25`;
     } else if (mode === "camera") {
-      streamUrl = "/api/frame/stream?fps=15";
+      streamUrl = "/api/frame/stream?fps=30";
     } else {
       return;
     }
