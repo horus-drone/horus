@@ -98,6 +98,7 @@ def _wait_for_process_port(
 # Same container name and override as sim/run.sh.
 _SIM_CONTAINER = os.environ.get("HORUS_SIM_CONTAINER_NAME", "horus-sim")
 _SIM_START_TIMEOUT_S = 900.0
+_SIM_STOP_TIMEOUT_S = 120.0
 
 
 def _wait_for_exit(proc: ManagedProcess, timeout_s: float) -> int | None:
@@ -706,14 +707,19 @@ class StudioSupervisor:
         await asyncio.to_thread(self._procs.stop_all)
         if self._external_sim_stop_cmd is not None:
             stop_cmd, self._external_sim_stop_cmd = self._external_sim_stop_cmd, None
+            # run.sh stop waits up to 20 s in `docker stop` alone (10.7 s on Koko with the board
+            # connected); cutting it short leaves an exited horus-sim that blocks the next launch.
             try:
                 import subprocess
 
-                await asyncio.to_thread(
-                    subprocess.run, stop_cmd, cwd=str(Path.cwd()), stdin=subprocess.DEVNULL, capture_output=True, timeout=15
+                res = await asyncio.to_thread(
+                    subprocess.run, stop_cmd, cwd=str(Path.cwd()), stdin=subprocess.DEVNULL, capture_output=True,
+                    text=True, timeout=_SIM_STOP_TIMEOUT_S,
                 )
+                if res.returncode != 0:
+                    logger.warning("sim/run.sh stop exited with code %s: %s", res.returncode, (res.stdout + res.stderr)[-800:])
             except Exception as exc:
-                logger.debug("external sim stop note: %s", exc)
+                logger.warning("sim/run.sh stop failed: %s", exc)
         self._active_mcp_token = None
         self._state = StudioState(
             lifecycle="error" if keep_error else "idle",
