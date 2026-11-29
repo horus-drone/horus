@@ -61,8 +61,8 @@ export function GrounderSection({ token, grounderCap, onSaved }: Props) {
 
   return (
     <Section
-      title="Visual Grounder (horus-grounder)"
-      description="Finds custom text targets (e.g. 'red backpack') on the camera feed using a Cloud VLM API or an optional local PyTorch model."
+      title="Find Objects by Text (Optional)"
+      description="Lets the AI spot things you describe in words, like a red backpack, on the camera feed. Skip it if YOLO's built-in objects are enough."
       action={
         <StatusBadge tone={grounder?.running ? "ok" : "neutral"}>
           {grounder?.running ? `Running (PID ${grounder.pid}${grounder.backend ? ` · ${grounder.backend}` : ""})` : "Stopped"}

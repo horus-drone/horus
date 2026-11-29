@@ -243,159 +243,17 @@ export function SettingsView({
     <div className="mx-auto flex w-full max-w-4xl flex-col gap-10 px-6 py-8">
       <PageHeader
         title="Settings"
-        description="Configure Studio appearance, AI models, visual grounding, and phone access."
+        description="Set up the AI that flies your drone, connect your own AI tools, and tune how Studio looks."
       />
 
-      {/* 1. GENERAL & APPEARANCE */}
-      <div id="settings-general" className="scroll-mt-20 flex flex-col gap-6">
-        <Section
-          title="General & Appearance"
-          description="Color theme and default Flight Deck startup behavior."
-          action={
-            <Button size="sm" variant="primary" loading={savingGeneral} onClick={() => void saveGeneral()}>
-              {!savingGeneral && <Save size={13} />} {savingGeneral ? "Saving…" : "Save General"}
-            </Button>
-          }
-        >
-          <div className="flex flex-col gap-5 rounded-[10px] border border-border bg-surface p-5">
-            <div className="flex flex-col gap-2">
-              <span className="text-[13.5px] font-medium text-primary">Theme</span>
-              <div className="flex flex-wrap gap-2.5">
-                {(
-                  [
-                    { id: "dark" as const, label: "Dark", icon: Moon },
-                    { id: "light" as const, label: "Light", icon: Sun },
-                    { id: "system" as const, label: "Match System", icon: Monitor },
-                  ]
-                ).map((opt) => {
-                  const Icon = opt.icon;
-                  return (
-                    <Button
-                      key={opt.id}
-                      size="sm"
-                      variant={theme === opt.id ? "primary" : "secondary"}
-                      onClick={() => onChangeTheme(opt.id)}
-                    >
-                      <Icon size={14} /> {opt.label}
-                    </Button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
-              <Field label="Default 3D World" hint="preferred built-in scene">
-                <Select value={defaultScene} onChange={(e) => setDefaultScene(e.target.value)}>
-                  {(studioStatus?.scenes || [
-                    { name: "indoor_sar", title: "Indoor SAR Room" },
-                    { name: "forest_sar", title: "Forest Search & Rescue" },
-                    { name: "urban_plaza", title: "Urban Plaza" },
-                    { name: "procedural", title: "Procedural Terrain" },
-                  ]).map((sc) => (
-                    <option key={sc.name} value={sc.name}>
-                      {sc.title} ({sc.name})
-                    </option>
-                  ))}
-                </Select>
-              </Field>
-
-              <Field label="Initial Stage View" hint="when launching Built-in 3D">
-                <Select
-                  value={prefer3dView ? "3d" : "camera"}
-                  onChange={(e) => setPrefer3dView(e.target.value === "3d")}
-                >
-                  <option value="camera">Drone Camera Feed</option>
-                  <option value="3d">3D Spectator View (with ToF beams)</option>
-                </Select>
-              </Field>
-            </div>
-          </div>
-        </Section>
-      </div>
-
-      {/* 2. AI & MCP */}
+      {/* 1. AI PILOT (main) */}
       <div id="settings-ai" className="scroll-mt-20 flex flex-col gap-8">
-        <div className="grid gap-3 rounded-[12px] border border-border bg-surface p-4 sm:grid-cols-2">
-          <div className="flex flex-col gap-1 rounded-[8px] border border-border bg-canvas p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[13.5px] font-semibold text-primary">Option A · External MCP Harness</span>
-              <StatusBadge tone="ok" className="!py-0.5 !text-[11px]">No API key needed</StatusBadge>
-            </div>
-            <p className="text-[12.5px] text-secondary">
-              Connect Antigravity, Claude Code, Codex, or OMP/Pi directly to the Drone board. Endpoint &amp; bearer token persist across restarts.
-            </p>
-          </div>
-          <div className="flex flex-col gap-1 rounded-[8px] border border-border bg-canvas p-3.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[13.5px] font-semibold text-primary">Option B · Built-in AI Pilot</span>
-              <StatusBadge tone={view?.ai_status.configured ? "ok" : "neutral"} className="!py-0.5 !text-[11px]">
-                {view?.ai_status.configured ? `${view.ai_status.provider} ready` : "Optional"}
-              </StatusBadge>
-            </div>
-            <p className="text-[12.5px] text-secondary">
-              Only needed if you want to chat with the AI pilot inside Flight Deck&apos;s Mission tab.
-            </p>
-          </div>
-        </div>
-
         <Section
-          title="Connect External Agents (MCP)"
-          description={
-            mcpConfigs
-              ? `Persistent Drone board endpoint: ${mcpConfigs.mcp_url} (${hasLiveMcpSession ? "session running" : "idle · token ready"}). Add once to your harness.`
-              : "Loading MCP configurations…"
-          }
-          action={
-            <label
-              className="inline-flex cursor-pointer items-center gap-2 text-[13.5px] text-secondary hover:text-primary"
-              title="Embed the persistent bearer token directly into copyable snippets"
-            >
-              <input
-                type="checkbox"
-                checked={includeMcpToken}
-                onChange={() => setIncludeMcpToken((v) => !v)}
-              />
-              <KeyRound size={14} />
-              <span>Include bearer token</span>
-            </label>
-          }
-        >
-          <div className="flex flex-col gap-4">
-            {(mcpConfigs?.clients || []).map((c) => (
-              <div key={c.id} className="flex flex-col gap-3 rounded-[10px] border border-border bg-surface p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-[15px] font-semibold text-primary">{c.name}</h3>
-                    <p className="mt-0.5 text-[13px] text-secondary">{c.description}</p>
-                  </div>
-                  <div className="flex gap-1.5">
-                    <Button size="sm" onClick={() => copyText(c.id, c.snippet)}>
-                      {copiedId === c.id ? <Check size={13} /> : <Copy size={13} />}
-                      {copiedId === c.id ? "Copied" : "Config"}
-                    </Button>
-                    <Button size="sm" onClick={() => copyText(`${c.id}-cli`, c.cli)}>
-                      {copiedId === `${c.id}-cli` ? <Check size={13} /> : <Copy size={13} />}
-                      {copiedId === `${c.id}-cli` ? "Copied" : "CLI"}
-                    </Button>
-                  </div>
-                </div>
-                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] leading-relaxed text-primary">
-                  {c.snippet}
-                </pre>
-                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] text-secondary">
-                  {c.cli}
-                </pre>
-              </div>
-            ))}
-          </div>
-        </Section>
-
-        <Section
-          title="Built-in AI Pilot (Optional)"
-          description="Only needed for Flight Deck's built-in Mission chat. Skip this if you control the drone via MCP. API keys are saved write-only (0600)."
+          title="AI Pilot"
+          description="The AI that flies the drone when you type in the Mission chat. Pick a provider and add its API key. Keys stay on this computer and are never shown again."
           action={
             <StatusBadge tone={view?.ai_status.configured ? "ok" : "neutral"}>
-              {view?.ai_status.configured ? `${view.ai_status.provider} ready` : "Not configured"}
+              {view?.ai_status.configured ? `${view.ai_status.provider} ready` : "Needs setup"}
             </StatusBadge>
           }
         >
@@ -403,7 +261,7 @@ export function SettingsView({
             {agentsCap && <CapabilityRequirements cap={agentsCap} mode="inline" />}
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="AI Provider" hint="cloud API or local CLI">
+              <Field label="Provider" hint="where the AI runs">
                 <Select value={provider} onChange={(e) => setProvider(e.target.value)}>
                   <option value="auto">Auto-detect (from env or saved keys)</option>
                   <option value="openai">OpenAI</option>
@@ -423,7 +281,7 @@ export function SettingsView({
               )}
 
               {(provider === "custom" || provider === "openai" || provider === "auto") && (
-                <Field label="Custom Base URL" hint="for Ollama, vLLM, or proxies">
+                <Field label="Server URL" hint="only for Ollama, vLLM, or proxies">
                   <Input
                     value={baseUrl}
                     onChange={(e) => setBaseUrl(e.target.value)}
@@ -433,7 +291,7 @@ export function SettingsView({
               )}
 
               {provider !== "omp" && provider !== "claude-code" && (
-                <Field label="Reasoning Effort" hint="thinking budget for reasoning models">
+                <Field label="Thinking Effort" hint="higher = slower but more careful">
                   <Select value={effort} onChange={(e) => setEffort(e.target.value)}>
                     <option value="">Default</option>
                     <option value="low">Low (faster)</option>
@@ -513,7 +371,7 @@ export function SettingsView({
 
             <details className="rounded-[8px] border border-border bg-canvas px-3.5 py-2.5 text-[13px] text-secondary">
               <summary className="cursor-pointer select-none font-medium text-primary">
-                Advanced AI Mission Limits
+                Advanced limits
               </summary>
               <div className="mt-3 grid gap-4 sm:grid-cols-3">
                 <Field label="Max Output Tokens" hint="1000 to 32000">
@@ -557,14 +415,138 @@ export function SettingsView({
           </div>
         </Section>
 
+
         <GrounderSection token={token} grounderCap={grounderCap} onSaved={onUpdated} />
+      </div>
+
+      {/* 2. EXTERNAL AI TOOLS */}
+      <div id="settings-mcp" className="scroll-mt-20 flex flex-col gap-6">
+        <Section
+          title="Connect External Agents (MCP)"
+          description={
+            mcpConfigs
+              ? `Persistent Drone board endpoint: ${mcpConfigs.mcp_url} (${hasLiveMcpSession ? "session running" : "idle · token ready"}). Add once to your harness.`
+              : "Loading MCP configurations…"
+          }
+          action={
+            <label
+              className="inline-flex cursor-pointer items-center gap-2 text-[13.5px] text-secondary hover:text-primary"
+              title="Embed the persistent bearer token directly into copyable snippets"
+            >
+              <input
+                type="checkbox"
+                checked={includeMcpToken}
+                onChange={() => setIncludeMcpToken((v) => !v)}
+              />
+              <KeyRound size={14} />
+              <span>Include bearer token</span>
+            </label>
+          }
+        >
+          <div className="flex flex-col gap-4">
+            {(mcpConfigs?.clients || []).map((c) => (
+              <div key={c.id} className="flex flex-col gap-3 rounded-[10px] border border-border bg-surface p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[15px] font-semibold text-primary">{c.name}</h3>
+                    <p className="mt-0.5 text-[13px] text-secondary">{c.description}</p>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <Button size="sm" onClick={() => copyText(c.id, c.snippet)}>
+                      {copiedId === c.id ? <Check size={13} /> : <Copy size={13} />}
+                      {copiedId === c.id ? "Copied" : "Config"}
+                    </Button>
+                    <Button size="sm" onClick={() => copyText(`${c.id}-cli`, c.cli)}>
+                      {copiedId === `${c.id}-cli` ? <Check size={13} /> : <Copy size={13} />}
+                      {copiedId === `${c.id}-cli` ? "Copied" : "CLI"}
+                    </Button>
+                  </div>
+                </div>
+                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] leading-relaxed text-primary">
+                  {c.snippet}
+                </pre>
+                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] text-secondary">
+                  {c.cli}
+                </pre>
+              </div>
+            ))}
+          </div>
+        </Section>
+
+      </div>
+
+      {/* 1. GENERAL & APPEARANCE */}
+      <div id="settings-general" className="scroll-mt-20 flex flex-col gap-6">
+        <Section
+          title="Appearance & Startup"
+          description="Choose the theme and what opens first when you launch a world."
+          action={
+            <Button size="sm" variant="primary" loading={savingGeneral} onClick={() => void saveGeneral()}>
+              {!savingGeneral && <Save size={13} />} {savingGeneral ? "Saving…" : "Save"}
+            </Button>
+          }
+        >
+          <div className="flex flex-col gap-5 rounded-[10px] border border-border bg-surface p-5">
+            <div className="flex flex-col gap-2">
+              <span className="text-[13.5px] font-medium text-primary">Theme</span>
+              <div className="flex flex-wrap gap-2.5">
+                {(
+                  [
+                    { id: "dark" as const, label: "Dark", icon: Moon },
+                    { id: "light" as const, label: "Light", icon: Sun },
+                    { id: "system" as const, label: "Match System", icon: Monitor },
+                  ]
+                ).map((opt) => {
+                  const Icon = opt.icon;
+                  return (
+                    <Button
+                      key={opt.id}
+                      size="sm"
+                      variant={theme === opt.id ? "primary" : "secondary"}
+                      onClick={() => onChangeTheme(opt.id)}
+                    >
+                      <Icon size={14} /> {opt.label}
+                    </Button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
+              <Field label="Starting World" hint="the 3D world suggested first">
+                <Select value={defaultScene} onChange={(e) => setDefaultScene(e.target.value)}>
+                  {(studioStatus?.scenes || [
+                    { name: "indoor_sar", title: "Indoor SAR Room" },
+                    { name: "forest_sar", title: "Forest Search & Rescue" },
+                    { name: "urban_plaza", title: "Urban Plaza" },
+                    { name: "procedural", title: "Procedural Terrain" },
+                  ]).map((sc) => (
+                    <option key={sc.name} value={sc.name}>
+                      {sc.title} ({sc.name})
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+
+              <Field label="Starting View" hint="what you see when a world launches">
+                <Select
+                  value={prefer3dView ? "3d" : "camera"}
+                  onChange={(e) => setPrefer3dView(e.target.value === "3d")}
+                >
+                  <option value="camera">Drone Camera Feed</option>
+                  <option value="3d">3D Spectator View (with ToF beams)</option>
+                </Select>
+              </Field>
+            </div>
+          </div>
+        </Section>
       </div>
 
       {/* 3. PHONE APP */}
       <div id="settings-phone" className="scroll-mt-20 flex flex-col gap-6">
         <Section
-          title="Phone Companion App"
-          description="Open HORUS on your phone over local Wi-Fi or Tailscale HTTPS to monitor live video, view the map, and trigger emergency HOLD / LAND / HOME."
+          title="Phone App"
+          description="Watch live video, see the map, and use emergency HOLD / LAND / HOME from your phone."
           action={
             <StatusBadge tone={phone?.serve_active || phone?.tls_enabled ? "ok" : "neutral"}>
               {phone?.serve_active ? "Tailnet HTTPS" : phone?.tls_enabled ? "LAN HTTPS" : "Local only"}
