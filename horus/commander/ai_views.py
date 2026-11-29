@@ -1,7 +1,7 @@
-"""The camera images the AI pilot's tools returned to the AI model, kept in memory for the control
-app ("what the AI saw"). Only the newest few are kept, bounded by count and by total bytes; the
-bytes never go into the event stream, the event log or the commander's history: the feed gets a
-small ``ai_view`` event and the page fetches the picture by its id when it shows it."""
+"""The camera images the AI pilot's tools returned to the AI model. The control app keeps
+only the newest few, bounded by count and by total bytes; a bench archive can keep all of
+them. The bytes never go into the event stream or event log: the feed gets a small
+``ai_view`` event and the page fetches the picture by its id when it shows it."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import binascii
 import re
 import secrets
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -29,6 +30,13 @@ class AIView:
     mime_type: str
     data: bytes
     tool_use_id: str | None = None
+    # The crew member whose tool returned it (``planner``); None for the commander.
+    role: str | None = None
+    # A helper's agent path (``planner/1``); None for the commander and a member.
+    agent: str | None = None
+    # One helper session's identity (path plus generation), so a reused path stays distinct.
+    agent_id: str | None = None
+    frame_id: int | None = None
 
     def metadata(self) -> dict[str, Any]:
         """The small description the feed and ``/api/ai-view/latest`` carry; never the bytes."""
@@ -41,6 +49,12 @@ class AIView:
         }
         if self.tool_use_id:
             meta["tool_use_id"] = self.tool_use_id
+        if self.role:
+            meta["role"] = self.role
+        if self.agent:
+            meta["agent"] = self.agent
+        if self.agent_id:
+            meta["agent_id"] = self.agent_id
         return meta
 
 
@@ -60,12 +74,19 @@ class AIViewStore:
         self._bytes = 0
 
     def add(
-        self, data: bytes, mime_type: str, tool: str, tool_use_id: str | None = None
+        self, data: bytes, mime_type: str, tool: str, tool_use_id: str | None = None,
+        *, role: str | None = None, agent: str | None = None, agent_id: str | None = None,
+        frame_id: int | None = None, archive: Callable[[AIView], None] | None = None,
     ) -> AIView | None:
-        """Keep one picture, dropping the oldest ones over the limits; None when it is not kept
-        (empty, an unknown type, or larger than the whole budget)."""
+        """Keep one picture, dropping the oldest ones over the limits; None when it is not kept.
+
+        The optional archive sees every valid view, even one larger than the whole store.
+        """
         mime_type = mime_type.lower()
-        if not data or mime_type not in AI_VIEW_MIME_TYPES or len(data) > self.max_bytes:
+        if not data or mime_type not in AI_VIEW_MIME_TYPES:
+            return None
+        fits = len(data) <= self.max_bytes
+        if not fits and archive is None:
             return None
         view_id = secrets.token_hex(8)
         while view_id in self._views:
@@ -77,7 +98,15 @@ class AIViewStore:
             mime_type=mime_type,
             data=bytes(data),
             tool_use_id=tool_use_id or None,
+            role=role or None,
+            agent=agent or None,
+            agent_id=agent_id or None,
+            frame_id=frame_id,
         )
+        if archive is not None:
+            archive(view)
+        if not fits:
+            return None
         self._views[view_id] = view
         self._bytes += len(view.data)
         while len(self._views) > self.max_count or self._bytes > self.max_bytes:

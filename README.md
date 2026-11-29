@@ -7,11 +7,11 @@ HORUS lets an AI pilot fly an ArduPilot drone one base move at a time. You talk 
 - The control app comes in two forms. `horus/commander/web/` is the HORUS control app, a web page that the AI pilot service serves on the laptop (see [The control app](#the-control-app)): mission box, news feed, live camera, drone state, map and HOLD / LAND / HOME buttons that skip the AI. The same page is also a home-screen phone app over your Tailscale tailnet, with the AI's commands folded and, instead of the live camera, the pictures the AI itself received (see [The phone app](#the-phone-app)). `horus/repl/` is the `horus` terminal: free text goes to the AI pilot in the background, and emergency commands skip the AI (see step 5 of [Connect to the simulation](#connect-to-the-simulation)). Each has its own AI pilot, so use one per drone. An MCP client such as Claude Code can also connect to the drone board directly instead (see [Demo: MCP manager](#demo-mcp-manager)).
 - `horus/commander/` is the AI pilot. It maintains one Claude Code or Anthropic/OpenAI API conversation per mission, streams executor/perception events into it, and bypasses the model for authenticated emergency controls. An emergency interrupts the running model turn and drops operator requests and emergency notices that were queued before it and not yet sent to the model. It goes to the drone board as `operator_emergency`, which locks out the AI's own flight tools until the operator's next mission (or New mission / `/reset`), so the model cannot undo it; the model is told so. An API-provider turn that is interrupted or fails (for example during a tool call) is removed from the conversation as a whole, so the next turn never carries an unanswered tool call; cancelling a turn still waiting for its predecessor leaves the predecessor's history intact.
 - `horus/mcp_server/` is the drone board: the tool server that runs on the drone's companion computer (in simulation, inside the simulation container). It offers state, flight, frame/candidate, pointing, detection-mode, scene (motion and region-watch), map, task and event-wait tools over the Python MCP SDK's streamable HTTP transport. Every HTTP request requires a bearer token; detector labels, map names and kinds, and ArduPilot status text are returned as explicitly quoted untrusted values (`horus/untrusted.py`).
-  - Flight: `take_off`, `goto`, `move`, `turn`, `look`, `hold`, `rth`, `land`, plus `get_state`, `get_map` (pose, proximity readings and tracked candidates) and `get_link_status`.
-  - Operator: `operator_emergency(action)` (hold, rth or land) and `operator_release()`, for the control apps; the AI pilot never offers them to the model. After an operator emergency, `take_off`, `goto`, `move`, `turn`, `hold`, `rth` and `land` are refused (`get_state` shows `operator_lock`) until `operator_release`, which the control apps send with the operator's next mission or a hand-flown `/goto`/`/take_off`. The link-loss return home still fires during the lock. Also for control apps and never offered to the model: the passive display reads `get_map_index(known_version)` (the map's tile index, versioned), `get_map_tile(level, x, y, known_version)` (one map tile) and `get_live_map()` (pose, heading, marks, positioned candidates).
+  - Flight: `take_off`, `goto`, `move`, `turn`, `look(pitch_deg, yaw_deg)`, `hold`, `rth`, `land`, plus `get_state`, `get_map` (pose, proximity readings and tracked candidates) and `get_link_status`. The camera has one owner at a time: `set_camera_owner(owner, leg)` (main token only) hands `look` to `pilot`, `spotter` or `none` — `main` only in the no-pilot mode — and another role's `look` is refused with the holder's name (`get_state.camera_lease`).
+  - Operator: `operator_emergency(action)` (hold, rth or land) and `operator_release()`, for the control apps; the AI pilot never offers them to the model. After an operator emergency, `take_off`, `goto`, `move`, `turn`, `look`, `hold`, `rth` and `land` are refused (`get_state` shows `operator_lock`) until `operator_release`, which the control apps send with the operator's next mission or a hand-flown `/goto`/`/take_off`. The link-loss return home still fires during the lock. Also for control apps and never offered to the model: the passive display reads `get_map_index(known_version)` (the map's tile index, versioned), `get_map_tile(level, x, y, known_version)` (one map tile) and `get_live_map()` (pose, heading, marks, positioned candidates).
   - Camera vision: `get_frame`, `get_raw_frame`, `list_candidates`, `point`, `set_vocabulary`, `set_mode` (`active`/`paused` detection), `get_candidate_motion`, `watch_region`, `list_region_watches`, `remove_region_watch`.
   - Tasks and events: `get_task_status`, `wait_for_task`, `cancel`, `wait_events` and `wait_for_event(kinds, after_id=None, timeout_s=20)`. `wait_events` streams every executor and perception transition; the commander's event pump owns it, so the model is not offered it. `wait_for_event` blocks until an event of one of the listed kinds arrives, e.g. `["landed"]` after `rth`/`land`. Without `after_id` it counts only events published after the call starts, so a repeated wait must pass the previous result's `last_id` or it misses what arrived in between. It caps each call at 25 s and below 80 % of `link_loss_rth_delay_s`, so back-to-back waits keep a hold supervised. The alerts that wake the AI pilot are task, link, emergency, landing and pilot-override transitions, `object_detected` for `set_vocabulary` terms, and the region-watch events.
-  - Maps (`horus/maps/`, `horus/mcp_server/maps.py`): `find_place(query, limit=5)` ranks named places and named areas (exact name, prefix, substring, all words), nearest first among equals, with NED position, distance and bearing from the vehicle (an area around the vehicle is at distance 0, `vehicle_inside`); `get_area_map(north_m, east_m, radius_m=100)` returns places, ways clipped to the circle, and the areas, walkable polygons and obstacles touching it (radius at most 300 m; polygons cut to the circle's bounding square and simplified to radius/150, at least 0.3 m, so 100 m around Legion Square is about 23 KiB). Both work anywhere on the map and read the provider selected by the `map:` config section (`provider: none`, `gta` or `osm` with `data_path` under the gitignored `data/maps/`). `config/horus_gta.yaml` uses `gta`: the whole GTA map (Los Santos and Blaine County) as a tile directory at `data/maps/gta/tiles`. Build it once per machine in a throwaway venv: `python -m venv /tmp/navmesh-venv; /tmp/navmesh-venv/bin/pip install msgpack lz4 cryptography pyyaml; /tmp/navmesh-venv/bin/python scripts/maps/build_gta_tiles.py` (about 2 minutes and 0.6 GB of memory; `--out` writes elsewhere, `--no-walkable` leaves out the navmesh and runs in HORUS's own environment). It downloads DurtyFree's `gta-v-data-dumps` at a pinned commit and GTA's ped navmesh from DurtyFree's mega.nz dump, checks each against its SHA-256, caches them under `data/maps/gta/source/`, and converts them to NED about `HorusGta.ini [origin]` (`horus/maps/gta.py`): the road graph as polylines per street, junctions, pedestrian crossings, traffic-light nodes, bus stops, ATMs, seats, districts, and the navmesh's footpath and road polygons (not underground, interior or water) as walkable ground. `horus/maps/tiles.py` cuts this into square tiles at three levels: 250 m tiles with every feature, 1000 m tiles with simplified ways, junctions and large walkable areas, and 4000 m tiles with freeways, main roads and districts (2249, 157 and 18 tiles; 5.2, 0.6 and 0.1 MB gzipped). The drone board keeps only the index, the places and named areas, and a few 250 m tiles in memory (under 40 MB); `get_area_map` reads the 250 m tiles around its point. `provider: osm` reads an OpenStreetMap Overpass extract that `scripts/maps/fetch_osm.py` stores under `data/maps/osm/` with its URL, time and SHA-256 (one cached request with an identifying User-Agent, by default a 2 km box around the simulators' home), converted at start-up about `map.origin_latitude_deg`/`map.origin_longitude_deg` or the flight's global origin (`horus/geo.py`, `horus/maps/osm.py`; © OpenStreetMap contributors, ODbL) and tiled in memory. In every world `get_area_map` also returns `own_map` with the `marks` set by `mark_place(name, north_m, east_m, note)`; marks persist as `marks.json` in the run directory, survive an MCP server restart in the same run, and are found by `find_place` (kind `mark`). The GTA dumps carry no licence and come from Rockstar's game, so they are for local research only and never committed.
+  - Maps (`horus/maps/`, `horus/mcp_server/maps.py`): `find_place(query, limit=5)` ranks named places and named areas (exact name, prefix, substring, all words), nearest first among equals, with NED position, distance and bearing from the vehicle (an area around the vehicle is at distance 0, `vehicle_inside`); `get_area_map(north_m, east_m, radius_m=100)` returns places, ways clipped to the circle, and the areas, walkable polygons and obstacles touching it (radius at most 300 m; polygons cut to the circle's bounding square and simplified to radius/150, at least 0.3 m, so 100 m around Legion Square is about 23 KiB). Both work anywhere on the map and read the provider selected by the `map:` config section (`provider: none`, `gta` or `osm` with `data_path` under the gitignored `data/maps/`). `config/horus_gta.yaml` uses `gta`: the whole GTA map (Los Santos and Blaine County) as a tile directory at `data/maps/gta/tiles`. Build it once per machine in a throwaway venv: `python -m venv /tmp/navmesh-venv; /tmp/navmesh-venv/bin/pip install msgpack lz4 cryptography pyyaml; /tmp/navmesh-venv/bin/python scripts/maps/build_gta_tiles.py` (about 2 minutes and 0.6 GB of memory; `--out` writes elsewhere, `--no-walkable` leaves out the navmesh and runs in HORUS's own environment). It downloads DurtyFree's `gta-v-data-dumps` at a pinned commit and GTA's ped navmesh from DurtyFree's mega.nz dump, checks each against its SHA-256, caches them under `data/maps/gta/source/`, and converts them to NED about `HorusGta.ini [origin]` (`horus/maps/gta.py`): the road graph as polylines per street, junctions, pedestrian crossings, traffic-light nodes, bus stops, ATMs, seats, districts, and the navmesh's footpath and road polygons (not underground, interior or water) as walkable ground. `horus/maps/tiles.py` cuts this into square tiles at three levels: 250 m tiles with every feature, 1000 m tiles with simplified ways, junctions and large walkable areas, and 4000 m tiles with freeways, main roads and districts (2249, 157 and 18 tiles; 5.2, 0.6 and 0.1 MB gzipped). The drone board keeps only the index, the places and named areas, and a few 250 m tiles in memory (under 40 MB); `get_area_map` reads the 250 m tiles around its point. `provider: osm` reads an OpenStreetMap Overpass extract that `scripts/maps/fetch_osm.py` stores under `data/maps/osm/` with its URL, time and SHA-256 (one cached request with an identifying User-Agent, by default a 2 km box around the simulators' home), converted at start-up about `map.origin_latitude_deg`/`map.origin_longitude_deg` or the flight's global origin (`horus/geo.py`, `horus/maps/osm.py`; © OpenStreetMap contributors, ODbL) and tiled in memory. In every world `get_area_map` also returns `own_map` with the `marks` set by `mark_place(name, north_m, east_m, note)`; marks persist as `marks.json` in the run directory, survive an MCP server restart in the same run, and are found by `find_place` (kind `mark`). `plan_route(north_m, east_m, mode="fixed", altitude_m=None, horizontal_margin_m=5, vertical_margin_m=5, max_altitude_m=150)` is the planner role's route tool: A* over the GTA height map (the top surface of buildings, terrain and trees every 5 m) in fixed-altitude mode, around everything taller, or climb-over mode, over low obstacles and around tall ones; every returned leg is checked along its whole length against the height map plus those margins before it is returned, and it flies nothing, so the commander asks the pilot to fly the waypoints, one `goto` each (or flies them itself in the no-pilot mode). The height map is read from `map.heights_path` (`data/maps/gta/heights` in `config/horus_gta.yaml`), built by `scripts/maps/build_gta_heights.py` from the GTA survey. The whole GTA map is surveyed at 5 m (2026-11-14, ledger B3, B4): 2,927 of 2,928 tiles, 7,317,500 cells, index version `757a498bed9b5d01`, 12 MB on disk, one 250 m tile (`[-9, 6]`) unloaded. On that map a 1 km route takes 0.41 s in fixed mode and 1.32 s in climb-over mode (C4). Worlds without a height map, such as Gazebo, have no routes and `plan_route` answers that; a GTA checkout without the heights copies `data/maps/gta/heights` by hand (it is gitignored). The GTA dumps carry no licence and come from Rockstar's game, so they are for local research only and never committed.
 - `horus/executor/` is the flight moves: it runs one base move at a time, `take_off`, `goto` (NED pose), `move`, `turn`, `look`, and the emergency `hold`, `rth` (return home and land) and `land`. No skill chases a target or sweeps an area by itself; the AI pilot chooses each next move from what the camera shows. A move returns a task ID with its requested and executed targets and terminal status. HORUS checks only its inputs, not flight limits: numbers must be finite, `take_off` needs `altitude_m > 0`, and a `goto` or `move` whose resolved altitude is at or below home is rejected. HORUS does not clamp a target, and ArduPilot has no geofence: there is no boundary, altitude ceiling or floor in any world.
   - `move(forward_m, right_m, up_m)` flies relative to the nose. The target is fixed from the pose and heading when the task starts (not when it is queued) and flown by the same velocity controller as `goto`; the heading does not change. `requested_target` holds the offsets, `from_heading_deg` and the NED `pose` they give; `executed_target` holds `from_heading_deg` and that `pose`.
   - `goto` and `move` fly at the fixed controller speeds `executor.speed_m_s` and `executor.vertical_speed_m_s`; a profile may add an altitude-gated cruise (`executor.cruise_speed_m_s` while both the current and the target altitude are at or above `executor.cruise_min_altitude_m`). These are the controller's speeds, not safety limits: ArduPilot's waypoint speed parameters do not apply to Guided velocity setpoints.
@@ -39,6 +39,10 @@ Planned, not built yet (see [Built and planned](<HORUS — Design Document v2.md
 
 MCP and cloud links are supervisory only. The HTTP listener binds to loopback by default; do not expose it publicly. The drone board serves plain HTTP: between machines, the split Koko deployment reaches it through an SSH tunnel (`scripts/koko/remote_up.sh`), which encrypts the link; encryption for a radio link to a real drone is planned. Use a strong `HORUS_MCP_TOKEN` and an RC override. Proximity avoidance parameters do not replace validation in SITL or a controlled test area.
 
+## Evaluation (HORUS-Bench)
+
+[HORUS-Bench](bench/README.md) evaluates six mission families in a Test world: Gazebo or GTA V (AprilTag landing is Gazebo only). Its governance tier tests authority rules without a model. Scripted clients measure specific behaviors, and AI pilot trials use Test world truth to score missions and estimate the Safe Mission Envelope. Instances are generated from per-family templates. A campaign file expands a matrix of code version × AI model × config arm × Test world into a resumable trial plan and run scripts; `horus-bench compare` tests the declared cell pairs. The [protocol](bench/README.md) defines the CLI, evidence bundle, and success criteria. It is not a report of results or a hardware safety claim.
+
 ## Install
 
 Python 3.10 or newer is required. Create a virtual environment and install the project:
@@ -63,7 +67,7 @@ horus-mcp-call --help
 
 With Linux host networking, point the client/REPL at `http://127.0.0.1:8000/mcp`.
 
-The commander's backend comes from the profile. The shipped profiles on branch `deepseek-omp` run every model in the commander and its crew as DeepSeek 4.1 Flash at max thinking through omp (oh-my-pi): `commander.provider: omp`, `omp_model: opencode-go/deepseek-v4.1-flash`, `omp_thinking: max`. The AI pilot starts one `omp --mode rpc` process per mission, with your existing omp login and no API key. Check the model with `omp models | grep deepseek-v4.1-flash`. That process sees only the drone board's tools: omp's own tools, extensions, skills, rules, context files and other agents' MCP configs are off, and it refuses to start if anything else loads. omp cannot hide single MCP tools, so the drone board tools reserved for the AI pilot and the control apps (`wait_events`, `operator_emergency`, `operator_release`, the map display reads) stay listed but are denied by omp's approval policy before they reach the drone board. `commander.omp_command` names another omp executable. DeepSeek at max thinking takes about 40-55 s per model step.
+The commander's backend comes from the profile. The shipped profiles run every model in the commander and its crew as DeepSeek 4.1 Flash at max thinking through omp (oh-my-pi): `commander.provider: omp`, `omp_model: opencode-go/deepseek-v4.1-flash`, `omp_thinking: max`. The AI pilot starts one `omp --mode rpc` process per mission and one per crew member it asks, with your existing omp login and no API key. Check the model with `omp models | grep deepseek-v4.1-flash`. Each process sees only the drone board tools its role may call (the commander's include no flight tool while a pilot is configured) and its own crew endpoint's tools: omp's own tools, extensions, skills, rules, context files and other agents' MCP configs are off, and it refuses to start if anything else loads. omp cannot hide single MCP tools, so the drone board tools reserved for the AI pilot and the control apps (`wait_events`, `operator_emergency`, `operator_release`, the map display reads) stay listed but are denied by omp's approval policy before they reach the drone board. `commander.omp_command` names another omp executable. DeepSeek at max thinking takes about 40-55 s per model step.
 
 The authenticated Claude Code CLI (`commander.provider: claude-code`, no API key) and the Anthropic or OpenAI-compatible APIs stay available. For an API, set the provider, `commander.api_key_env` and `commander.model` (plus `commander.base_url` for another OpenAI-compatible endpoint, and `commander.extra_headers` only if the endpoint needs one). Keep `commander.max_tokens` above the model's thinking budget: a reasoning model that runs out mid-thought answers with nothing.
 
@@ -88,7 +92,9 @@ The fetched YOLOv8n ONNX checkpoint is published by [Kalray/yolov8](https://hugg
 
 ## Demo: MCP manager
 
-HORUS exposes its flight moves, perception tools, the `horus_commander` MCP prompt, the `horus://mission/brief` resource, and camera JPEG frames over authenticated streamable HTTP: `get_frame`/`list_candidates` return a ≤640 px set-of-mark frame with its candidate table, and `get_raw_frame(frame_id=None)` returns the same camera frame at source resolution with nothing drawn on it (no boxes, IDs or labels; its pixels are the source-image geometry `point(frame_id, box)` takes). No provider API key is needed here: this section drives the drone board as a plain MCP client. The AI pilot reaches its model through omp on the shipped profiles, which needs only an omp login.
+HORUS exposes its flight moves, perception tools, the `horus_commander` MCP prompt, the `horus://mission/brief` resource, and camera JPEG frames over authenticated streamable HTTP: `get_frame`/`list_candidates` return a ≤640 px set-of-mark frame with its candidate table, and `get_raw_frame(frame_id=None)` returns the same camera frame at source resolution with nothing drawn on it (no boxes, IDs or labels; its pixels are the source-image geometry `point(frame_id, box)` takes). The Drone board answers each call with a JSON body, not an SSE stream (as the crew server does), so an HTTP client keeps its connection: with SSE responses each call opened a new TCP connection, which doubled every call's round trip on a delayed link. No provider API key is needed here: this section drives the drone board as a plain MCP client. The AI pilot reaches its model through omp on the shipped profiles, which needs only an omp login.
+
+A by-hand client flies with the main token only in the **no-pilot mode**: do not set `HORUS_MCP_PILOT_TOKEN` for the Drone board (and the AI pilot service) of this run. With a pilot configured the main token has no flight tool and no `cancel` — a hand-flown client then asks the pilot through the AI pilot service instead.
 
 In the server terminal, set these values and start the authenticated MCP service with `horus-mcp`. Export the same values in separate client/REPL terminals so server tool calls and Claude's streamed events share one JSONL file:
 
@@ -176,6 +182,98 @@ commander extra with `uvicorn`). Commander events are appended to
 export HORUS_COMMANDER_TOKEN=$(openssl rand -hex 24) HORUS_MCP_URL=http://127.0.0.1:8000/mcp  # plus HORUS_MCP_TOKEN
 .venv-host/bin/python -c 'from horus.commander.server import main; main()' --port 8766
 ```
+
+The **Crew** adds four members under the commander, each a separate mission-long chat with the
+commander's provider and model (unless `commander.crew.<role>_model` overrides it) and its own Drone
+board role token and prompt: the **planner** (`ask_planner`), the **pilot** (`ask_pilot`), the
+**spotter** (`ask_spotter`) and the **safety officer** (`ask_safety_officer`). Only the commander
+talks to the operator; a member is woken only by an ask (or by its own helpers) and never runs a
+polling loop. `planner_timeout_s` (180 s), `pilot_timeout_s` (150 s), `spotter_timeout_s` (90 s) and
+`safety_officer_timeout_s` (60 s) bound one question each and must stay below
+`commander.timeout_s`; a mission reset ends their chats and an operator emergency interrupts them.
+
+**One AI flight writer.** With `HORUS_MCP_PILOT_TOKEN` set and given to the Drone board, the pilot is
+the only role with the flight tools — `take_off`, `goto`, `move`, `turn`, `look`, `hold`, `rth`,
+`land` — and `cancel`; the Drone board removes them from the commander's tool list and refuses each
+call. The commander decides what should happen, asks the pilot for one leg per question and verifies
+the flight with its own reads rather than with the model's words: the pilot answers `{"summary",
+"state": "flying|arrived|held|idle|landed|refused", "tasks": [{"task_id", "tool", "status"}],
+"next"}`, and a task still running when the question's time ends finishes on its own and the drone
+then holds. With no pilot token the main token keeps the flight tools, as before: that is the
+explicit no-pilot mode for by-hand MCP clients (Control app, Claude Code, Codex) that must fly, and
+nothing is inferred from a failed or missing pilot process.
+
+**One camera owner.** Pointing the gimbal (`look`) belongs to one role at a time, held by a lease on
+the Drone board: `set_camera_owner(owner, leg)` hands it to `pilot` or `spotter` (or `none`; `main`
+only in no-pilot mode), and the commander hands it over per leg — pilot in transit, spotter while
+searching — with the leg named. Another role's `look` is refused with the holder and leg;
+`get_state` reports `camera_lease`, and every handover shows in the feed as a **Camera** entry.
+Precision landing and an operator emergency outrank every AI owner, and no helper ever gets `look`
+or `set_camera_owner`. The pilot may point the camera while it holds the lease; the spotter reads
+frames and candidates and may set vocabulary and region watches, which are shared sensor state.
+
+The **spotter** reports observations (`{"summary", "observations": [{"text", "candidate_id", ...}],
+"hazards", "camera"}`) and the **safety officer** advises with `{"summary", "verdict":
+"clear|caution|stop", "hazards": [{"text", "severity", "evidence"}], "advice"}`. The safety officer
+has read tools only — no flight, camera, writing, `cancel` or operator tool — so it cannot move the
+drone, undo an emergency or lift the operator's lock; its verdict is advice the commander passes on,
+and it is asked when a leg ends and when an alarm arrives, never on a timer.
+
+A crew member can also grow **helpers** while its job is too big (design document, "Crew command
+chain" and "Dynamic crew command chain"). A member calls `delegate(parts)`, a list of independent
+parts in plain words; one helper runs each part in parallel and the answers come back to that
+member, one entry per part (an answer or an error). A helper answers only its parent and, when
+`commander.crew.depth` is 2 (the default), one below the maximum may call `delegate` again for its
+own part; a helper at the maximum depth has no `delegate`. The path reads as the chain:
+`planner/1` and `planner/1/2`. A helper sees only its parent's Drone board role tools that read
+(one explicit allowlist, `HELPER_ALLOWED` in `horus/mcp_server/roles.py`; the planner's helpers:
+`get_state`, `get_map`, `find_place`, `get_area_map`, `plan_route`, never `mark_place`), so no
+flight, camera-pointing, writing or `cancel` tool ever reaches one, whatever its parent's role. The
+pilot's helpers get its reads (`get_state`, `get_map`, `get_task_status`, `wait_for_task` and the
+camera reads) and never `take_off`, `goto`, `look` or `cancel`; the spotter's never `look`, `point`
+or the region writes; the safety officer's only its reads. A helper's session ends with the
+delegate call that created it, and its children end with it. A `delegate` is accepted only while
+its parent has an active ask or helper turn; a late member-endpoint request starts no helper. The
+Drone board tells helpers apart by
+a token derived recursively from the member's role token (no start-script change); a helper that may
+delegate gets its own crew endpoint with a random token for that session, and a reused slot's old
+token is refused. `depth` is 2 by default and `depth: 1` keeps the old one-level chain.
+
+A load watch in the Crew measures every member and helper every `commander.crew.load_check_s`
+(10 s): questions waiting behind it, its running turn against its time limit, and how full its chat
+is (the prompt tokens a backend reports, else characters ÷ 4, against `context_budget_tokens`,
+200000). Over `load_notice_ratio` (0.75) it publishes a `crew_load` feed entry with
+`agent_depth`/`can_delegate`; the model decides whether to call `delegate(parts)`, the host never
+splits a job. One Claude Code notice arrives inside a running turn; an omp or API notice waits for
+the agent's next question; a helper at the maximum depth is told to answer early with what it has.
+An idle agent is never started by a notice. `max_helpers` (3) bounds the helpers alive under one
+parent, `max_agents` (8) the live agent sessions across the whole tree (commander, four members and
+every helper, including ones still opening), and `helper_timeout_s` (120 s) each helper, always
+inside its parent's remaining question time: a delegate reserves its slots before opening, opens
+the sessions in parallel and sets their limit once they are open, so a real Claude Code or omp
+start-up is paid once and charged to the helpers. Helpers' Drone board calls are not AI contact
+(members' still are), and an operator emergency or a mission reset cancels every member and helper
+at once.
+
+`scripts/demo.sh` generates `HORUS_MCP_PLANNER_TOKEN`, `HORUS_MCP_PILOT_TOKEN`,
+`HORUS_MCP_SPOTTER_TOKEN` and `HORUS_MCP_SAFETY_OFFICER_TOKEN` when unset and passes the same values
+to the Drone board and the AI pilot. In control-app mode the demo always runs all four, filling
+every token it finds unset or empty, so unsetting `HORUS_MCP_PILOT_TOKEN` does not switch the demo
+to the no-pilot mode. That mode takes a by-hand Drone board and AI pilot start with no pilot token;
+`--terminal` starts the terminal instead, with no crew and no crew tokens. For a by-hand start,
+generate each **before starting either process** and give both the same environment value:
+`export HORUS_MCP_PLANNER_TOKEN=$(openssl rand -hex 24)` (and the other three). Setting only some
+tokens gives a crew of only those members; with no pilot token the commander flies (the no-pilot
+mode). For `scripts/koko/start_mcp.sh`, send the main token and then the crew tokens as five stdin
+lines in the order main, planner, pilot, spotter, safety officer (empty lines for absent members).
+The standalone AI pilot never invents a token for an already-running Drone board: it announces the
+members whose tokens are set and who flies. The Drone board enforces each role's scope: the planner
+has `get_state`, `get_map`, `find_place`, `get_area_map`, `mark_place`, `plan_route`; the pilot the
+eight flight tools, `cancel` and the state, camera, task and event reads; the spotter `look` (under
+the camera lease), the camera and detection reads and the perception writes `point`,
+`set_vocabulary`, `watch_region`, `remove_region_watch`; the safety officer reads only. The main
+token cannot call `plan_route`, and with a pilot it has no flight tool and no `cancel`. Tokens must
+differ and must never be logged; helper tokens are derived from the role tokens, never set.
 
 Once it listens it prints `HORUS control app: http://127.0.0.1:<port>/#token=<token>` to its own terminal only, never to the event log or `/events`. The token sits in the URL fragment, which a browser never sends to a server; the page keeps it in `sessionStorage`, removes it from the address bar and sends it as `Authorization: Bearer` on every request. Without a token, or with a wrong one, the page says so and asks for the printed address again. The page is plain HTML, CSS and JavaScript (`horus/commander/web/`), with no build step and no outside downloads, so it works offline; only the page itself, `/app.js`, `/app.css` and the phone app's manifest, service worker and icons are served without the token, with `content-security-policy: default-src 'self'; img-src 'self' data: blob:` and `cache-control: no-store`. The service listens on `127.0.0.1` only; a phone reaches it only through `tailscale serve` on your tailnet (see [The phone app](#the-phone-app)), never the open network.
 
@@ -299,7 +397,7 @@ the LAN.
    Verify proximity sensor orientation and Guided velocity avoidance in simulation before moving beyond a prop-free test. No world sets a geofence, and HORUS sets none for a real drone (ArduCopter's default is `FENCE_ENABLE 0`). Additional EKF, optical-flow, rangefinder and failsafe settings depend on the world/vehicle configuration and must be checked against the selected ArduPilot version.
 3. Edit `config/horus.yaml` for the camera source, model names, controller speeds, and server port. The defaults use MAVLink TCP `tcp:127.0.0.1:5760` and the OpenCV GStreamer source `udp://0.0.0.0:5600`. `perception.source: gta://127.0.0.1:5610` instead reads frames copied out of GTA V Enhanced's renderer by `horus_capture.asi`; see [`gta/capture/README.md`](gta/capture/README.md).
 
-   **GTA V world.** `sim/run.sh start --gta` always flies the drone as a physical object in GTA: ArduCopter SITL runs its JSON backend, and `HorusGta.dll`, a ScriptHookVDotNet script, flies the quad in the game from SITL's motor outputs, so it collides with GTA's world, and puts GTA's scripted camera on it every frame; `horus_capture.asi` then serves those frames on `gta://`. The camera-only pose mode (SITL's flat-plane quad and `horus-gta-bridge`) was removed on 2026-11-02, so no session starts GTA without collisions. No gimbal device answers HORUS in GTA (`config/horus_gta.yaml` has no `gimbal` section): the camera rests at -45° on ArduPilot's temporary servo mount and `look` is refused. The scripts run on the HORUS Script Hook, our own Script Hook V implementation for GTA V Enhanced ([`gta/hook/README.md`](gta/hook/README.md)). See [`gta/horus_mod/README.md`](gta/horus_mod/README.md) for the build, install, origin placement and physics.
+   **GTA V world.** `sim/run.sh start --gta` always flies the drone as a physical object in GTA: ArduCopter SITL runs its JSON backend, and `HorusGta.dll`, a ScriptHookVDotNet script, flies the quad in the game from SITL's motor outputs, so it collides with GTA's world, and puts GTA's scripted camera on it every frame; `horus_capture.asi` then serves those frames on `gta://`. The camera-only pose mode (SITL's flat-plane quad and `horus-gta-bridge`) was removed on 2026-11-02, so no session starts GTA without collisions. `sim/scripts/start_gta_sitl.sh` runs `horus-gta-gimbal` (`horus/gimbal/gta.py`) beside SITL: HORUS is the gimbal manager and points HorusGta.dll's own three-axis gimbal through it (`gimbal.connection: udpin:127.0.0.1:14600` in `config/horus_gta.yaml`), so `look(pitch_deg, yaw_deg)` pans relative to the nose in GTA too and `get_state` reports the measured `gimbal`. Until HORUS points it, the camera rests at -45° facing the nose. ArduPilot takes no part in pointing the camera, and its placeholder servo mount is gone. The mod surveys the map's top-surface heights for the route planner (`scripts/koko/gta_survey.sh`, `scripts/maps/build_gta_heights.py`; `gta/horus_mod/README.md` "Survey"): the whole map was surveyed at 5 m on 2026-11-14 (2,927 of 2,928 tiles, index version `757a498bed9b5d01`, 12 MB in `data/maps/gta/heights`), so `plan_route` routes over it; one 250 m tile (`[-9, 6]`) is unloaded. The scripts run on the HORUS Script Hook, our own Script Hook V implementation for GTA V Enhanced ([`gta/hook/README.md`](gta/hook/README.md)). See [`gta/horus_mod/README.md`](gta/horus_mod/README.md) for the build, install, origin placement and physics.
 
 4. Set a strong server bearer token and start the loopback-only authenticated MCP server:
 
@@ -311,6 +409,8 @@ the LAN.
 The camera opens asynchronously with retry/backoff. `get_state` reports whether it is connecting, streaming, or stalled and includes the last-frame age. For UDP/RTP input, the GStreamer pipeline and camera watchdog enforce timeouts; OpenCV timeout properties are not passed to the GStreamer backend. Flight, emergency, and state tools remain available without video; set `perception.enabled: false` in `config/horus.yaml` or start with `horus-mcp --no-perception` for a flight-only run. A flight-only server needs only the `server` extra: NumPy, OpenCV, and ONNX Runtime are imported only when perception starts, so `horus-mcp --help` and `horus-mcp --no-perception` run without them. A real flight link is still required to serve.
 
 Tracks are embedded lazily, at most once per track per frame, and `point` revalidation shares that embedding. Validation uses the full `revalidation_similarity_threshold` against the best of a live, continuously associated track's stored reference views; there is no grace window. A track stores up to `perception.reference_views` confirmed views in total (its creation view plus extras), so a marginal dip against the creation view does not lose a correctly tracked target. A view is admitted only from a frame that passed the full threshold against the creation view, with the class gate, a crop of at least `perception.reference_view_min_width_px` x `reference_view_min_height_px` px (default 12x30; smaller crops are embedding noise), and a `reference_view_dedupe_cos` (0.98) distance from every stored view; the oldest extra view is evicted first and the creation view is never evicted. A track that leaves the view and expires is gone: HORUS does not re-identify it later; the AI pilot `point`s at it again when it sees it. `list_candidates` rows report the track's current `reference_views` count. `point` with latency compensation re-identifies the old-frame reference by the current-frame appearance of the latest candidates (same lazy cache) before falling back to box geometry, so a look-alike that crossed into the old box does not take the ID.
+
+The Drone board sets `perception.point_compensation`. `full` is the default and uses the compensation described above. `track_only` accepts an old-frame reference only if it can associate it with an existing track. `none` applies the old box to the latest frame without compensation and is a bench arm. The tool reports `compensation`; the AI pilot cannot set it in a call.
 
 #### Scene tools: image motion and region watches
 
@@ -353,7 +453,7 @@ During `rth` or `land`, precision landing waits until the vehicle is within 3 m 
 
 ## Commander-link latency emulation
 
-`tc netem` must run where commander↔MCP traffic passes—for example, in the dedicated commander container or on its veth—not on the MAVLink interface. The helper shapes egress and redirects ingress through an IFB so both directions receive the same delay/loss:
+The interface mode of `scripts/netem.sh` shapes egress and redirects ingress through an IFB so both directions receive the same delay and loss:
 
 ```bash
 sudo bash scripts/netem.sh up veth-commander 500ms 2%
@@ -362,10 +462,24 @@ sudo bash scripts/netem.sh down veth-commander
 
 Use a dedicated network interface/namespace: the helper shapes all traffic on the selected interface. The MAVLink path must remain unshaped so this experiment measures only the delayed supervisory link.
 
+HORUS-Bench uses port mode instead. It filters IPv4 loopback traffic to and from the Drone board's MCP port (normally 8000) and sets the uplink and downlink separately. This mode refuses protected simulator ports and a loopback root qdisc it does not own. Run `scripts/koko/netem/install.sh` once with `sudo` on Koko to install the restricted `/usr/local/sbin/horus-netem` wrapper. The following commands show its port mode:
+
+```text
+sudo -n /usr/local/sbin/horus-netem port-up PORT --up DELAY --down DELAY [--loss PCT | --gemodel P R 1-H 1-K] [--seed N] [--limit N]
+sudo -n /usr/local/sbin/horus-netem port-cut PORT
+sudo -n /usr/local/sbin/horus-netem port-restore PORT
+sudo -n /usr/local/sbin/horus-netem port-show
+sudo -n /usr/local/sbin/horus-netem port-down
+```
+
+`port-cut` drops both directions, including operator emergencies sent through the AI pilot. `port-restore` reapplies the previous delay and loss. `port-show` reports qdisc statistics. The queue limit defaults to 10,000 packets, there is no jitter, and seed support depends on `tc`.
+
 ## Configuration and tests
 
 `config/horus.yaml` is parsed strictly; unknown keys are rejected.
 `perception.ignore_regions` configures normalized `[x1, y1, x2, y2]` image boxes; detector proposals with at least 50% of their area in any box are discarded before tracking.
+
+Both evidence logs are off by default. `server.evidence_log: true` keeps full non-image results for non-passive Drone board calls and writes JPEGs to `frames/` beside the board event log. Their paths are listed under `evidence_images`. Board events include `monotonic_s` for joining camera timestamps to wall time. `commander.evidence_log: true` writes the images delivered to the AI pilot to `ai_views/` beside its event log, with metadata in `ai_views.jsonl`. This archive is written before the in-memory view cap.
 
 Run the project test suite with:
 

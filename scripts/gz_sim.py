@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import json
 import re
 import subprocess
 import threading
@@ -13,13 +15,17 @@ from typing import Any
 # Gazebo protobuf-text messages are echoed one message at a time; this only bounds a
 # pathological stream. A message that exceeds it is flushed (never silently truncated).
 TOPIC_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
-TOPIC_BODY_MARKERS = ("pose {", "real_time_factor:")
+TOPIC_BODY_MARKERS = ("pose {", "real_time_factor:", "sim_time {", "contact {")
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 
 
 def _brace_delta(text: str) -> int:
     """Net protobuf-text brace delta of a line, ignoring braces inside quoted strings."""
+    if "{" not in text and "}" not in text:
+        return 0
+    if '"' not in text:
+        return text.count("{") - text.count("}")
     depth = 0
     quoted = escaped = False
     for char in text:
@@ -74,7 +80,7 @@ def topic_messages(lines: Iterable[str], *, max_message_bytes: int = TOPIC_MAX_M
                 yield flush(), False
             if stripped == "---":
                 continue
-        if not has_body and any(marker in line for marker in TOPIC_BODY_MARKERS):
+        if not has_body and depth == 0 and stripped.startswith(TOPIC_BODY_MARKERS):
             has_body = True
         depth = max(0, depth + _brace_delta(line))
         buffer.append(line)
@@ -85,10 +91,11 @@ def topic_messages(lines: Iterable[str], *, max_message_bytes: int = TOPIC_MAX_M
         yield flush(), False
 
 
-def _braced(text: str, label: str) -> list[str]:
+def _braced(text: str, label: str, *, top_level: bool = False) -> Iterator[str]:
     """Extract protobuf-text blocks for ``label`` while respecting quoted strings."""
-    blocks: list[str] = []
-    for match in re.finditer(rf"\b{re.escape(label)}\s*\{{", text):
+    # The CLI indents nested fields and never indents the top-level fields.
+    start_of_field = "^" if top_level else r"^\s*"
+    for match in re.finditer(rf"{start_of_field}{re.escape(label)}[ \t]*\{{", text, re.MULTILINE):
         start = match.end()
         depth = 1
         quoted = escaped = False
@@ -108,9 +115,8 @@ def _braced(text: str, label: str) -> list[str]:
             elif char == "}":
                 depth -= 1
                 if depth == 0:
-                    blocks.append(text[start:index])
+                    yield text[start:index]
                     break
-    return blocks
 
 
 def _scalar(block: str, field: str) -> float | None:
@@ -119,13 +125,73 @@ def _scalar(block: str, field: str) -> float | None:
     return None if match is None else float(match.group(1))
 
 
+def _stamp_s(block: str) -> float:
+    sec, nsec = _scalar(block, "sec"), _scalar(block, "nsec")
+    return (sec or 0.0) + (nsec or 0.0) * 1e-9
+
+
 def sim_time_s(text: str) -> float | None:
     """Simulation time of a world-statistics message; omitted ``sec``/``nsec`` fields are zero."""
-    blocks = _braced(text, "sim_time")
-    if not blocks:
+    block = next(_braced(text, "sim_time"), None)
+    return None if block is None else _stamp_s(block)
+
+
+def header_stamp_s(text: str) -> float | None:
+    """Gazebo message's top-level header stamp; never use an entity's nested stamp."""
+    header = next(_braced(text, "header", top_level=True), None)
+    stamp = next(_braced(header, "stamp"), None) if header is not None else None
+    return None if stamp is None else _stamp_s(stamp)
+
+
+def _string_field(block: str, field: str) -> str | None:
+    match = re.search(rf'^\s*{re.escape(field)}:\s*("(?:[^"\\]|\\.)*")', block, re.MULTILINE)
+    if match is None:
         return None
-    sec, nsec = _scalar(blocks[0], "sec"), _scalar(blocks[0], "nsec")
-    return (sec or 0.0) + (nsec or 0.0) * 1e-9
+    literal = match[1]
+    if "\\" not in literal:
+        return literal[1:-1]
+    try:
+        return json.loads(literal)
+    except json.JSONDecodeError:
+        # Protobuf text can spell UTF-8 bytes using octal escapes.
+        return ast.literal_eval("b" + literal).decode("utf-8")
+
+
+def _vector(block: str, fields: str) -> tuple[float, ...]:
+    return tuple(_scalar(block, field) or 0.0 for field in fields)
+
+
+def pose_entries(text: str, *, names: set[str] | frozenset[str] | None = None
+                 ) -> dict[str, tuple[float, ...]]:
+    """Named poses in a ``gz.msgs.Pose_V`` echo, as (x, y, z, qx, qy, qz, qw)."""
+    entries = {}
+    for pose in _braced(text, "pose", top_level=True):
+        name = _string_field(pose, "name")
+        if name is None or (names is not None and name not in names) or name in entries:
+            continue
+        position = next(_braced(pose, "position"), "")
+        orientation = next(_braced(pose, "orientation"), None)
+        location = _vector(position, "xyz")
+        rotation = (0.0, 0.0, 0.0, 1.0) if orientation is None else _vector(orientation, "xyzw")
+        entries[name] = location + rotation
+        if names is not None and len(entries) == len(names):
+            break
+    return entries
+
+
+def contact_entries(text: str) -> Iterator[tuple[str, tuple[float, ...]]]:
+    """Other collision and contact points for each monitored collision in a Contacts echo."""
+    for contact in _braced(text, "contact", top_level=True):
+        # Gazebo Physics writes the monitored collision as collision1 (ContactSensorData).
+        other = next(_braced(contact, "collision2"), None)
+        if other is None:
+            raise ValueError("Gazebo contact has no other collision")
+        name = _string_field(other, "name")
+        if not name:
+            entity_id = _scalar(other, "id")
+            name = f"id:{int(entity_id)}" if entity_id is not None else "unknown"
+        for position in _braced(contact, "position"):
+            yield name, _vector(position, "xyz")
 
 
 @dataclass(frozen=True, slots=True)

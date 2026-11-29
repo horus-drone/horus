@@ -1,0 +1,20 @@
+id: smoke
+tier: model
+split: smoke
+families:
+  - F1
+instances:
+  - instances/F1/f1_smoke_indoor.yaml
+arms:
+  - id: scripted
+    crew: no_pilot
+    config_overrides: {}
+  - id: model
+    crew: full
+    config_overrides: {}
+impairments:
+  - id: clean
+    up: 0ms
+    down: 0ms
+n_per_condition: 1
+tau: 0.70

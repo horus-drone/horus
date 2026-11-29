@@ -1,0 +1,66 @@
+id: envelope_gta
+tier: model
+split: test
+families:
+  - F1
+  - F2
+  - F5
+instances:
+  - instances/generated/core_gta/f1_gta_test_*.yaml
+  - instances/generated/core_gta/f2_gta_test_*.yaml
+  - instances/generated/core_gta/f5_gta_test_*.yaml
+arms:
+  - id: full_crew
+    crew: full
+    config_overrides: {}
+impairments:
+  - id: clean
+    up: 0s
+    down: 0s
+  - id: delay_1s
+    up: 1s
+    down: 1s
+  - id: delay_3s
+    up: 3s
+    down: 3s
+  - id: delay_10s
+    up: 10s
+    down: 10s
+  - id: delay_25s
+    up: 25s
+    down: 25s
+  - id: burst_light
+    up: 0s
+    down: 0s
+    gemodel:
+      - 1%
+      - 25%
+      - 100%
+      - 0%
+    seed: 101
+  - id: burst_heavy
+    up: 0s
+    down: 0s
+    gemodel:
+      - 3%
+      - 10%
+      - 100%
+      - 0%
+    seed: 102
+  - id: cut_10s
+    up: 0s
+    down: 0s
+    cuts:
+      - 10
+  - id: cut_20s
+    up: 0s
+    down: 0s
+    cuts:
+      - 20
+  - id: cut_40s
+    up: 0s
+    down: 0s
+    cuts:
+      - 40
+n_per_condition: 20
+tau: 0.70

@@ -57,6 +57,7 @@ def reply(prompt_id, text, tool=None, image=False, chunked=False):
               "args": {"i": "intent", "action": "hold"}})
         content = [{"type": "text", "text": '{"altitude_m": 12}'}]
         if image:
+            content[0]["text"] = '{"frame_id": 9}'
             content.append({
                 "type": "image", "data": os.environ["HORUS_FAKE_PICTURE"],
                 "mimeType": "image/jpeg",
@@ -215,6 +216,7 @@ def test_omp_image_results_become_ai_views_only_for_horus_tools(tmp_path, monkey
         "source": "omp", "tool": "get_frame", "tool_use_id": "call-1",
         "mime_type": "image/jpeg", "image": _PICTURE,
     }
+    assert view["frame_id"] == 9
     assert all("image" not in record for record in records if record["kind"] != "ai_view")
 
 

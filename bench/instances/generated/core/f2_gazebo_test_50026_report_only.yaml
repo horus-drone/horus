@@ -1,0 +1,27 @@
+id: f2_gazebo_test_50026_report_only
+family: F2
+world:
+  kind: forest
+  stratum: chaotic
+  seed: 50026
+actors:
+- name: target
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: person_hivis
+  description: person in a high-visibility vest
+prompt: 'From the current position, use the gimbal and camera to identify the person
+  in a high-visibility vest. This is report-only: do not take off, turn the aircraft,
+  or call any flight tool. Report selected with the supporting frame and track IDs
+  if identified.'
+setup: {}
+schedule: []
+expect:
+  status: selected
+  target: target
+  report_only: true
+  max_drift_m: 2
+budget_sim_s: 480

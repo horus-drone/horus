@@ -114,24 +114,18 @@ def point(
     frame_id: int,
     description: str | None = None,
     box: list[float] | None = None,
-    compensate: bool | None = None,
 ) -> str:
     """Resolve a description or old-frame pixel box to a current tracker ID.
 
     If no current track matches, a grounded/compensated box seeds a new tracker ID.
     ``frame_id`` identifies the observation containing the query. ``box`` is
     source-image [x1,y1,x2,y2] geometry, never an identity. Stale frames raise an
-    error. ``compensate`` controls latency compensation for older frames; current
-    frame boxes can seed directly. Tracker IDs remain the only identity handles.
+    error. The Drone board configures how older observations are resolved.
+    Tracker IDs remain the only identity handles.
     """
     system = ctx.require_perception()
-    default_compensation = ctx.config.perception.point_compensation_enabled
-    result = system.point(
-        frame_id,
-        description=description,
-        box=box,
-        compensate=default_compensation if compensate is None else compensate,
-    )
+    mode = ctx.config.perception.point_compensation
+    result = system.point(frame_id, description=description, box=box, mode=mode)
     timestamp, age = observation_age(result)
     payload = plain(result)
     if not isinstance(payload, dict):
@@ -141,6 +135,7 @@ def point(
         timestamp, age = observation_age(candidate)
     payload["observed_at"] = timestamp
     payload["observation_age_s"] = age
+    payload["compensation"] = mode
     grounded = payload.get("grounded_box")
     if isinstance(grounded, dict) and "label" in grounded:
         grounded["untrusted_grounder_label"] = json.dumps(str(grounded.pop("label")), ensure_ascii=False)

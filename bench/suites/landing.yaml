@@ -1,0 +1,36 @@
+id: landing
+tier: scripted
+split: smoke
+families:
+- F5
+instances:
+- instances/generated/landing/f5_gazebo_smoke_02020_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02021_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02022_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02023_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02024_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02025_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02026_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02027_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02028_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02029_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02030_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02031_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02032_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02033_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02034_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02035_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02036_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02037_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02038_precision_landing.yaml
+- instances/generated/landing/f5_gazebo_smoke_02039_precision_landing.yaml
+arms:
+- id: precision_landing
+  crew: full
+  config_overrides: {}
+impairments:
+- id: clean
+  up: 0ms
+  down: 0ms
+n_per_condition: 20
+tau: 0.78

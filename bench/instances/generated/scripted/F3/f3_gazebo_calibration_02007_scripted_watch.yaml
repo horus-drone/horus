@@ -1,0 +1,35 @@
+id: f3_gazebo_calibration_02007_scripted_watch
+family: F3
+world:
+  kind: forest
+  stratum: baseline
+  seed: 2007
+actors:
+- name: target
+  role: target
+  behavior: route
+  distance_m:
+  - 25
+  - 60
+  model: person_blue
+  description: person in a blue shirt
+prompt: Measure region-watch entry latency when the moving person in a blue shirt
+  crosses the middle half of the image.
+setup:
+  policy: F3-watch
+  takeoff_up_m: 30
+  look_pitch_deg: -75
+  watch_timeout_s: 60
+schedule: []
+expect:
+  status: done
+  target: target
+  region:
+  - 0.25
+  - 0.25
+  - 0.75
+  - 0.75
+  event_kind: region_enter
+  event_within_s: 10
+  require_event: true
+budget_sim_s: 180

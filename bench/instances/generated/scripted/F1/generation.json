@@ -1,0 +1,24 @@
+{
+  "argv": [
+    "--family",
+    "F1",
+    "--backend",
+    "gazebo",
+    "--split",
+    "calibration",
+    "--tier",
+    "scripted",
+    "--count",
+    "2",
+    "--out",
+    "bench/instances/generated/scripted/F1"
+  ],
+  "generator_git_rev": "ccde364b9b93cd12c22697f213bca2503563b9cf",
+  "seeds": {
+    "f1_gazebo_calibration_02000_legs": 2000,
+    "f1_gazebo_calibration_02001_wall": 2001
+  },
+  "template_sha256": {
+    "F1": "efd041432204db93ca3a20f0da31c888e586def36f1984c864a2ee1d35577e66"
+  }
+}

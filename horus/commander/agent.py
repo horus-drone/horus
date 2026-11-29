@@ -1,23 +1,26 @@
 """Mission-scoped HORUS commander: dispatches operator intent and executor events through one
-backend from :mod:`horus.commander.backends` (Claude Code session or provider API)."""
+backend from :mod:`horus.commander.backends` (omp, Claude Code session or provider API), with its
+optional crew (:mod:`horus.commander.crew`), whose members it asks and whose records it tags."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Mapping
 
-from horus.commander.ai_views import AIViewStore
-from horus.commander.backends import (
-    APICommanderBackend, ClaudeCodeSession, CommanderBackend, OmpSession, redact_secret,
-)
+from horus.commander.ai_views import AIView, AIViewStore
+from horus.commander.backends import CommanderBackend, create_backend, redact_secret
 from horus.commander.intents import is_reset_command
 from horus.config import CommanderSettings
 from horus.event_log import JsonlEventLog, _safe_value, event_log_from_environment
 from horus.events import EVENT_KINDS, REGION_TRANSITION_KINDS
 from horus.mcp_client import call_json, open_session, raise_for_error, tool_text
+
+if TYPE_CHECKING:
+    from horus.commander.crew import Crew
 
 
 @dataclass(slots=True)
@@ -112,6 +115,7 @@ class HorusCommander:
         event_log: JsonlEventLog | None = None,
         event_callback: Callable[[Mapping[str, Any]], None] | None = None,
         ai_views: AIViewStore | None = None,
+        crew: Crew | None = None,
     ) -> None:
         self.server_url = server_url.rstrip("/")
         self.bearer_token = bearer_token
@@ -129,6 +133,8 @@ class HorusCommander:
         self.event_callback = event_callback
         # The camera images the model received, kept for the control app; outlives missions.
         self.ai_views = ai_views if ai_views is not None else AIViewStore()
+        # The members the commander asks (horus.commander.crew); None: no crew, no ask_* tools.
+        self.crew = crew
         self._events: asyncio.Queue[CommanderEvent | None] = asyncio.Queue()
         self._failure: Exception | None = None
         self._stopped = asyncio.Event()
@@ -139,6 +145,9 @@ class HorusCommander:
         self._mission_active = False
         self._message_tasks: set[asyncio.Task[None]] = set()
         self._event_message_tasks: set[asyncio.Task[None]] = set()
+        # Records of helpers opened mid-mission (tagged with their agent path), forwarded as the
+        # members' are and cancelled with the mission's run.
+        self._crew_record_tasks: set[asyncio.Task[None]] = set()
         self._wake_policy = _EventWakePolicy()
         self._emergency_generation = 0
         # Actions of operator_emergency calls this commander made whose event the pump has not
@@ -191,6 +200,9 @@ class HorusCommander:
         try:
             if self.backend is not None:
                 await self.backend.reset()
+            if self.crew is not None:
+                # The members' conversations belong to the mission too.
+                await self.crew.reset()
             # A new mission gives the AI its flight tools back after an operator emergency.
             await self._release_operator_lock()
         finally:
@@ -218,8 +230,9 @@ class HorusCommander:
         self._emergency_generation += 1
         generation = self._emergency_generation
         backend = self.backend
-        # Interrupt the active model turn alongside, never ahead of, the emergency tool call.
-        interrupting = None if backend is None else asyncio.create_task(backend.interrupt())
+        # Interrupt the active model turns (the commander's and its crew's) alongside, never ahead
+        # of, the emergency tool call.
+        interrupting = asyncio.create_task(self._interrupt_models(backend))
         # Before the call: the executor publishes the event while the tool runs.
         self._own_operator_emergencies.append(action)
         try:
@@ -227,11 +240,9 @@ class HorusCommander:
         except BaseException:
             if action in self._own_operator_emergencies:  # the pump may have seen its event
                 self._own_operator_emergencies.remove(action)
-            if interrupting is not None:
-                await asyncio.gather(interrupting, return_exceptions=True)
+            await asyncio.gather(interrupting, return_exceptions=True)
             raise
-        if interrupting is not None:
-            await interrupting
+        await interrupting
         raise_for_error(result, action)
         result_text = tool_text(result) or "completed"
         if backend is not None and self._mission_active:
@@ -243,6 +254,12 @@ class HorusCommander:
             task = asyncio.create_task(self._send_emergency_notice(backend, notice, generation))
             self._track_task(task, self._event_message_tasks)
         return result_text
+
+    async def _interrupt_models(self, backend: CommanderBackend | None) -> None:
+        stops = [] if backend is None else [backend.interrupt()]
+        if self.crew is not None:
+            stops.append(self.crew.interrupt())
+        await asyncio.gather(*stops)
 
     async def _send_emergency_notice(
         self, backend: CommanderBackend, text: str, generation: int
@@ -269,35 +286,36 @@ class HorusCommander:
         """Serve one MCP connection and mission backend until stopped."""
         try:
             async with open_session(self.server_url, self.bearer_token) as session:
-                system_prompt = _mcp_prompt_text(await session.get_prompt("horus_commander"))
-                if self.settings.provider == "omp":
-                    self.backend = OmpSession(
-                        self.server_url,
-                        self.bearer_token,
-                        self.settings,
-                        system_prompt,
+                # With a crew the commander's prompt also says how to use each member.
+                prompt = await (
+                    session.get_prompt("horus_commander")
+                    if self.crew is None
+                    else session.get_prompt("horus_commander", {"crew": ",".join(self.crew.roles)})
+                )
+                system_prompt = mcp_prompt_text(prompt, "horus_commander")
+                crew_server = None
+                if self.crew is not None:
+                    crew_server = await self.crew.start(
+                        session, self._append_event, api_key=self.api_key or "",
+                        forward=self._forward_crew_records,
                     )
-                elif self.settings.provider == "claude-code":
-                    self.backend = ClaudeCodeSession(
-                        self.server_url,
-                        self.bearer_token,
-                        self.settings,
-                        system_prompt,
-                    )
-                else:
-                    tools_response = await session.list_tools()
-                    self.backend = APICommanderBackend(
-                        self.settings.provider,
-                        self.settings,
-                        self.api_key or "",
-                        session,
-                        list(tools_response.tools),
-                        system_prompt,
-                    )
-                self._mcp_session = session
-                record_task = asyncio.create_task(self._forward_backend_records(self.backend))
-                event_task = asyncio.create_task(self._pump_events(session))
+                record_tasks: list[asyncio.Task[None]] = []
+                event_task: asyncio.Task[None] | None = None
                 try:
+                    self.backend = await create_backend(
+                        self.settings, self.server_url, self.bearer_token, system_prompt,
+                        api_key=self.api_key or "", session=session, crew=crew_server,
+                    )
+                    self._mcp_session = session
+                    record_tasks.append(
+                        asyncio.create_task(self._forward_backend_records(self.backend))
+                    )
+                    if self.crew is not None:
+                        record_tasks += [
+                            asyncio.create_task(self._forward_backend_records(member, role=role))
+                            for role, member in self.crew.backends().items()
+                        ]
+                    event_task = asyncio.create_task(self._pump_events(session))
                     while not self._stopped.is_set():
                         event = await self._events.get()
                         if event is None or self._stopped.is_set():
@@ -305,18 +323,26 @@ class HorusCommander:
                         task = asyncio.create_task(self._process_message(event))
                         self._track_task(task, self._message_tasks)
                 finally:
-                    event_task.cancel()
+                    if event_task is not None:
+                        event_task.cancel()
                     for task in tuple(self._message_tasks | self._event_message_tasks):
                         task.cancel()
                     await asyncio.gather(
-                        event_task,
+                        *([event_task] if event_task is not None else []),
                         *self._message_tasks,
                         *self._event_message_tasks,
                         return_exceptions=True,
                     )
-                    record_task.cancel()
-                    await asyncio.gather(record_task, return_exceptions=True)
-                    await self.backend.close()
+                    for task in record_tasks:
+                        task.cancel()
+                    await asyncio.gather(*record_tasks, return_exceptions=True)
+                    for task in tuple(self._crew_record_tasks):
+                        task.cancel()
+                    await asyncio.gather(*self._crew_record_tasks, return_exceptions=True)
+                    if self.backend is not None:
+                        await self.backend.close()
+                    if self.crew is not None:
+                        await self.crew.close()
                     self.backend = None
                     self._mcp_session = None
         except Exception as exc:
@@ -355,26 +381,55 @@ class HorusCommander:
             if not event.response.done():
                 event.response.set_exception(exc)
 
-    async def _forward_backend_records(self, backend: CommanderBackend) -> None:
+    def _forward_crew_records(
+        self, backend: CommanderBackend, role: str, agent: str, agent_id: str
+    ) -> None:
+        """Follow one helper's records while its session lives (the Crew calls this)."""
+        task = asyncio.create_task(
+            self._forward_backend_records(backend, role=role, agent=agent, agent_id=agent_id))
+        self._crew_record_tasks.add(task)
+        task.add_done_callback(self._crew_record_tasks.discard)
+
+    async def _forward_backend_records(
+        self, backend: CommanderBackend, *, role: str | None = None, agent: str | None = None,
+        agent_id: str | None = None,
+    ) -> None:
+        """Log and publish a backend's records; a crew member's or helper's carry their tags."""
+        tag: dict[str, Any] = {}
+        if role is not None:
+            tag["role"] = role
+        if agent is not None:
+            tag["agent"] = agent
+        if agent_id is not None:
+            tag["agent_id"] = agent_id
         async for event in backend.stream_records():
             if event.get("kind") == "ai_view":
-                kept = self._keep_ai_view(event)
+                kept = self._keep_ai_view(event, role, agent, agent_id)
                 if kept is not None:
                     self._append_event(kept)
                 continue
-            self._append_event(event)
+            self._append_event({**dict(event), **tag})
 
-    def _keep_ai_view(self, event: Mapping[str, Any]) -> dict[str, Any] | None:
+    def _keep_ai_view(
+        self, event: Mapping[str, Any], role: str | None = None, agent: str | None = None,
+        agent_id: str | None = None,
+    ) -> dict[str, Any] | None:
         """Store an image the model received; the event keeps only its id and size."""
         image = event.get("image")
         if not isinstance(image, bytes):
             return None
         tool_use_id = event.get("tool_use_id")
+        frame_id = event.get("frame_id")
         view = self.ai_views.add(
             image,
             str(event.get("mime_type") or "image/jpeg"),
             str(event.get("tool") or ""),
             tool_use_id if isinstance(tool_use_id, str) else None,
+            role=role,
+            agent=agent,
+            agent_id=agent_id,
+            frame_id=frame_id if type(frame_id) is int else None,
+            archive=self._archive_ai_view if self.settings.evidence_log and self.event_log else None,
         )
         if view is None:
             return None
@@ -382,6 +437,35 @@ class HorusCommander:
         if event.get("source"):
             kept["source"] = event["source"]
         return kept
+
+    def _archive_ai_view(self, view: AIView) -> None:
+        log = self.event_log
+        if log is None:
+            return
+        directory = log.path.parent
+        images = directory / "ai_views"
+        # Camera vision returns JPEG. Keep original bytes for other supported image types too.
+        image_type = view.mime_type.removeprefix("image/")
+        suffix = "jpg" if image_type == "jpeg" else image_type
+        entry = {
+            "view_id": view.view_id,
+            "time": view.time,
+            "tool": view.tool,
+            "tool_use_id": view.tool_use_id,
+            "role": view.role,
+            "agent": view.agent,
+            "agent_id": view.agent_id,
+            "frame_id": view.frame_id,
+        }
+        line = json.dumps(_safe_value(self._redact_event(entry)), ensure_ascii=False, separators=(",", ":"))
+        try:
+            images.mkdir(parents=True, exist_ok=True)
+            with (images / f"{view.view_id}.{suffix}").open("xb") as stream:
+                stream.write(view.data)
+            with (directory / "ai_views.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+        except OSError as exc:
+            print(f"warning: could not archive commander AI view: {exc}", file=sys.stderr)
 
     async def _pump_events(self, session: Any) -> None:
         cursor = 0
@@ -490,11 +574,7 @@ class HorusCommander:
     def _append_event(self, event: Mapping[str, Any]) -> None:
         if self.event_log is None and self.event_callback is None:
             return
-        provider = self.settings.provider
-        record = redact_secret(
-            {"source": provider, **dict(event)},
-            self.bearer_token,
-        )
+        record = self._redact_event({"source": self.settings.provider, **event})
         if self.event_log is not None:
             try:
                 self.event_log.append(record)
@@ -506,8 +586,15 @@ class HorusCommander:
             except Exception as exc:
                 print(f"warning: commander event callback failed: {exc}", file=sys.stderr)
 
+    def _redact_event(self, event: Mapping[str, Any]) -> dict[str, Any]:
+        record = redact_secret(event, self.bearer_token)
+        for secret in self.crew.credentials if self.crew is not None else ():
+            record = redact_secret(record, secret)
+        return record
 
-def _mcp_prompt_text(result: Any) -> str:
+
+def mcp_prompt_text(result: Any, name: str) -> str:
+    """The text of an MCP prompt result (``name`` for the error)."""
     texts: list[str] = []
     for message in getattr(result, "messages", []):
         content = getattr(message, "content", None)
@@ -517,6 +604,6 @@ def _mcp_prompt_text(result: Any) -> str:
             if isinstance(text, str) and text:
                 texts.append(text)
     if not texts:
-        raise RuntimeError("MCP prompt horus_commander returned no text instructions")
+        raise RuntimeError(f"MCP prompt {name} returned no text instructions")
     return "\n".join(texts)
 

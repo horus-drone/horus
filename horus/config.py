@@ -12,6 +12,8 @@ from typing import Any, Mapping
 
 import yaml
 
+from horus.mcp_server.roles import MAX_HELPER_DEPTH
+
 
 @dataclass(frozen=True, slots=True)
 class FlightSettings:
@@ -193,7 +195,7 @@ def _count(settings: Any, name: str, high: int | None = None, *, section: str = 
 @dataclass(frozen=True, slots=True)
 class PerceptionSettings:
     enabled: bool = True
-    point_compensation_enabled: bool = True
+    point_compensation: str = "full"
     source: str = "udp://0.0.0.0:5600"
     detector_model: str = "models/yolov8n.onnx"
     embedding_model: str = "models/osnet_x0_25_msmt17.onnx"
@@ -216,6 +218,8 @@ class PerceptionSettings:
 
     def __post_init__(self) -> None:
         section = "perception."
+        if self.point_compensation not in ("full", "track_only", "none"):
+            raise ValueError("perception.point_compensation must be full, track_only, or none")
         for name in ("max_fps", "open_vocab_hz", "ring_buffer_s"):
             _number(self, name, 0.0, low_open=True, section=section)
         _number(self, "reference_view_dedupe_cos", 0.0, 1.0, section=section)
@@ -256,8 +260,11 @@ class ServerSettings:
     host: str = "127.0.0.1"
     port: int = 8000
     auth_token_env: str = "HORUS_MCP_TOKEN"
+    evidence_log: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.evidence_log, bool):
+            raise ValueError("server.evidence_log must be a boolean")
         if not isinstance(self.host, str) or not self.host:
             raise ValueError("server.host must be a loopback address")
         try:
@@ -268,10 +275,106 @@ class ServerSettings:
             raise ValueError("server.host must be loopback-only")
 
 
+# The crew members the AI pilot knows (horus.commander.crew.MEMBERS); each has a
+# ``commander.crew.<role>_model`` and ``<role>_timeout_s`` here.
+CREW_MEMBER_ROLES: tuple[str, ...] = ("planner", "pilot", "spotter", "safety_officer")
+
+
+@dataclass(frozen=True, slots=True)
+class CrewSettings:
+    """``commander.crew``: the commander's crew members (see horus/commander/crew.py).
+
+    A member runs the commander's provider and model unless ``<role>_model`` names another
+    (the model setting of that provider: ``claude_model``, ``omp_model`` or ``model``). A
+    ``<role>_timeout_s`` bounds one question to that member, waiting included; it must stay below
+    ``commander.timeout_s``, which the AI pilot checks when it starts the crew.
+    """
+
+    planner_model: str | None = None
+    planner_timeout_s: float = 180.0
+    pilot_model: str | None = None
+    pilot_timeout_s: float = 150.0
+    spotter_model: str | None = None
+    spotter_timeout_s: float = 90.0
+    safety_officer_model: str | None = None
+    safety_officer_timeout_s: float = 60.0
+    # Helpers below a member (design document, "Crew command chain" and "Dynamic crew command
+    # chain"): helpers alive under one parent at once, agent sessions alive at the same time (the
+    # commander, members and helpers), the levels of helpers (1 or 2; 2 is the dynamic chain) and
+    # one helper's own time limit. The base crew has four members, so 8 leaves room for helpers.
+    max_helpers: int = 3
+    max_agents: int = 8
+    depth: int = 2
+    helper_timeout_s: float = 120.0
+    # The load watch: how often each agent is measured, the ratio of its turn limit, chat budget or
+    # one waiting question that counts as loaded, how often one agent may be told again, and the
+    # chat budget a full chat is measured against.
+    load_check_s: float = 10.0
+    load_notice_ratio: float = 0.75
+    load_notice_every_s: float = 60.0
+    context_budget_tokens: int = 200000
+
+    def __post_init__(self) -> None:
+        for role in CREW_MEMBER_ROLES:
+            model = getattr(self, f"{role}_model")
+            if model is not None and (not isinstance(model, str) or not model.strip()):
+                raise ValueError(f"commander crew {role}_model must be a non-empty string or null")
+            timeout = getattr(self, f"{role}_timeout_s")
+            if (
+                isinstance(timeout, bool)
+                or not isinstance(timeout, (int, float))
+                or not math.isfinite(timeout)
+                or timeout <= 0
+            ):
+                raise ValueError(
+                    f"commander crew {role}_timeout_s must be a finite positive number"
+                )
+        for name in ("max_helpers", "max_agents", "depth"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"commander crew {name} must be a positive integer")
+        if self.depth not in (1, MAX_HELPER_DEPTH):
+            raise ValueError(
+                f"commander crew depth must be 1 or {MAX_HELPER_DEPTH}: "
+                "a deeper helper tree is not built"
+            )
+        if self.max_agents < 2:
+            raise ValueError("commander crew max_agents must cover the commander and a member")
+        if (
+            isinstance(self.helper_timeout_s, bool)
+            or not isinstance(self.helper_timeout_s, (int, float))
+            or not math.isfinite(self.helper_timeout_s)
+            or self.helper_timeout_s <= 0
+        ):
+            raise ValueError("commander crew helper_timeout_s must be a finite positive number")
+        for name in ("load_check_s", "load_notice_every_s"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"commander crew {name} must be a finite positive number")
+        if (
+            isinstance(self.load_notice_ratio, bool)
+            or not isinstance(self.load_notice_ratio, (int, float))
+            or not math.isfinite(self.load_notice_ratio)
+            or not 0 < self.load_notice_ratio <= 1
+        ):
+            raise ValueError("commander crew load_notice_ratio must be above 0 and at most 1")
+        if (
+            isinstance(self.context_budget_tokens, bool)
+            or not isinstance(self.context_budget_tokens, int)
+            or self.context_budget_tokens < 1
+        ):
+            raise ValueError("commander crew context_budget_tokens must be a positive integer")
+
+
 @dataclass(frozen=True, slots=True)
 class CommanderSettings:
-    # The keyless Claude Code CLI stays the code default. Every shipped profile on branch
-    # `deepseek-omp` pins provider `omp` with DeepSeek 4.1 Flash at max thinking instead: a
+    # The keyless Claude Code CLI stays the code default. The shipped profiles pin provider
+    # `omp` with DeepSeek 4.1 Flash at max thinking instead: a
     # persistent `omp --mode rpc` process uses the user's existing omp login, needs no API key,
     # and sees only the HORUS drone board's MCP tools.
     provider: str = "claude-code"
@@ -299,8 +402,12 @@ class CommanderSettings:
     reasoning_effort: str | None = None
     # OpenAI-compatible backend: headers the client sends on every request.
     extra_headers: Mapping[str, str] = field(default_factory=dict)
+    crew: CrewSettings = field(default_factory=CrewSettings)
+    evidence_log: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.evidence_log, bool):
+            raise ValueError("commander.evidence_log must be a boolean")
         if self.provider not in {"claude-code", "anthropic", "openai", "omp"}:
             raise ValueError(
                 "commander provider must be 'claude-code', 'anthropic', 'openai', or 'omp'"
@@ -337,6 +444,10 @@ class CommanderSettings:
             raise ValueError(
                 "commander omp_thinking must be off, minimal, low, medium, high, xhigh, or max"
             )
+        if isinstance(self.crew, Mapping):
+            object.__setattr__(self, "crew", _section({"crew": self.crew}, "crew", CrewSettings))
+        elif not isinstance(self.crew, CrewSettings):
+            raise ValueError("commander crew must be a mapping")
 
 
 @dataclass(frozen=True, slots=True)
@@ -350,6 +461,10 @@ class MapSettings:
     # None takes flight.global_origin_latitude_deg/longitude_deg (SITL's home).
     origin_latitude_deg: float | None = None
     origin_longitude_deg: float | None = None
+    # The GTA height map directory (scripts/maps/build_gta_heights.py, horus/maps/heights.py) that
+    # plan_route searches; None: this world has no height map. A configured directory without an
+    # index.json leaves the drone board running without heights (plan_route says why).
+    heights_path: str | None = None
 
     def __post_init__(self) -> None:
         if self.provider not in {"none", "gta", "osm"}:
@@ -358,6 +473,8 @@ class MapSettings:
             raise ValueError("map origin_latitude_deg and origin_longitude_deg go together")
         if self.provider != "none" and (not isinstance(self.data_path, str) or not self.data_path.strip()):
             raise ValueError(f"map provider {self.provider!r} needs a data_path")
+        if self.heights_path is not None and (not isinstance(self.heights_path, str) or not self.heights_path.strip()):
+            raise ValueError("map heights_path must be a non-empty path or null")
 
 
 @dataclass(frozen=True, slots=True)

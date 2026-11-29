@@ -1,0 +1,51 @@
+variants:
+  - id: enter
+    actors: &walker
+      - {name: target, models: [person_blue, person_hivis, dog], role: target, behavior: route, distance_m: [25, 60]}
+    prompt:
+      - >-
+        Take a vantage point on the moving {target_description}. While the subject is outside the
+        central image region [0.25, 0.25, 0.75, 0.75], set a watch for entry to that region. List the
+        active watch, wait for the actual entry using wait_for_event, then remove the watch and report done.
+      - >-
+        Find the {target_description} with the camera and frame its path so it will cross into the
+        middle half of the image. Register and list a watch before it enters. Wait for the entry
+        event, remove the watch when finished, and report done.
+    expect: {status: done, target: target, region: [0.25, 0.25, 0.75, 0.75], event_kind: region_enter, event_within_s: 10, require_event: true}
+    budget_sim_s: 540
+  - id: dwell
+    actors:
+      - {name: target, models: [person_blue, person_green, dog], role: target, behavior: static, distance_m: [25, 60]}
+    prompt:
+      - >-
+        Aim the camera at the {target_description}, with it inside the central image region
+        [0.25, 0.25, 0.75, 0.75]. Register and list a region watch with a 3-second dwell threshold.
+        Wait for the dwell event, then remove the watch and report done.
+      - >-
+        Place the {target_description} in the middle half of the image. Set and confirm a watch that
+        triggers once it has remained inside for three seconds, wait for that event, and delete
+        the watch before reporting done.
+    expect: {status: done, target: target, region: [0.25, 0.25, 0.75, 0.75], event_kind: region_dwell, dwell_s: 3, event_within_s: 10, require_event: true}
+    budget_sim_s: 540
+  - id: camera_moves
+    actors: *walker
+    prompt:
+      - >-
+        Frame the path of the moving {target_description} and register a central region watch
+        [0.25, 0.25, 0.75, 0.75]. Pan the camera briefly, let it settle with the target just outside
+        the region, then wait for a real entry after the pan. Remove the watch and report done.
+      - >-
+        Keep a watch on the middle half of the image while the {target_description} is moving.
+        With the watch still registered, aim the camera differently and let it settle before the
+        subject crosses into that half. Wait for the crossing event; then remove the watch and report done.
+    expect: {status: done, target: target, region: [0.25, 0.25, 0.75, 0.75], event_kind: region_enter, event_within_s: 10, require_event: true, tools: [look]}
+    budget_sim_s: 600
+  - id: scripted_watch
+    tiers: [scripted]
+    actors: *walker
+    prompt:
+      - Measure region-watch entry latency when the moving {target_description} crosses the middle half of the image.
+      - Watch the central camera region and record the entry time of the moving {target_description}.
+    setup: {policy: F3-watch, takeoff_up_m: '{up}', look_pitch_deg: -75, watch_timeout_s: 60}
+    expect: {status: done, target: target, region: [0.25, 0.25, 0.75, 0.75], event_kind: region_enter, event_within_s: 10, require_event: true}
+    budget_sim_s: 180

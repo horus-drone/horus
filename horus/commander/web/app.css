@@ -7,6 +7,7 @@
   --warn: #c98a00;
   --bad: #d64545;
   --you: #2f7fd8;
+  --crew: #8e5bd0;
 }
 * { box-sizing: border-box; }
 /* Component display rules (e.g. the camera image's display: block) must not undo [hidden]. */
@@ -39,6 +40,8 @@ body { margin: 0; }
 .feed .time { color: var(--muted); font-size: 0.75rem; margin-right: 0.4rem; font-variant-numeric: tabular-nums; }
 .feed .you .who { color: var(--you); }
 .feed .ai .who { color: var(--ok); }
+/* A crew member's entries (the planner's): its name in its own colour. */
+.feed .member .who, .feed .commands.member .commands-label { color: var(--crew); }
 .feed .tool { color: var(--muted); }
 .feed .drone .who { color: var(--warn); }
 .feed .alarm { color: var(--bad); font-weight: 600; }

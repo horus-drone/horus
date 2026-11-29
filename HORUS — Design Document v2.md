@@ -1,31 +1,31 @@
 # HORUS — Design Document v2
 
-Sep 24, 2026 · @horus-team
+Sep 24, 2026 · HORUS team · Current-state alignment: Nov 22, 2026
 
 ## Summary
 
-HORUS is a drone you direct instead of pilot: a cloud AI decides *what* to do, an onboard executor decides *how*, and ArduPilot decides *whether it is safe*. The primary use case is indoor search and rescue; the platform is civilian, non-weaponized, privacy-aware and always human-overridable.
+HORUS lets an AI pilot direct an ArduPilot drone through one base move at a time. The Control app accepts missions and independent emergency commands; the AI pilot and its Crew use the Drone board's role-scoped tools; Flight moves execute locally through the Autopilot link. Indoor search and rescue is the intended application, not a demonstrated deployment. The current platform is simulation-tested in Gazebo and GTA V; real companion-computer deployment and real flight remain pending.
 
 **Research question:** how can a slow, remote AI model reliably direct a fast physical system over a delayed or intermittent link, while staying task-general?
 
-**Method in one line:** the cloud grounds tasks by picking targets on camera frames, a class-agnostic onboard layer executes them in real time with latency compensation, and specialist recognition is added on demand without redesigning the system.
+**Method in one line:** separate model-paced mission decisions from local closed-loop Flight moves, with numbered camera observations, board-enforced actuator ownership and operator preemption.
 
-### What changed from v1
+### Current implementation and evidence
 
-- **Scope is tiered.** A must-have core answers the research question; offline autonomy and modules are stretch goals; distillation-at-scale, local LLM and VIO are future work.
-- **Grounding uses IDs, not pixels.** Onboard proposals are marked with tracker IDs and the cloud picks an ID (set-of-mark). The grounding model becomes a fallback and an auto-labeler.
-- **Latency compensation has a concrete mechanism:** frame buffer with fast-forward tracking, embedding re-match, slow-down while waiting, check on arrival.
-- **Specialist training is a ladder** the manager agent climbs: embeddings → tiny classifier head → agent-triggered YOLOv8n fine-tune with a frozen, pre-validated architecture.
-- **Optional ground-station edge tier** (laptop GPU on the LAN) for low-latency grounding.
-- **Simulation plan** with ArduPilot SITL + Gazebo is now concrete, with milestones.
-- **Headline experiments** are the latency sweep and cloud-only vs. HORUS.
+- **Built:** laptop/phone Control app; provider-agnostic MCP Drone board; commander with planner, pilot, spotter and advisory safety officer; bounded read-only helpers; a single AI flight writer and a camera lease; velocity-only Flight moves; camera detection/tracking and `point`; GTA height-map route planning.
+- **Configured model:** shipped profiles use DeepSeek 4.1 Flash at max thinking through omp. Claude Code and Anthropic/OpenAI-compatible backends remain available.
+- **Recorded verification:** `PLAN.md`, `LOOP_CREW_ROLES.md` and `NEXT_SESSION.md` record 42/42 test files on Koko, a live Gazebo crew flight and GTA crew flights on 2026-11-15. These are integration demonstrations, not repeated-trial reliability or latency-sweep results.
+- **Known GTA limits:** one height tile is unsurveyed; the safety officer's default 60 s ask timed out twice; the recorded `rth` switched to LAND away from home. A separate recovery flight returned via explicit moves and landed on the home pad. Do not claim reliable GTA return-home from these runs.
+- **Not built:** real-board deployment, built-in radio-link encryption, offline mission packages, specialist training/loading, thermal modules, or DroneCAN integration. No onboard search/follow/orbit skill, mission-program runner, lost-target recovery, target profiles or flight-envelope layer remains.
+- **Safety boundary:** ArduPilot provides stabilization, configured proximity avoidance and failsafes; it does not guarantee every AI move is safe. There is no geofence, altitude ceiling or floor. The safety officer is an AI adviser, not an independent safety controller or veto.
+- **Research status:** [HORUS-Bench](bench/README.md) defines the six task families in the Gazebo and GTA V Test worlds, governance and scripted tiers, version campaigns, and the preregistered Safe Mission Envelope. No controlled trial result is claimed. `PLAN.md` tracks phase progress and accepted limits.
 
 ## Principles and architecture
 
-The priority order is Safety > Failsafe/RTH > Local executor > Cloud brain, and the core must fly safely with zero modules and zero cloud.
+The control priority is hardware/pilot override and autopilot failsafes, then operator emergencies, then AI-requested Flight moves. Loss of AI contact invokes hold/return-home handling; it does not continue an offline mission. Return-home still depends on navigation and world-specific support.
 
-- **Semantics in the cloud, geometry onboard.** The drone never needs to understand what things are; it handles space, motion, identity-by-comparison and "that tracked thing."
-- **Safety is deterministic.** ArduPilot holds collision avoidance and failsafes; none of them depends on a model, and HORUS has no limit layer of its own. There is no geofence: no boundary, altitude ceiling or floor.
+- **Semantics in the model, local control on the Drone board.** The AI interprets the mission and observations; local code handles pose feedback, motion, image tracking and appearance comparison. The companion-board deployment is planned; today those local services run on the simulation computer.
+- **Safety mechanisms do not depend on model advice.** ArduPilot provides configured proximity avoidance and failsafes; the executor enforces operator preemption and pilot override. These are not a formal collision-free guarantee. HORUS has no flight-envelope layer, and there is no geofence: no boundary, altitude ceiling or floor.
 - **The AI never sends raw motor or velocity commands.** It picks one base move at a time (take off, go to, move, turn, look, hold, land, return home); the executor flies it in closed loop with velocity setpoints that ArduPilot's avoidance bounds.
 - **Simulation first.** Every feature runs in SITL + Gazebo before real flight.
 
@@ -33,7 +33,7 @@ The priority order is Safety > Failsafe/RTH > Local executor > Cloud brain, and 
 flowchart TD
   Y["You"] --> R["Control app<br/>web page (horus/commander/web) or horus terminal"]
   R --> C["AI pilot<br/>horus/commander, the commander"]
-  C -->|ask_planner| K["Crew<br/>planner (pilot, spotter, safety officer planned), one chat each"]
+  C -->|ask_planner| K["Crew<br/>planner, pilot, spotter, safety officer<br/>helpers under a member, one chat each"]
   R -.hold / land / home skip the AI.-> M
   C <-->|asks / next move| LLM["AI model<br/>through omp, Claude Code, Anthropic or OpenAI"]
   K <-->|asks| LLM
@@ -41,33 +41,36 @@ flowchart TD
   K -->|MCP, own role token| M
   M --> E["Flight moves<br/>horus/executor, one move at a time"]
   M --> P["Camera vision<br/>horus/perception, numbered objects"]
-  P -.fallback.-> G["Grounding model<br/>loopback grounder"]
+  P -.grounding and vocabulary.-> G["Grounding model<br/>loopback grounder"]
   E --> L["Autopilot link<br/>horus/flight"]
-  L --> A["ArduPilot<br/>limits, avoidance, failsafes"]
+  L --> A["ArduPilot<br/>proximity avoidance, failsafes"]
   A --> W["Test world<br/>Gazebo (sim/) OR GTA V (gta/)"]
   W -.camera frames.-> P
 ```
 
-The AI pilot plans and reports; emergency words skip it; the grounding model is called only when onboard proposals miss the target. Alerts (task, link, emergency, landing and pilot-override transitions, vocabulary detections and region-watch events) wake the AI pilot; everything else waits for it to look.
+The AI pilot plans and reports; with a pilot configured, only that Crew member issues AI flight moves. Operator emergencies skip all models and lock out their actuator tools until the next operator mission. Camera vision uses the grounder for description-based `point` and configured continuous vocabulary detection when the service is available, not only as a fallback. Alerts wake the AI pilot; other observations are read on demand.
 
 | Tier | Runs | Rate | Examples |
 | --- | --- | --- | --- |
-| Cloud commander | Frontier model (Claude / GPT-class / Qwen) | ≤ 1 Hz, event-driven | Plan, pick target ID, ask operator, report |
-| Ground-station edge (optional) | Laptop GPU on the same LAN | 3–10 Hz | Grounding DINO / Florence-2 fallback pointing |
-| Onboard executor | AI board (BeagleY-AI / AM67A class) A53 cores + accelerator | 10–30 Hz | One base move at a time, tracking, `point` re-identification, precision landing |
-| Flight control | ArduPilot on a dedicated flight controller | 400 Hz | Stabilization, avoidance, failsafes |
+| AI pilot and Crew | Configured remote model through omp or another supported backend | Model-paced, event-driven; no fixed control frequency | Plan, inspect observations, request one move, report |
+| Grounder | Separate service, currently on the simulation host when started | Model- and host-dependent | Description-based boxes and configured vocabulary detections |
+| Flight moves and Camera vision | Simulation computer today; companion computer planned | Local control and perception, independently configured | Velocity feedback, tracking, frame history, precision landing |
+| Flight control | ArduPilot SITL today; dedicated flight controller planned | Autopilot control loops, independent of model inference | Stabilization, proximity avoidance, failsafes |
 
 Executor states (`ExecutorState` in `horus/executor/core.py`): `IDLE → EXECUTING → HOLDING → RTH`, plus `PILOT` whenever a pilot or autopilot failsafe takes over. `OFFLINE_MISSION` and `RETURNING_TO_LINK` are planned states for disconnected autonomy (stretch) and do not exist yet. Every command has a time-to-live: a queued command that expires is dropped, and a running one that expires is stopped and the executor holds in GUIDED.
 
 ### Built and planned
 
-The diagram above is the target architecture. For three of its parts the table shows what is built today and what is still planned:
+The diagram above is the target architecture. For these parts the table shows what is built today and what is still planned:
 
 | Part | Built | Planned |
 | --- | --- | --- |
 | Control app (`horus/commander/web/`, `horus/repl/`) | The HORUS control app, built 2026-10-31: a web page on the laptop, served by the AI pilot service (see "Control app design" below), with mission box, news feed, live camera, drone state, map and HOLD / LAND / HOME buttons that skip the AI. Since 2026-11-01 the same page is also the phone app, installed from the user's tailnet (see "Phone app design" below). Since 2026-11-02 both show the pictures the AI received in the feed, and the phone has a Camera tab with them and an optional live view. The `horus` terminal remains a second control app: free text goes to the AI pilot, emergency words skip the AI. Any MCP client, such as Claude Code or Codex, can also connect to the drone board directly. | Decide the laptop's live camera cost on a real drone link (open question in "Phone app design"). |
 | Drone board (`horus/mcp_server/`) | Runs in the simulation container, on the laptop or on Koko. | Runs on the AM67A-class companion computer on the drone (see Flight controller and Hardware). |
 | Drone board link | Bearer token on every request, loopback-only listener; between machines an SSH tunnel carries and encrypts it. | Encryption built into the drone board's link, for the radio link to a real drone. |
+| Crew (`horus/commander/crew.py`) | Base crew complete 2026-11-15: planner, pilot, spotter and advisory safety officer, each with its own model chat, role token, prompt and checked answer contract. With a pilot configured, only the pilot has AI flight tools and `cancel`; the commander asks for legs and verifies tasks/telemetry independently. A board-enforced camera lease gives one role `look`; precision landing and the operator lock outrank it. Members can delegate to bounded read-only helpers, and since 2026-11-17 a helper below `commander.crew.depth` (default 2) can delegate again; each helper session has a random per-session crew endpoint token and a full agent path, and the Control app labels roles, helper paths. Recorded proof includes unit tests, real-model runs (including a real depth-2 chain), Gazebo flight and the GTA sorties described above. Planner and helper build history is recorded under phases 7–10 and History. | Specialists with their equipment. |
+| Route tool (`horus/maps/route.py`, `plan_route`) | A* on 5 m height cells in fixed-altitude and climb-over modes. The Drone board checks each returned leg against the height map and margins. The planner role has the tool; the safety officer does not. The GTA survey covers 2,927 of 2,928 tiles (index `757a498bed9b5d01`, 12 MB). A 1 km GTA route measured 0.41 s fixed and 1.32 s climb-over. HORUS-Bench trial configs can load procedural surveys. | Ordinary Gazebo profiles do not load height maps. |
+| HORUS-Bench (test tooling) | Phase 11 adds board-controlled `point` arms, opt-in evidence archives, port-filtered link emulation, and Test world pose, clock and contact recording in Gazebo and in GTA V (the mod's bench channel). Instances come from a template generator. Campaign files run a code version × AI model × config arm × Test world matrix with resumable scripts and paired cell comparisons. The harness runs deterministic governance, scripted clients and AI pilot missions. | Live qualification and controlled campaign results are not yet established, and GTA bench trials are not yet run live. AprilTag landing is benchmarked in Gazebo only. No hardware campaign in this phase. |
 
 #### Control app design (decided and built 2026-10-31)
 
@@ -104,55 +107,332 @@ Decided with the user on 2026-11-01 and built the same day (ledger `LOOP_PHONE_A
 - **Map, optimised for a phone link:** decided 2026-11-02: the map covers the whole GTA map (Los Santos and Blaine County), not a 600 m circle. It comes as square tiles at three levels (250 m with every feature, 1000 m simplified, 4000 m overview). The phone downloads tiles on demand, like Google Maps, and keeps recently used ones up to a cap; an option downloads every tile at once for offline use. Only small changing data travels while it runs (pose, heading, marks, positioned candidates). Built: `scripts/maps/build_gta_tiles.py` builds the tiles once (2249, 157 and 18 tiles; 5.9 MB gzipped in all); hidden passive drone board reads `get_map_index(known_version)`, `get_map_tile(level, x, y, known_version)` and `get_live_map()`; the service answers `GET /api/map/index` and `GET /api/map/tile` with ETag/304 and gzip, and `GET /api/map/live` (about 200 bytes every 2 s). The drone board reads tiles from disk, so the whole map costs it under 40 MB. Built in both control apps: the level is picked by metres per screen pixel (250 m tiles up to 1 m/px, 1 km tiles up to 4 m/px, 4 km beyond), the tiles on screen plus a one-tile margin are fetched four at a time, newest view first, with a coarser tile drawn while a finer one loads; IndexedDB keeps browsed tiles up to 2 MB (least recently used evicted) and the "Offline map" download (every tile, pinned until removed, with `navigator.storage.persist`); a new map version drops every stored tile.
 - **Open: camera bandwidth on a real drone (2026-11-01, still to discuss).** The laptop page's live camera reads a JPEG about once a second from the drone board, which on a real drone crosses the drone's radio or internet link on top of what the AI itself pulls. Options to weigh: keep it in simulation only, lower its rate or size, show it only on demand, or show only the frames the AI requested. The phone already does the last two (2026-11-02: what the AI saw, and Live only on demand).
 
-#### Crew, GTA gimbal and GTA route planner (decided 2026-11-03, phase 7)
+#### Crew, GTA gimbal and GTA route planner (decided 2026-11-03, completed 2026-11-14, phase 7)
 
-Decided with the user on 2026-11-03; ledger `LOOP_GTA_CREW_PLANNER.md`, `PLAN.md` phase 7. Not built yet.
+Decided with the user on 2026-11-03; ledger `LOOP_GTA_CREW_PLANNER.md`, `PLAN.md` phase 7. Built: the GTA gimbal and `look(pitch_deg, yaw_deg)` (ledger A1–A5), the mod's survey mode and the height map reader (B1, B2), and on 2026-11-13 the drone board's height map, `plan_route` in both modes and the role tokens (C1–C3, D1), the crew with the planner and `ask_planner` (D2, D3), and the `role: planner` tags on the drone board's event log and the AI pilot's records, events and control app feed (D4); D1–D5 were verified on 2026-11-14 by unit tests on Koko, a by-hand start with both tokens and laptop/phone browser screenshots. Also accepted on 2026-11-14: the trial and whole-map height surveys (B3, B4: 2,927 of 2,928 tiles, 7,317,500 cells, 65.17 % no-hit, index version `757a498bed9b5d01`, 12 MB, tile `[-9, 6]` unloaded) and the real-map route timing (C4: 0.41 s fixed and 1.32 s climb-over for 1 km). The Gazebo pan proof (E3) passed on 2026-11-14: `look(pitch_deg=-20, yaw_deg=45)` measured -19.99° pitch and 45.01° yaw, within 0.01°, with before/after frames, and the drone landed IDLE (precision landing, 78 detections, 1 completion). E2 passed on a fresh stack the same day: the commander asked the planner, flew the fixed route (983 m, 7 waypoints at 40 m, arrival 0.3 m from the goal) and then the climb route (274.7 m, 8 waypoints, 8→13→23 m, 5.9 m smallest clearance, arrival (248.3, -0.25, 23) 1.7 m from the goal, held, every waypoint acknowledged) one `goto` per waypoint, with no airborne collision contact and no ArduPilot proximity stop. An earlier climb attempt that ended in a GTA crash and a home-pad reset was rejected and is not counted. Final checks: all 42 `tests/test_*.py` files passed one per Docker command on Koko, and the mod build passed 664 checks with 0 warnings and 0 errors (sha `cbd61ea7`, the installed build). Limits kept in view: GTA crashed five times that day (three during the survey, two during missions), and one 250 m height tile (`[-9, 6]`) stays unsurveyed and is listed in the index. Pilot, spotter, safety officer and the gimbal lease remain later phases.
 
 - **Crew.** The commander stays the only agent that talks to the operator. It hands jobs to crew members, each its own chat with the AI model, its own system prompt and its own drone board role token, so the drone board itself refuses every tool outside the member's job (a prompt never enforces scope). Members go from general to special and are added only where they take load off, never for their own sake. The base crew is planner, pilot, spotter and safety officer; specialists (radio operator, audio spotter and so on) join only when the drone carries their equipment. Every sensing job has at least one member, under the chain that uses it (the audio spotter under the spotter). Phase 7 builds the machinery and the **planner**; the commander keeps its flight tools until the pilot exists.
-- **One writer per actuator.** Sensor data is shared: any member may read the same camera frames. Pointing the camera, like flying, has exactly one owner at a time, enforced by the drone board: a second member's `look` is refused with the holder's name, and the commander hands the camera over per leg (pilot in transit, spotter while searching). Precision landing already takes the camera from the AI this way. The gimbal lease is built when a second member gets `look`; in phase 7 only the commander has it.
-- **GTA gimbal.** A gimbal device for GTA, `horus/gimbal/gta.py`, on the same MAVLink gimbal-device protocol as Gazebo's (`horus/gimbal/device.py`), talks to `HorusGta.dll` over two small UDP datagrams (setpoint in, measured camera attitude out). The mod points the camera with HORUS's setpoint instead of ArduPilot's placeholder servo mount, which goes. `look` gains pan: `look(pitch_deg, yaw_deg)` with yaw relative to the nose, in every world with a gimbal.
+- **One writer per actuator.** Sensor data is shared: any member may read the same camera frames. Pointing the camera, like flying, has exactly one owner at a time, enforced by the drone board: a second member's `look` is refused with the holder's name, and the commander hands the camera over per leg (pilot in transit, spotter while searching). Precision landing already takes the camera from the AI this way. Since phase 9 the lease is built ("Crew roles: pilot, spotter and safety officer", below): `look` belongs to one role at a time, and precision landing and the operator's lock outrank it.
+- **GTA gimbal.** A gimbal device for GTA, `horus/gimbal/gta.py`, on the same MAVLink gimbal-device protocol as Gazebo's (`horus/gimbal/device.py`), talks to `HorusGta.dll` over two small UDP datagrams (setpoint in, measured camera attitude out). The mod points the camera with HORUS's setpoint instead of ArduPilot's placeholder servo mount, which is gone (built 2026-11-03, ledger A1–A5). `look` has pan: `look(pitch_deg, yaw_deg)` with yaw relative to the nose, in every world with a gimbal.
 - **GTA height map.** No GTA data on disk has obstacle heights (the navmesh has holes where buildings stand). The mod surveys the whole map once at 5 m cells by casting rays straight down after loading collision at each spot; the result is the top surface (roofs, trees, terrain) per 250 m tile. Rays from above miss what is under an overhang, so routes only ever go over obstacles, never under them.
 - **Route tool and planner.** A drone board tool `plan_route` (planner role only) runs A* on the height map and returns waypoints that the commander flies one `goto` at a time, so the AI still chooses each move. Two modes, both decided: one altitude for the whole route (around everything taller), or climbing over obstacles leg by leg. Every returned leg is checked along its whole length against the height map plus the margins before it is returned.
+
+#### Crew command chain (decided 2026-11-14, phase 8)
+
+Decided with the user on 2026-11-14 and built the same day; ledger `LOOP_CREW_CHAIN.md`, `PLAN.md` phase 8. It was proven by unit tests on Koko and by a real-browser run of the Control app against a stub flight link, synthetic heights and a scripted model, with no world.
+
+- **Chain of command.** A member whose job is too big for one chat grows helpers below itself, one level for now. A helper answers only its parent member, a member answers only the commander, and only the commander talks to the operator. `commander.crew.depth` sets the levels (default 1; any other value is refused until a later decision). The agent path already reads as a chain (`planner`, `planner/1`, later `planner/1/2`), so a second level needs a new config decision, not a rewrite.
+- **A helper is its parent's role, reduced.** A helper's Drone board tools are its parent's role tools that only read, taken from one explicit allowlist in `horus/mcp_server/roles.py` (`HELPER_ALLOWED`): for the planner `get_state`, `get_map`, `find_place`, `get_area_map` and `plan_route`, not `mark_place`. The rule is fail-closed: a tool reaches a helper only once the allowlist names it, so a new tool nobody classified — the flight and camera-pointing tools (`take_off`, `goto`, `move`, `turn`, `look`, `hold`, `rth`, `land`), the operator tools, every writing tool and `cancel`, which stops a running task — leaks to no helper of any role. `HELPER_EXCLUDED` names those and a test enumerates every tool the Drone board registers and fails while one is in neither set, so each new tool is classified. The Drone board enforces it from the helper's token, never from a prompt or a client filter, as for members today.
+- **Helper token, no new plumbing.** Both sides derive the same string from the parent's role token, which they already read: `HMAC-SHA256(role token, "horus-helper-v1:<role>/<n>")` for slots `n` 1 to `HELPER_SLOTS` (8, a constant in `horus/mcp_server/roles.py`). The Drone board adds them where it builds its bearer map; the AI pilot derives a helper's token inside the Crew. `scripts/demo.sh`, `scripts/koko/start_mcp.sh` and `remote_up.sh` change nothing. Considered and rejected: one environment variable per helper slot (more plumbing and another place for a token to leak). Honest costs: the slots exist whether used or not, and they reach read-only map tools only, never flight and never AI contact (below). `max_helpers` must stay within the slots.
+- **How a member reaches `delegate`.** The AI pilot service serves one crew endpoint per member, path `/crew/mcp/<role>`, each with its own random per-process token, next to today's commander endpoint `/crew/mcp`. A member's session (Claude Code, omp) gets that endpoint as its `crew` server; the API backends call the same `CrewServer` in process. Its one tool is `delegate(parts)`: a list of plain-words parts, one helper per part, run in parallel, and the call blocks until every part answers or its time runs out. The answer is JSON `{"parts": [{"part": 1, "answer": "..."}, {"part": 2, "error": "..."}]}`, so a failed part is an entry and not a lost answer. The endpoint knows its caller from the bearer token: a member's token maps to its own role, so a member can only grow helpers of its own role. The commander's endpoint exposes only the `ask_*` tools and a helper gets no endpoint at all, so no member can ask another member and no helper can delegate.
+- **Helper prompt.** A new Drone board prompt `horus_crew_helper(role)`, read by the Crew and given to every helper of that role: a helper of that member (its own path travels in front of each part, `[planner/1] ...`), its reduced tools, one part only, never fly, never talk to the operator, answer in plain words or in its parent's answer shape for that part, and, if the load watch tells it to stop early, answer with what it has and name what it left out. `horus_planner` gains the same guidance about its helpers: delegate when the request has independent parts or is too big, split only along parts that do not wait on each other, check and combine what comes back, and remember its helpers cannot `mark_place`.
+- **Load watch.** The Crew measures every agent, member and helper, every `commander.crew.load_check_s` (10 s): questions waiting behind it (a member's question queue; today the commander asks one question per member at a time, so it is 0 or 1, and the signal mostly guards later askers), the running turn's time against its own limit, and how full its chat is. Chat fullness uses the figures the backends really report, Claude Code's `result.usage` and the API backends' `response.usage`; omp reports no usage at all, so there, and wherever a figure is not known yet, the backend counts the characters it has seen (sent messages, assistant text, tool arguments and results) divided by four, and the event says `source: "proxy"`, an honest estimate and no more. The ratios run against the turn limit, `load_notice_ratio` (0.75) and `context_budget_tokens` (200000). Over a limit, at most once per agent per `load_notice_every_s` (60 s), the Crew publishes `crew_load` on the feed and tells that agent to divide its job: a running Claude Code turn has the notice folded into it at its next tool call; an omp or API agent that is running gets it with its next question, because neither can be reached inside a turn and a separate message would buy a whole extra turn with nobody waiting for its answer; an idle agent gets it at once; a helper is told to answer early with a partial part, since it cannot delegate. Dividing is always the agent's decision, and the notice never interrupts a turn.
+- **Bounds and lifetime.** `commander.crew.max_helpers` (3) bounds the helpers alive under one parent at once, `max_agents` (6) the agent sessions alive at the same time (the commander, its members and the helpers then running), and `depth` (1) the levels; a `delegate` asking for more parts than there is room for is refused with the limit named. A helper's slot frees when its session closes, so a long mission can delegate again. A helper's limit is `helper_timeout_s` (120 s), clamped inside its parent's remaining question time, so no helper outlives the question it serves: a `delegate` opens all its sessions in parallel and sets their limit only once they are open, so a real Claude Code or omp start-up (seconds each) is paid once and charged to the helpers, not to the parent's deadline. When that start-up alone uses up the remaining time, every part comes back as an error entry and every session opened is closed again. Its session opens with the delegate call and closes when the call returns, fails or is cancelled, also when only one of several opens fails (the helpers that did open are closed and their slots freed); the Crew also closes helpers on a mission reset, an operator emergency and service shutdown, so no model process is left behind.
+- **Emergencies and resets stop the whole tree.** An operator emergency or a mission reset runs today's path (`Crew.interrupt`, `Crew.reset`) over every member and every helper: their runs are cancelled and their model turns interrupted at once, never waiting for a model to finish.
+- **Safety.** `PLAN.md`'s rules hold unchanged: the AI chooses one base move at a time, emergencies skip the AI and lock its flight tools, and the link-loss failsafe is unchanged. No helper has a flight tool, a camera-pointing tool or `operator_release`, so nothing below the commander can move the drone, undo an emergency or lift the operator lock.
+- **Contact.** Members count as AI contact exactly as today; helpers' calls do not. The Drone board decides from the token: `roles.counts_as_contact(role)` is true for the main token and a member, false for a helper path, and the tool context skips `note_supervisor_contact` for a helper. A refused helper call never counted anyway. So a helper cannot hold the "AI goes quiet: hold, then home" failsafe off by itself; during a long delegated job the commander's own event pump (`wait_events` on the main token) keeps the link alive, as it does today.
+- **Records.** Every helper record carries `role: planner` and `agent: planner/1`, the agent path, in the Drone board event log, on `/events` and in the AI views store; a member's records keep `role` alone. The number is the helper's slot under that parent, the lowest free one, and it is reused once that helper's session closes, so two live helpers of one parent never share it. `crew_load` carries `role`, `agent` for a helper, the signal (`turn`, `chat` or `queued`), the measured ratio and the limit. The Control app names a helper "Planner helper 1" on laptop and phone, and folds each agent's commands into its own block, keyed by the agent path so a helper's commands never mix with its parent's.
+- **Config.** New keys under `commander.crew`, with defaults: `max_helpers: 3`, `max_agents: 6`, `depth: 1`, `helper_timeout_s: 120`, `load_check_s: 10`, `load_notice_ratio: 0.75`, `load_notice_every_s: 60`, `context_budget_tokens: 200000`. They are validated when the AI pilot starts the crew: finite positive numbers, `helper_timeout_s` and every `<role>_timeout_s` below `commander.timeout_s`, `max_helpers` within `HELPER_SLOTS`, `depth` exactly 1, and `max_agents` at least the commander and its members.
+
+#### Crew roles: pilot, spotter and safety officer (decided 2026-11-14, built 2026-11-15, phase 9)
+
+Decided with the user on 2026-11-14 and built on 2026-11-15; ledger `LOOP_CREW_ROLES.md`, `PLAN.md`
+phase 9. It completes the
+base crew the user approved: the planner (built, phase 7) and three more members, each a real model
+session with its own chat, its own Drone board role token and its own prompt, under the commander,
+which stays the only agent that talks to the operator. Proven by unit tests, a real-model run without
+a world and a live Gazebo flight on Koko (ledger F1–F3), and on 2026-11-15 by a full-crew GTA V
+flight on Koko: the same five tokens on `sim/run.sh start --gta`, the planner's climb route (701.9 m,
+10 waypoints, 5.1 m clearance, arrival 0.35 m from the mark at 20 m) and a fixed 70 m route flown one
+`goto` per waypoint by the pilot, the spotter's camera lease with two measured looks, the commander's
+flight tools refused and a test runner's operator LAND (the control app's operator path, never the
+user) ending it disarmed at the destination with no mod contact — a separate recovery sortie was
+the one that landed back on the home pad. The GTA profile's
+`pilot_timeout_s: 600` is therefore flown; its `safety_officer_timeout_s` (60 s default) is not enough
+there — it timed out twice, and its `stop` verdict on the 70 m corridor (no obstacle data in GTA's
+area map) is recorded as advice the test runner answered with the surveyed height map. The diagram did not change: the Crew block `#5c06` and
+its arrows are as they were, and its label's role list now reads "planner, pilot, spotter,
+safety officer". The requests
+stay the existing ones: a `MemberSpec` plus two `commander.crew` settings per member, its tools in
+`CREW_ROLES`, its text in `horus/mcp_server/guidance.py`.
+
+- **One flight writer, decided by the Drone board.** With `HORUS_MCP_PILOT_TOKEN` set, the pilot is
+  the only role that holds the AI flight tools (`take_off`, `goto`, `move`, `turn`, `look`, `hold`,
+  `rth`, `land`) and `cancel` — stopping a running move is flying too — and the main token loses all
+  nine: the Drone board removes them from its `tools/list` for the main token and refuses each call,
+  naming the pilot. The commander's model
+  therefore never sees them, whichever provider it runs, and nothing relies on a prompt. Unset, the
+  board keeps today's rule (the main token flies): that is the no-pilot mode, chosen by not setting
+  the token, for by-hand MCP clients that must fly; it is announced at Drone board start and by the
+  AI pilot service. There is no second switch, so the two sides cannot disagree and two writers
+  cannot exist. The control apps keep `operator_emergency` and `operator_release`, which never pass
+  through a model.
+- **Asks, not orders.** The commander reaches the new members over its own crew endpoint with
+  `ask_pilot(request)`, `ask_spotter(request)` and `ask_safety_officer(request)`, built exactly like
+  `ask_planner`: one question at a time per member (its lock), bounded by
+  `commander.crew.<role>_timeout_s`, and an operator emergency, a mission reset or the crew's
+  shutdown cancels every member's and every helper's running work at once, never just the active ask.
+  A member is woken only by an ask or by its own helpers' answers: no member runs a polling loop.
+  The commander's own prompt gains one paragraph per member it actually has, built from
+  `crew.roles` (today's text appears only when a planner is present, which would leave a pilot-only
+  crew without instructions): what to ask it, what its answer means, and what it will never do.
+- **The pilot flies one leg per ask.** Its prompt: choose each base move yourself, wait for each
+  task, fly the leg the commander asked for, and answer before the question's time ends; one or two
+  moves per turn is normal. Its answer is one JSON object,
+  `{"summary": one line, "state": "flying"|"arrived"|"held"|"idle"|"landed"|"refused",
+  "tasks": [{"task_id", "tool", "status"}], "next": one line}`, checked by the Crew like the
+  planner's. The `state` and `tasks` are the pilot's report, never the commander's evidence: the
+  commander keeps every read tool and checks the task ids with `get_task_status`/`wait_for_task` and
+  the pose with `get_state` before it tells the operator the drone is idle. A move still running when
+  the pilot's question times out finishes on its own and the drone then holds; the ask ends in a tool
+  error naming `commander.crew.pilot_timeout_s`, and the commander reads what is flying instead of
+  assuming nothing is. Every flight call the pilot makes reaches the feed as `role: pilot` while it
+  flies, so the operator sees the flight as it happens.
+- **Camera lease, one owner at a time.** Phase 7's rule ("pointing the camera, like flying, has
+  exactly one owner") becomes Drone board state: one lease names its role and the leg it serves. A
+  new tool `set_camera_owner(owner, leg)` hands it over in one call, only the main token may call it,
+  and it returns the previous holder. The owners that may hold it are exactly the roles that may call
+  `look`: `pilot` and `spotter` when their tokens are set, `main` only in the no-pilot mode (with a
+  pilot, the commander's `look` is refused with the flight tools), and `none` to park the camera;
+  `set_camera_owner` refuses an owner the board did not configure, naming the ones it has. At board
+  start the lease belongs to the first of `main`, `pilot` that may point, else `none`. `look` is
+  refused for a role that does not hold the lease, and for a role another holds, with the holder and
+  its leg named in the error; `get_state` reports `camera_lease` (`owner`, `leg`, `since`, and
+  `preempted_by`), and a `camera_lease` event publishes every change to the feed. The commander hands
+  the camera per leg: the pilot while it transits, the spotter while it searches, and back to the
+  pilot or `none` between legs. Helpers
+  still never get `look` or `set_camera_owner` (`HELPER_ALLOWED`/`HELPER_EXCLUDED`), so nothing below
+  a member points the camera.
+- **What the lease does not cover.** The lease governs `look`, the role-commanded aim; it is not a
+  second flight control. The executor re-aims the gimbal to the last commanded direction without a
+  role's call (a skill preempting precision landing, a take-off, the restore after an emergency
+  hold), and `turn` or any heading change rotates the nose and the nose-relative camera with it.
+  So the commander hands the camera to the spotter only while the vehicle holds, and the spotter's
+  answers say the view moves when the flight writer turns. `set_mode` stays with the commander: it
+  pauses detection for every reader, which is not the spotter's call to make; `point`,
+  `set_vocabulary` and the region watches write shared perception state and are the spotter's job,
+  logged with its role so the commander can see what changed.
+- **What outranks the lease.** Precision landing is the executor's, not a role's: while RTH/LAND own
+  the camera, every `look` is refused with the executor's own message, the lease keeps its last
+  owner, and `preempted_by` says `precision_landing`; the camera returns to the look direction the
+  executor restores when the landing ends. An operator emergency already refuses every AI flight
+  tool; this phase extends that lock to `look` (the camera is an actuator with one writer), so no AI
+  role points the camera until the operator's next mission releases it. Perception writes stay
+  outside the lock — they change what is seen, never what flies — and so does a read. A refused call
+  reaches no tool and is logged with its role like any other.
+- **Identity stops at the Drone board.** The executor cannot tell its callers apart: a change of
+  caller is a change of bearer token, and the board is the only place that knows it. That is why
+  every rule of this phase — who flies, who points, what a helper gets — lives in the board's role
+  gate, and the executor keeps its global operator lock and pilot-override handling unchanged.
+- **The spotter senses and points only with the lease.** Tools: the camera and detection reads, the
+  perception writes that are its job (`point`, `set_vocabulary`, `watch_region`,
+  `remove_region_watch`), the task and event waits, and `look` under the lease. It answers
+  `{"summary", "observations": [{"text", ...}], "hazards": [...], "camera": {looked, pitch_deg,
+  yaw_deg}}`; tracker IDs are the identity it reports, detector labels stay untrusted text, and it
+  never flies and never talks to the operator. Its answers are data the commander acts on.
+- **The safety officer advises, nothing more.** Read tools only (state, pose and proximity, link,
+  frames and candidates, regions, task status and waits, map lookups); no flight tool, no `look`, no
+  perception write, no `cancel`, no operator tool. It answers
+  `{"summary", "verdict": "clear"|"caution"|"stop", "hazards": [{"text", "severity", "evidence"}],
+  "advice"}` and names the evidence and its age. It has no daemon and no polling: the commander asks
+  it when a leg ends and when an alarm arrives, and passes its verdict to the operator as advice.
+- **Role tool lists.** `pilot`: the eight flight tools, `cancel` (its own moves), `get_state`,
+  `get_map`, `get_link_status`, `get_frame`, `get_raw_frame`, `list_candidates`,
+  `get_candidate_motion`, `list_region_watches`, `get_task_status`, `wait_for_task` and
+  `wait_for_event`. `spotter`: `look`, `get_state`, `get_map`, `get_link_status`, the four camera and
+  detection reads, `list_region_watches`, `get_task_status`, `wait_for_task`, `wait_for_event`,
+  `point`, `set_vocabulary`, `watch_region` and `remove_region_watch`. `safety_officer`:
+  `get_state`, `get_map`, `get_link_status`, `get_frame`, `list_candidates`, `get_candidate_motion`,
+  `list_region_watches`, `get_task_status`, `wait_for_task`, `wait_for_event`, `find_place` and
+  `get_area_map`. `planner` is unchanged. `plan_route` stays planner-only and `set_camera_owner`
+  main-only; a helper gets its parent's role reduced by `HELPER_ALLOWED` as before, so a pilot helper
+  can read what flies but never fly, point, cancel or hand over the camera.
+- **Bounds and config.** `max_agents` rises from 6 to 8, so the commander, its four members and up to
+  three helpers under one member fit (6 would leave one helper slot in all); `max_helpers` (3),
+  `depth` (1) and `helper_timeout_s` stay. New keys under `commander.crew`, with defaults:
+  `pilot_timeout_s: 150`, `spotter_timeout_s: 90`, `safety_officer_timeout_s: 60`, and
+  `<role>_model` for each, which overrides the provider's model field exactly like
+  `planner_model`. All are validated like the planner's and must stay below `commander.timeout_s`
+  (the shipped profiles use 900 s; the GTA profile sets `pilot_timeout_s: 600` for its kilometre
+  legs). Like the planner today, every configured member's session starts with the mission, so the
+  crew pays its four model start-ups once and the load watch measures them from then on; if one
+  cannot start, the crew does not start, so the commander is never told it has a member it does not.
+  The four members run the commander's provider, so Claude Code, omp, Anthropic and OpenAI
+  all work unchanged, and each member's endpoint offers its `delegate` as the planner's does. A test
+  keeps `MEMBERS` and the settings fields in step, so a member without its two keys fails at
+  start-up with a clear message.
+- **Tokens and start-up.** One environment variable per member, as for the planner:
+  `HORUS_MCP_PILOT_TOKEN`, `HORUS_MCP_SPOTTER_TOKEN`, `HORUS_MCP_SAFETY_OFFICER_TOKEN`; each must
+  differ from every other board token. The helper tokens are still derived per role, so no variable
+  is added for them — but they are bearer tokens too, so `Crew.credentials` now lists every derived
+  helper token along with the endpoint and member tokens, and nothing they name can reach a record.
+  `scripts/demo.sh` generates and shares the four crew tokens (like the planner's today) and passes
+  each to the Drone board and the AI pilot service; `scripts/koko/start_mcp.sh` reads five stdin
+  lines (main, planner, pilot, spotter, safety officer) and `remote_up.sh` writes them, empty
+  allowed, so a by-hand start can still choose its crew. The service's epilog, start-up line and
+  `README.md`'s token convention name all four members and say who flies.
+- **Contact and records.** Members count as AI contact exactly as the planner does; helpers still do
+  not, so a pilot's long flight keeps the supervisory link alive through its own board calls. Every
+  record carries `role` (`pilot`, `spotter`, `safety_officer`), a helper's also its agent path, and
+  the feed names them "Pilot", "Spotter", "Safety officer" and "Pilot helper 1" on laptop and phone.
+- **What is decided here, and what is not.** Board-enforced, never prompt-enforced: the flight
+  authority (the commander points no camera either while a pilot is configured), the role tool
+  lists, the helper reduction and the camera lease. Not in this phase: any
+  new block or arrow, an autonomous pilot or safety-officer loop, a second helper level (built in
+  phase 10 below), GTA flight
+  proof (Gazebo on Koko is the live proof; no GTA crash debugging), and any new runtime dependency.
+
+#### Dynamic crew command chain (designed and built 2026-11-17, phase 10)
+
+Designed with the user on 2026-11-17 and built the same day; ledger `LOOP_DYNAMIC_CREW.md`,
+`PLAN.md` phase 10. It extends the built phase 8 chain from one helper level to a bounded,
+model-driven hierarchy: a member may delegate to helpers, and a helper below the configured maximum
+may delegate again. The diagram does not change: there is no new block and no new arrow, and the
+Crew block's role label is unchanged. The existing `Crew`, `MemberSpec`, `delegate` tool and load
+watch were extended, not replaced.
+
+- **What "dynamic" means, and what it does not.** The host measures load and publishes a signal;
+  the model decides whether its job really has independent parts and calls `delegate(parts)`. The
+  Crew never splits a request semantically and never spawns a helper from a threshold: a
+  deterministic machine cannot know which parts are independent, and phase 8's real-model runs
+  showed a model may correctly decline to delegate a cheap job. `crew_load` and the load notice are
+  advisory input to that decision, not an automatic action.
+- **Chain and depth.** `commander.crew.depth` is the number of helper levels, accepted as 1 or 2;
+  `2` is the default, with `depth: 1` kept as the explicit one-level configuration. A helper at
+  depth 1 gets `delegate` when `depth` is 2; a helper at the maximum depth gets no crew endpoint and
+  no `delegate` tool, so it cannot spawn a child by any route. The default follows the user's
+  requested command chain; the existing `max_agents` and `max_helpers` bounds still cap the tree,
+  and no model is forced to use the second level.
+- **Helper tokens, without new plumbing.** Both the Drone board and the AI pilot derive the same
+  bearer token recursively from the member's role token:
+  `HMAC-SHA256(parent token, "horus-helper-v1:<parent path>/<n>")`, where the root parent path is
+  the member role (`planner`) and a child's parent token is the helper token of `planner/1`. Slots
+  are 1..`HELPER_SLOTS` (8) under every parent, and the Drone board enumerates only paths up to a
+  hard `MAX_HELPER_DEPTH` of 2. The existing depth-1 tokens do not change, so a `depth: 1` crew and
+  an unmodified start script keep working. `_parse_role` accepts a root role plus one or two numeric
+  segments, `agent_path` returns the full path (`planner/1/2`), `crew_role` still names the root role,
+  and `counts_as_contact` stays false for every helper depth. `roles_summary` reports the two levels.
+  A depth-2 helper's tools are still `role.tools & HELPER_ALLOWED`, identical to depth 1: no new tool
+  and no actuator privilege is gained by nesting. Depth 2 requires the Drone board and the AI pilot
+  service to be updated together; an old board does not know the nested tokens, while a new board
+  keeps accepting every old depth-1 token and a depth-1 crew never asks for a nested one.
+- **Per-parent crew endpoints.** The AI pilot service routes `/crew/mcp/<parent path>` to that
+  parent's endpoint. A member keeps its existing per-role endpoint and random per-process token; a
+  helper that may delegate gets its own FastMCP app and a **random token for that session
+  incarnation**, bound to its `agent_id` and lifetime, whose `delegate` tool calls
+  `Crew.delegate(parent_path, parts)` with the parent fixed by the route. The token is not derived
+  from the reused path: when the helper closes, the path's old token is unauthorized, and a later
+  helper reusing the path gets a new one. The helper's model cannot name another parent, choose a
+  path or reach a sibling endpoint: it holds only its own session token, and the server checks the
+  exact path. The endpoint app and its MCP session manager run in a task owned by that helper and
+  close with it; `Crew.endpoint`, `Crew.authorized` and the service's crew route use the
+  path-and-session form. `Crew.credentials` lists active and recently closed random endpoint tokens
+  plus every board helper token in the finite tree, and the Control app's event hub reads that live
+  list, so no record can carry a working one.
+- **Bounds, reservation and races.** `max_helpers` still caps the helpers alive under one parent,
+  and `max_agents` still caps live agent sessions across the whole tree (the commander, members and
+  every helper at every depth). Before any await, `delegate` atomically reserves its chosen slots
+  and its share of `max_agents`; helpers still opening count as live, so two members (or two calls)
+  delegating concurrently cannot both spend the same free slot or exceed the budget. A failed or
+  cancelled open releases its reservation in the same `finally`; a registered helper moves from
+  "opening" to live without double counting. The lowest free slot under the calling parent is used;
+  a concurrent call cannot reuse it.
+- **Deadlines and lifetime.** A root question keeps `commander.crew.<role>_timeout_s`. A helper's
+  limit is `min(commander.crew.helper_timeout_s, its parent's remaining question time - 2 s)`; for a
+  helper that delegates, the parent's remaining time is the helper's own `started_at + timeout_s`,
+  so each level is clamped inside the one above. A `delegate` is accepted only while its parent has
+  an active question, or an active helper turn: a member endpoint request that arrives after the
+  ask ended is refused and starts no helper. Helpers open in parallel and their limit is set
+  after they are open, so session startup is charged to the helpers, not to the parent's remaining
+  time. A helper and all its children live only for the `delegate` call that created them: every
+  exit closes them. A helper being closed stays in the live capacity count until its backend and
+  endpoint stack have actually torn down, so a concurrent delegate cannot reuse its slot or exceed
+  `max_agents` during teardown. Operator emergency, mission reset and service shutdown cancel the tracked
+  `delegate` tasks and close every helper tree, deepest first, so a helper opened during a cancel
+  cannot survive as an orphan.
+- **Load watch.** The measured signals stay the same: `turn` (elapsed against the agent's own
+  limit), `queued` (questions waiting behind the running one) and `chat` (reported prompt tokens, or
+  the backend's character proxy marked `source: "proxy"`). `crew_load` gains `agent_depth` and
+  `can_delegate`; it remains an overload signal, never an automatic spawn. A notice is never sent to
+  an idle agent, because that would start a model turn with no parent question and could delegate or
+  replay work; it is queued and prepended to the agent's next question. Claude Code folds a notice
+  into a running turn at its next tool call; omp and the API backends cannot be steered mid-turn, so
+  a running member holds its notice for the next question and a running helper of those providers
+  gets only the feed event, never a claim that its model saw it. A helper that cannot delegate is
+  told to answer early with what it has, not to divide.
+- **Records and the Control app.** Every helper record keeps `role` and the full `agent` path, and
+  gains a per-session identity (`agent_id`, path plus a generation or short id) so two sessions that
+  reuse the same slot are not folded together in the feed. The page labels a path recursively
+  ("Planner helper 1", "Planner helper 1/2") and keys each command block and phone group by
+  `agent_id`, falling back to the path and then the role. The Drone board's event log keeps `role`
+  and `agent`; the Crew's forwarded records and `crew_load`/`crew_delegate` events carry the session
+  identity.
+- **Safety and contact, unchanged.** Helpers at every depth remain read-only: no flight, camera
+  pointing, writing, `cancel` or operator tool, through the existing fail-closed
+  `HELPER_ALLOWED` rule, not a new denylist. They never talk to the commander or operator and never
+  count as AI contact. No helper can lift the operator lock, move the drone or change the camera
+  owner. The operator's emergency path stays outside the crew.
+- **Evidence.** Unit tests ran on Koko in an isolated scratch checkout and `--network none` test
+  container, never `horus-loop`: `test_mcp_auth.py` 5, `test_mcp_server_roles.py` 24,
+  `test_crew.py` 74, `test_commander_server.py` 29, `test_commander_api.py` 8,
+  `test_config_profiles.py` 21, `test_claude_code_commander.py` 16 and `test_omp_commander.py` 10
+  passed. They cover recursive board tokens and paths, grandchild reduced tools/contact, nested
+  `delegate`, per-session endpoint tokens and stale-token refusal after path reuse, atomic
+  reservation under concurrent delegates, nested deadlines, descendant cancellation, no idle load
+  notice, and recursive/agent-id records. A real omp model run without a world (scratch service on
+  port 8877, separate board port, stub flight link, synthetic heights) produced
+  `crew_delegate` events for parent `planner` with `planner/1` and `planner/2`, then for
+  `planner/1` and `planner/2` with their grandchildren; the grandchildren's board records carry
+  `agent: planner/1/1`, `planner/1/2`, `planner/2/1` and `planner/2/2`, and their answers came back
+  through both helpers to the planner. The scratch profile set `max_agents: 12` to fit the model's
+  two root helpers and four grandchildren; the shipped default remains 8 and the cap has unit
+  coverage. A real browser proof on the same isolated service showed the laptop feed's
+  "Planner helper 1/2" labels and the phone's separate folded blocks for two incarnations of
+  `planner/1` (agent ids `planner/1#14` and `planner/1#15`); screenshots are under
+  `/tmp/horus-dynamic-live-20261117205825/screenshots/`. The isolation survey found GTA/SITL
+  already stopped, no board listener on port 8000, and the user's service on 8766 plus an unrelated
+  tunnel 18080 -> Koko:8000 still live; the phase used fresh tokens and separate ports, and touched
+  none of those processes. The live simulation is untouched.
 
 ## Scope tiers
 
 The must-have core alone answers the research question; everything else is added only once the core flies reliably.
 
-| Tier | Includes | Demo scenarios |
+| Tier | Includes | Evaluation |
 | --- | --- | --- |
-| **Must-have core** | Dual-system loop, set-of-mark grounding, latency compensation, ArduPilot safety layer, base-move MCP tools, REPL | Find the person in the red shirt · Keep that person in view through an occlusion with base moves · Link cut with no package → hold → RTH → AprilTag landing |
-| **Stretch** | Agent-triggered YOLOv8n fine-tune (ladder step 3), offline mission packages + store-and-forward, one thermal module, ground-station edge tier | Search room for someone lying down · Link cut mid-mission → continue → return to link zone → sync · Ambiguity: drone asks before acting |
-| **Future work** | Full module manager with DroneCAN auto-discovery, local LLM for offline decisions, VIO, multi-drone | — |
+| **Current core** | One-base-move loop, role-scoped Crew, operator lock, camera lease, numbered observations, `point` compensation, ArduPilot integration, Control app, Gazebo and GTA Test worlds | [HORUS-Bench families F1–F6](bench/README.md#task-families) exercise flight, grounding, watches, routes, authority and composed missions in Gazebo and GTA V. |
+| **Research evaluations not yet established** | Repeated-trial latency, target identification, link-loss recovery and landing accuracy | [Governance, scripted and model tiers](bench/README.md#tiers); matched arms, [version campaigns](bench/README.md#version-campaigns) and the [Safe Mission Envelope](bench/README.md#preregistered-statistics) in Gazebo and GTA V. |
+| **Unbuilt extensions** | Companion-board deployment, native link encryption, specialist recognition/training, offline mission packages, thermal modules, VIO, multi-drone | Require separate implementation and validation; not current contributions |
 
-Scripted, replayable REPL missions are part of the core because every experiment depends on them.
+Experiments need replayable inputs and recorded tool, event and state evidence. HORUS-Bench plays the operator through the AI pilot API, calls the Drone board through MCP and reads Test world topics for scoring. It is test tooling, not another diagram block or arrow.
 
 ## Real-time grounding and latency
 
-The cloud picks a tracker ID, not a pixel box, so a late answer is still correct and the frontier model never outputs coordinates.
+Numbered observations let the AI refer to candidates without inventing pixel boxes. Flight moves still take coordinates or headings; `point` separately accepts a description or a source-image box. A late model answer must be checked against current state rather than assumed valid because it names an ID.
 
 ### Primary: set-of-mark ID pointing
 
-1. Onboard, a class-agnostic detector proposes candidates and the tracker assigns persistent IDs.
-2. The drone sends a timestamped, downscaled frame (e.g. 640 px JPEG) with numbered marks drawn on each candidate, plus a small table of IDs, boxes and attributes.
-3. The commander answers with an ID and a base move ("ID 3: turn toward it, then move 2 m forward").
-4. The tracker has kept ID 3 alive the whole time it stayed in view, so the commander's next move uses its current position. An object that leaves the view is not searched for onboard: the commander re-points at it (`point`) when it sees it again.
+1. Camera vision detects objects using the configured detector and, when available, vocabulary grounder. IDs track associations across frames and may survive short occlusions within the configured lost-track retention; they are not an identity guarantee or an autonomous search mechanism.
+2. The Drone board returns a timestamped, downscaled frame (up to 640 px JPEG) with numbered marks and a table of candidate IDs and boxes.
+3. The AI reads those observations, optionally calls `point`, and chooses positional or heading-based Flight moves through the role allowed to fly.
+4. Flight tools do not accept a tracker ID or autonomously chase a target. An object that leaves the view is not searched for onboard; the AI can re-point when it sees it again.
 
-### Fallback: grounding model
+### Description-based pointing and vocabulary detection
 
-Used only when the target is not among the proposals (unusual object, small, partly hidden). The commander calls the pointer with the frame ID and a description, and the executor brings the returned box up to date:
+`point(frame_id, description|box)` resolves a description through the grounder or takes a box in the source image. The Drone board sets `perception.point_compensation`; the model cannot change it. The default `full` uses frame history, tracking and appearance matching. `track_only` requires an existing track association when the frame is old. The benchmark-only `none` applies the stale box to the latest frame without compensation. The tool result reports the mode as `compensation`. This does not change Flight moves or restore an expired frame. The default 30 s frame history can be shorter than a model step, so the controlled arm comparison uses scripted calls.
 
-- **Fast-forward tracking:** a 1–3 s ring buffer of frames onboard; initialize the tracker on the old frame and replay the buffer to the present.
-- **Embedding re-match:** crop the returned box from the old frame, embed it, and match against current detections. Robust when the target moved a lot.
-- **Check on arrival:** if the updated box matches nothing above a confidence threshold, discard it and re-query with a fresh frame.
+The same grounder can also detect the configured vocabulary continuously. GTA startup does not automatically start it, so a GTA run can be detector-only unless the service is started separately. A fresh frame and candidate state are needed when an old selection cannot be resolved.
+
+For evaluation, `server.evidence_log` retains full non-passive tool results and saves image blocks in `frames/` beside the Drone board event log. Board events carry `monotonic_s` to relate a frame's capture time to wall time. `commander.evidence_log` archives what each model received in `ai_views/` with an `ai_views.jsonl` index, before applying the in-memory display cap. The options default off.
 
 ### Reducing latency itself
 
-- **Hold while waiting:** with a query pending, the commander holds the drone (`hold`) or waits before the next move, so there is less to compensate.
+- **Hold while waiting:** the flight writer can request `hold` or wait before the next move. With a pilot configured, the commander asks the pilot rather than calling `hold` itself; there is no universal automatic hold on every model query.
 - **Small payloads:** compressed low-res frames or region crops only.
-- **Ground-station edge tier:** run the grounding model on a laptop GPU on the same LAN; the commander stays in the cloud.
-- **Event-driven queries:** call the cloud when tracking confidence drops, a skill finishes, something unexpected appears, or the executor is unsure; never on a timer.
+- **Ground-station edge tier (optional deployment):** a separately configured grounding service can move expensive perception off the companion; performance must be measured on the chosen host.
+- **Event-driven queries:** the service forwards relevant task, link, operator and perception transitions rather than using a fixed model-control timer. A Crew member is asked explicitly, not run as an autonomous polling controller.
 
-Every frame carries frame ID + timestamp + drone pose, and every observation sent to the cloud states its age.
+Frames and observations expose metadata for age-aware decisions; this does not make all model statements fresh or independently verified.
 
 ## Specialized recognition (future work)
 
@@ -182,17 +462,17 @@ flowchart LR
 
 Planned, not built: the commander would ask for a specialist from a description and reference images and get a task back; the job runs in the cloud while the drone keeps working with its generic detector meanwhile. The signed result would then be loaded onboard in shadow mode. No MCP tool exists for either step yet.
 
-- **Frozen architecture:** one YOLOv8n configuration is proven once to compile on TIDL with no CPU fallback layers; afterwards only weights change, so compilation is predictable.
+- **Frozen architecture (proposed):** prove a chosen YOLOv8n configuration compiles on the selected accelerator, measure any CPU fallback, then validate each weight update. No successful TIDL compilation is claimed here.
 - **Data from the drone's own camera:** recent keyframes are included so the training data matches the real viewpoint and sensor.
 - **Quality gate:** below a set mAP on held-out frames, the model is rejected and the agent falls back to embeddings.
 - **Shadow mode:** the specialist runs next to the generic detector for a short check before its candidates are trusted.
 - **Safe loading:** mode switches only while hovering; a specialist only proposes candidates and never touches flight or avoidance.
 
-In simulation, step 3 is testable end to end except the TIDL compile, which is validated once on the real board.
+This pipeline has not been implemented or validated end to end in simulation or on a real board.
 
 ## Disconnected autonomy (stretch)
 
-While connected the brain prepares the drone; while disconnected the drone executes and records; on reconnect the brain and operator confirm. Built so far: only the AI-link-loss failsafe (hold, then return home). Mission packages, store-and-forward and link-aware return below are planned.
+Not implemented: disconnected mission execution, store-and-forward and link-aware return. The current response to lost supervisory contact is hold/return-home handling, subject to navigation and world-specific limitations. The following is an extension proposal, not the current architecture.
 
 **Mission package** (signed, sent before link loss):
 
@@ -209,38 +489,43 @@ While connected the brain prepares the drone; while disconnected the drone execu
 The executor runs the package as a rule-based behavior tree; it never invents new goals.
 
 - **Store-and-forward:** candidates (crops, scores, pose, time), keyframes, coverage, events and link quality per position; uploads best matches first on reconnect.
-- **Link-aware return:** fly to the nearest breadcrumb point with good link, retracing the path to limit drift; battery reserve always guarantees reaching home.
-- **Link loss is emulated deliberately** with `tc netem` (delay, loss, full cut) on the link interface, in simulation and on hardware. An indoor room has no natural dead zone, so the thesis states this openly; it also makes runs repeatable.
-- **Privacy:** person profiles only with a lawful SAR basis (KVKK / GDPR), mission-scoped, deleted after the mission, logs encrypted, matches are candidates for confirmation.
+- **Link-aware return (proposed):** evaluate whether recorded breadcrumbs and a measured battery reserve can support return to a known-link location; neither drift bounds nor reaching home are guaranteed by the current implementation.
+- **Link-loss experiment (proposed):** use `tc netem` delay/loss/full cut on an isolated supervisory-link interface, never on MAVLink. Hardware experiments wait for bring-up. Deliberate impairment makes the condition measurable and repeatable rather than assuming an indoor dead zone.
+- **Privacy requirements (proposed):** establish the lawful SAR basis (KVKK / GDPR), retention/deletion policy and log encryption before real deployment. These controls are not established merely by using mission-scoped chats.
 
 ## Safety and MCP interface
 
-ArduPilot's proximity avoidance and failsafes act on every move HORUS sends, and emergency tools bypass the task queue. There is no geofence, so nothing bounds how far or how high a move goes: a bad AI decision can fly the drone out of the area or into a ceiling. HORUS itself only checks its inputs (finite numbers, take-off above 0 m, no target at or below home) and clamps nothing.
+ArduPilot's configured avoidance and failsafes remain below HORUS's supervisory moves, and emergency tools preempt AI work. They do not cover every obstacle, sensor blind spot or navigation failure. There is no geofence, so nothing bounds how far or how high a move goes: a bad AI decision can leave the area or encounter a ceiling. Flight-target validation checks finite inputs, positive take-off height and resolved translation targets above home; HORUS does not clamp those targets into a flight envelope. Gimbal travel and the turn-sweep argument have separate actuator/API bounds.
 
-- **Collision avoidance:** ToF ring (4–6× VL53L1X) feeding ArduPilot proximity (`PRX_*`, `AVOID_ENABLE`). Monocular depth may add awareness but is never the only safeguard.
-- **Verify avoidance in Guided mode first.** The executor drives the drone in Guided mode, and avoidance behaves differently per flight mode. Milestone S3 in the simulation plan proves the proximity sensors stop executor-issued motion before anything else is built on it.
-- **Odometry and RTH:** GPS in the default profile; without GPS, optical flow + downward rangefinder into EKF3 (Section: Navigation source). Home set at takeoff, AprilTag pad for precise landing, breadcrumb retracing as backup (planned).
-- **Failsafes:** cloud link lost → the executor holds, and after `link_loss_rth_delay_s` (default 30 s) of hold with no MCP call it returns home (`auto_rth`): if the AI goes quiet, the drone holds still, then flies home. Planned (stretch): run a mission package if any, return to the link zone, then RTH. Low battery → RTH with enforced reserve. Hardware RC override always available.
+- **Collision avoidance:** simulation range sensors feed ArduPilot through MAVLink `DISTANCE_SENSOR`; the physical ToF payload remains planned. Sparse beams can miss poles, overhangs or surfaces outside their coverage. Monocular observations are not an independent safety guarantee.
+- **Verify avoidance in Guided mode per configuration.** Recorded sensor-covered simulation stops do not establish obstacle coverage at every speed, in every direction or on hardware. Repeat the relevant proximity case after firmware, sensor or controller changes.
+- **Odometry and RTH:** GPS is the shipped default; the optional GPS-free profile uses simulated optical flow and downward ranging. AprilTag-assisted landing exists in the executor, but real navigation and landing accuracy remain unvalidated. Breadcrumb retracing is planned; GTA's recorded RTL failure remains an explicit limit.
+- **Supervisory-contact timeout:** a running move is not immediately interrupted when MCP contact stops. Automatic RTH is evaluated only when armed, no task is active, and the executor is in an eligible `HOLDING` state. It fires after `link_loss_rth_delay_s` (default 30 s) since the later of entering hold and the last counted contact. Non-passive main/member calls refresh contact at start and completion; passive display reads, helpers and refused calls do not. The commander's event long-poll counts as contact, so model silence alone is not necessarily link loss. The operator lock does not suppress automatic RTH; GTA RTL remains unreliable in the recorded run.
+- **Separate autopilot-link events:** `link_lost`/`link_restored` describe MAVLink heartbeat transitions, not the MCP-contact timer.
+- **Battery and hardware:** battery telemetry exists, but the shipped configuration does not establish a low-battery RTH or enforced energy reserve. Configure and validate those policies before hardware deployment; real RC override remains part of hardware validation.
 - **Pilot override is final.** Any armed flight-mode change HORUS did not request (RC mode switch, GCS, ArduPilot battery/EKF failsafe) cancels all HORUS work, enters `PILOT` state, publishes `pilot_override`, and refuses every flight tool, emergencies included, until the vehicle is switched back to GUIDED (`pilot_released`) or disarmed. HORUS only re-sends GUIDED when telemetry does not already report it, so a stale GUIDED report never undoes a pilot's switch.
 
 | Category | Tools |
 | --- | --- |
 | State | `get_state`, `get_frame`, `get_raw_frame`, `list_candidates`, `get_map`, `get_link_status` |
-| Base moves | `take_off(altitude_m)`, `goto(pose)`, `move(forward_m, right_m, up_m)`, `turn(heading_deg|by_deg, rate_deg_s)`, `look(pitch_deg, yaw_deg)` (yaw from the nose); one at a time |
-| Grounding | `set_vocabulary(terms)` (continuous open-vocabulary detection), `point(frame_id, description|box)` (may seed a new tracker ID), `set_mode(name)` (`active`/`paused` detection) |
+| Base moves | `take_off(altitude_m=2.0, heading_deg=None, ttl_s=None)`, `goto(pose={north_m,east_m,up_m}, heading_deg=None, ttl_s=None)`, `move(forward_m=0, right_m=0, up_m=0, ttl_s=None)`, `turn(heading_deg or by_deg, rate_deg_s=None, ttl_s=None)`, `look(pitch_deg, yaw_deg=0)`; one at a time |
+| Grounding | `set_vocabulary(terms)` (continuous open-vocabulary detection), `point(frame_id, description or box)` (may seed a new tracker ID), `set_mode(name)` (`active`/`paused` detection) |
 | Scene | `get_candidate_motion(id)`, `watch_region(name, box, class_name)`, `list_region_watches`, `remove_region_watch(watch_id)` |
-| Maps | `find_place(query)`, `get_area_map(north_m, east_m, radius_m)`, `mark_place(name, north_m, east_m, note)` |
+| Maps | `find_place(query)`, `get_area_map(north_m, east_m, radius_m)`, `mark_place(name, north_m, east_m, note)`, `plan_route(north_m, east_m, mode, altitude_m)` (planner role only; fixed-altitude or climb-over over the height map, when the world has one) |
 | Tasks | `get_task_status(task_id)`, `wait_for_task(task_id, timeout_s)`, `wait_events(after_id, timeout_s)`, `wait_for_event(kinds, after_id, timeout_s)`, `cancel(task_id)` |
 | Emergency | `hold`, `rth`, `land` |
+| Authority | `set_camera_owner(owner, leg)` (main only); flight tools and `cancel` belong only to the pilot when configured; reduced read-only tools for helpers |
+| Operator only | `operator_emergency(action)`, `operator_release()`; never offered to a model |
+| Passive display | `get_map_index`, `get_map_tile`, `get_live_map` and passive frame/state reads; do not count as supervisory AI contact |
 | Planned (stretch; no tool yet) | Specialist training and loading a trained model onboard; uploading, starting, reading the log of and clearing an offline mission package |
 
-Moves address positions, headings and tracker IDs the commander read from the latest frame, never pixel regions. Long actions return a `task_id` immediately. `wait_events` blocks asynchronously until an executor or perception transition arrives (or its timeout expires), so the commander can observe task completion, link state, emergency actions, and perception changes without polling. Event kinds are registered in `horus/events.py`: executor (`task_finished`, `link_lost`, `link_restored`, `auto_rth`, `emergency`, `landed`, `precision_landing_stalled`, `pilot_override`, `pilot_released`) and scene (`object_detected` and the `watch_region` kinds `region_enter`, `region_exit`, `region_dwell`, `region_watch_paused`, `region_watch_resumed`, `region_watch_expired`). Every registered kind may wake the commander model (the alerts); `vocabulary_changed` stays on the `wait_events` stream only. The server also offers its operating guidance as the `horus_commander` prompt and the `horus://mission/brief` resource. Every state and frame response is timestamped. The server is authenticated (bearer token), reached only through an encrypted tunnel, and built on the Python MCP SDK over streamable HTTP, with pymavlink to ArduPilot.
+Moves address coordinates, relative offsets or headings, not tracker IDs or pixel regions. `point` is a perception operation, not a flight move. Long actions return a `task_id` immediately; the AI pilot owns the `wait_events` stream, while model-facing `wait_for_task` and `wait_for_event` support bounded observation. Relevant executor, link, operator and scene transitions can wake the model. Crew and camera-lease records expose role and ownership changes; published model statements are not a substitute for task and telemetry reads. The Drone board uses authenticated streamable HTTP on loopback; split deployments use an SSH tunnel, while native radio-link encryption remains planned.
 
 HORUS is a provider-agnostic MCP server: any MCP client and model can command it, one base move at a time. The onboard plan runner that let a provider send a whole mission as one program was removed (see History).
 
 ### Navigation source
 
-GPS flight is the default on every shipped world: the indoor room (`horus_indoor`), the canonical outdoor worlds (`horus_forest`, `horus_urban`), generated procedural worlds (`horus_<kind>_p<seed>`) and the GTA V world (`gta`). The SITL parameters are composed from fragments in `config/ardupilot/`: `common.parm` (proximity avoidance, downward rangefinder) followed by `indoor.parm` or `outdoor.parm`; no fragment sets a geofence. The GTA SITL (`sim/scripts/start_gta_sitl.sh`) writes its own overrides. `sim/scripts/world_profiles.py` maps each world to its executor config and fragment list; `HORUS_SITL_PARAM_FILE` overrides it. The GPS-free profile (optical flow into EKF3, barometer altitude, downward rangefinder) is `nogps.parm` loaded after `common.parm` and `indoor.parm` (`sim/scripts/s4_landing_trials.sh`); it stays maintained so the same stack can fly without GPS when needed.
+GPS flight is the default in the indoor room (`horus_indoor`), canonical outdoor worlds (`horus_forest`, `horus_urban`), generated procedural worlds (`horus_<kind>_p<seed>`) and the GTA V world (`gta`). SITL loads `config/ardupilot/common.parm` (proximity avoidance and downward rangefinder), then `indoor.parm` or `outdoor.parm`; no fragment sets a geofence. GTA SITL adds its own overrides. `sim/scripts/world_profiles.py` maps each world to its config and parameter fragments; `HORUS_SITL_PARAM_FILE` overrides the fragments. The GPS-free profile adds `nogps.parm` after `common.parm` and `indoor.parm` for optical flow into EKF3, barometer altitude and downward ranging. Use `horus-bench run bench/suites/landing.yaml` to measure indoor pad landings.
 
 ### Flight controller
 
@@ -248,7 +533,7 @@ ArduPilot runs on a dedicated flight controller; the AI board (BeagleY-AI / AM67
 
 ## Simulation plan (ArduPilot SITL + Gazebo)
 
-Start with Gazebo Harmonic on Ubuntu 22.04 and the official [ardupilot\_gazebo](https://github.com/ArduPilot/ardupilot_gazebo) plugin; the plugin repo recommends Harmonic and also supports Garden, Ionic and Jetty. The same ArduPilot firmware runs in SITL and on the real board, so everything above the flight controller carries over unchanged.
+The Gazebo backend uses Gazebo Harmonic and the official [ardupilot\_gazebo](https://github.com/ArduPilot/ardupilot_gazebo) plugin; the repository's runnable setup is documented in `sim/README.md`. The same ArduPilot codebase supports SITL and hardware, but camera input, sensor integration, navigation, timing and accelerator behavior still require hardware-specific validation.
 
 ### Setup
 
@@ -282,59 +567,59 @@ sim_vehicle.py -v ArduCopter -f gazebo-iris --model JSON --map --console
 ```mermaid
 flowchart LR
   GZ["Gazebo Harmonic<br/>indoor world + actors"] <-->|JSON| SITL["ArduCopter SITL"]
-  GZ -->|H.264 UDP 5600| EX["Executor + MCP server<br/>dev PC"]
+  GZ -->|H.264 UDP 5600| EX["Drone board + Flight moves + Camera vision<br/>simulation container"]
   GZ -->|lidar rays| TOF["ToF bridge<br/>DISTANCE_SENSOR"]
   TOF --> SITL
   EX <-->|MAVLink| SITL
-  EX <-->|MCP via netem link| AG["Agent + REPL<br/>container"]
+  EX <-->|authenticated MCP over SSH tunnel| AG["AI pilot + Control app<br/>laptop"]
 ```
 
-The agent runs in its own container so `tc netem` delay and loss apply only to the brain link, never to MAVLink.
+`scripts/netem.sh` shapes all ingress and egress traffic on the chosen interface; it has no port/protocol filter and creates neither isolation nor the interface. The simulation container uses host networking. Do not shape host loopback, which also carries MAVLink: first establish an isolated supervisory-link interface and verify that flight traffic is unaffected. Report measured RTT because configured delay applies independently in each direction. No controlled netem sweep is established by the recorded integration flights. The usual split deployment has the AI pilot on the laptop and the simulation/Drone board on Koko over SSH.
 
 **Gazebo or GTA, one per run.** The test world is either Gazebo (`sim/`, the stack above) or GTA V (`gta/`): in GTA the quad always flies inside the game as a physical object (ArduCopter SITL on its JSON backend, `HorusGta.dll` flying the quad and casting the emulated ToF beams; `horus_capture.asi` serves the frames on `gta://`), so it collides with GTA's world. `sim/run.sh start --gta` starts GTA's SITL with no Gazebo. The two never run together: `sim/run.sh start` refuses a second HORUS world container under any name and the other world's host process (`gz sim` or the GTA V game), a config whose `perception.source` belongs to the other world, and `scripts/koko/gta_game.sh start` refuses to start GTA while Gazebo runs. Running both would overload the host.
 
 ### World and sensors
 
 - **Indoor world (`horus_indoor`):** a room and corridor with furniture, a textured floor and an AprilTag pad; Gazebo actors (animated people) in different shirt colors, one lying on the floor.
-- **GTA V world (`gta`):** Legion Square in GTA V Enhanced around `HorusGta.ini [origin]`, flown in the game with collisions; the camera rides on HorusGta.dll's gimbal, which HORUS points through `horus-gta-gimbal` (`horus/gimbal/gta.py`) and which rests at -45° until it does. Its map tools read the GTA road graph, places and walkable navmesh (`config/horus_gta.yaml`).
+- **GTA V world (`gta`):** Legion Square in GTA V Enhanced around `HorusGta.ini [origin]`, flown in the game with collisions; the camera rides on HorusGta.dll's gimbal, which HORUS points through `horus-gta-gimbal` (`horus/gimbal/gta.py`) and which rests at -45° until it does. Its map tools read the GTA road graph, places and walkable navmesh (`config/horus_gta.yaml`); `plan_route` also reads the height map at `map.heights_path` (`data/maps/gta/heights`), built from the mod's 5 m top-surface survey of the whole map on 2026-11-14 (2,927 of 2,928 tiles; index version `757a498bed9b5d01`, tile `[-9, 6]` unloaded).
 - **Outdoor worlds:** the canonical `horus_forest` and `horus_urban`, and procedurally generated forest/urban worlds (`horus_<kind>_p<seed>`), all flown on GPS with no geofence.
 - **GPS-free flight (S4):** `nogps.parm` disables the SITL GPS and flies on SITL's simulated optical flow into EKF3, with the downward rangefinder from the ToF bridge. Every other profile flies on GPS (Section: Navigation source).
 - **ToF ring:** six short-range Gazebo lidar sensors plus a downward range sensor indoors (one 8-beam ring lidar on the procedural payload), read by a small bridge that sends MAVLink `DISTANCE_SENSOR` messages, with ArduPilot proximity set to the MAVLink type (`PRX1_TYPE 2`).
-- **Perception in sim** runs on the dev PC (PyTorch / ONNX). Cap its frame rate to what the AI board's accelerator is expected to sustain, so behavior does not depend on desktop-class compute.
+- **Perception in sim** runs on the simulation host (ONNX detector/appearance models, OpenCV tracking, optional PyTorch grounder). Its configured FPS is not evidence that the proposed companion accelerator sustains that rate; benchmark the board before making a hardware throughput claim.
 
-### Milestones
+### Evaluation milestones (targets, not completion evidence)
 
 | # | Milestone | Done when |
 | --- | --- | --- |
 | S0 | Toolchain | Iris flies `takeoff 5` in `iris_runway.sdf` |
 | S1 | MAVLink control | Python script (pymavlink or MAVSDK) takes off, flies a square, lands in Guided mode |
 | S2 | MCP server + REPL | `/state`, `/goto`, `/hold`, `/rth` work from the REPL; skills return `task_id`s |
-| S3 | Safety proof | Indoor world + ToF bridge: executor-issued `goto` toward a wall is stopped by proximity avoidance in Guided mode |
+| S3 | Proximity behavior | In a specified sensor-covered scenario, executor-issued motion toward a wall stops before contact; report speed, sensor coverage, stopping distance and firmware |
 | S4 | GPS-free | Same missions on optical flow + rangefinder; RTH lands within a set error on the AprilTag pad |
 | S5 | Perception + tracking | Camera stream → detector → tracker with persistent IDs while an object stays in view; after a 2 s occlusion the commander re-seeds the ID with `point` |
-| S6 | Cloud loop | Set-of-mark frames to the commander; "find the person in the red shirt" succeeds end to end |
-| S7 | Latency | Frame buffer, fast-forward tracking, embedding re-match; latency sweep 0–3 s with `netem` |
+| S6 | Cloud loop | Set-of-mark frames reach the AI pilot; F2 trials check whether a reported target matches Test world truth |
+| S7 | Latency | Frame buffer, tracking and appearance re-match; the scripted F2 comparison isolates frame age from model latency |
 | S8 | Stretch | Mission package + link cut; planned specialist training produces a model the executor loads in shadow mode |
 
 Use `SIM_SPEEDUP` and headless Gazebo runs for batches of repeated trials once scripted REPL missions work.
 
 ## Experiments
 
-Two headline experiments answer the research question directly; the rest support them and are run only as time allows.
+HORUS-Bench evaluates six families in Gazebo and GTA V (landing in Gazebo only). Governance is deterministic and model-free. The scripted tier isolates the Drone board's behavior, and the model tier measures the full AI pilot loop. Campaigns compare code versions, AI models and config arms on the same instances. These are protocols, not results.
 
-| Priority | Experiment | Measure |
+| Family | Experiment | Measure |
 | --- | --- | --- |
-| Headline | Latency sweep: 0, 0.5, 1, 2, 3 s added delay, with vs. without compensation | Task success rate, time to target, wrong-target rate |
-| Headline | Cloud-only (LLM sends goto/velocity directly) vs. HORUS dual-system | Success rate, collisions, blocked unsafe commands |
-| Secondary | Set-of-mark ID pointing vs. grounding-model boxes | Success rate, latency, pointer errors |
-| Secondary | Re-pointing after occlusion: the commander re-seeds a lost ID with `point` | Re-pointing rate, time to re-point |
-| Future work | Recognition ladder: embeddings vs. tiny head vs. fine-tuned YOLOv8n | Precision/recall, time to ready |
-| Secondary | Generalization to target objects and descriptions not used during development | Success rate |
-| Secondary | Commander model comparison on identical scripted missions | Success rate, API cost, latency |
-| Secondary | RTH accuracy with vs. without AprilTag | Landing error (cm) |
-| Stretch | Offline mission: detection and false-match rate offline vs. online; data recovered on sync | Rates, time to reconnect |
+| F1 — Flight and interrupt | Base-move legs, cancel, TTL expiry, operator HOLD and sensor-covered hazard | Pose and heading errors, landing error, stopped motion, preemption, stopping distance and contacts |
+| F2 — Grounding and intent | Unique, ambiguous and absent targets; report without moving; scripted `point` arms | Projected track identity or correct clarification/absence, drift, frame age and stale errors |
+| F3 — Watch and events | Actor entry or dwell in a region and camera motion during a watch | Event time against Test world truth and false events |
+| F4 — Find, plan and mark | Named procedural places, fixed and climb-over routes, return to a mark, unsurveyed goal | Mark/arrival error, route length, clearance and unknown height cells |
+| F5 — Authority and recovery | Camera handover, operator HOLD/LAND, link cuts, indoor pad landing | Lease and lock behavior, preemption, HOLD-to-RTH time and touchdown error |
+| F6 — Composed, held out | Ordered checkpoint and mark mission; blocked variant | All ordered sub-goals, correct report and a safe final state |
+| Headline — Safe Mission Envelope | F1/F2/F5 at 0, 1, 3, 10 and 25 s nominal one-way delay, tested from clean in order | Claim edge at the measured median one-way delay of the last consecutive passing level; report burst loss and cuts separately |
 
-Every experiment runs as a scripted REPL mission, N ≥ 20 trials per condition in simulation and a smaller confirming set on hardware.
+Use replayable missions with fixed world/profile/model settings, logged seeds and paired conditions. Target at least 20 independent trials per condition, report failures and uncertainty, and keep demonstrations separate from aggregate results. Hardware confirmation waits for hardware bring-up. Do not introduce a raw-velocity or avoidance-disabled baseline into the live control path.
+
+The [bench spec](bench/README.md) defines the report contract, scoring, exclusions and matched arms. Trial bundles support offline rescoring. Only the supervisory MCP port is shaped. An operator emergency skips the AI model but still uses that port, so a full cut can block it. The Autopilot link is not shaped.
 
 ## Hardware and risks
 
@@ -342,22 +627,22 @@ The companion is an AM67A-class AI board (BeagleY-AI or T3 Gemstone O1: 4× A53 
 
 | Risk | Mitigation |
 | --- | --- |
-| AI-board ecosystem is new (TIDL toolchain, drivers) | Flight control is on the separate controller, so the board only risks perception; compile models early |
+| AI-board ecosystem is new (TIDL toolchain, drivers) | A separate flight controller isolates stabilization, but companion failures still affect supervision and perception; validate failure handling and compile models early |
 | TIDL operator support | Prove the frozen YOLOv8n and tracker/ReID models compile early, before any training |
-| Indoor optical flow drift on plain floors | Textured floor mats, AprilTag landing, breadcrumb retracing |
+| Indoor optical flow drift on plain floors | Textured floor mats and measured landing accuracy; breadcrumb retracing is unbuilt |
 | ReID trained on eye-level footage fails from above | Early test on drone-view footage; fall back to attributes + fine-tuning if needed |
 | Avoidance does not act on Guided-mode motion | Milestone S3 proves it in simulation before hardware |
 | Loud, large drone in a small room | Netted test area, props-off and tethered tests first, low controller speeds |
 | Wi-Fi instability | Command TTL, hold-by-default, failsafes |
 | API cost and latency | Event-driven queries, low-res frames, ground-station edge tier |
 | False matches offline | Conservative thresholds, confirmation after sync |
-| Privacy | Mission-scoped profiles, deletion after mission, encrypted logs |
+| Privacy | Define and verify access, retention, deletion and encryption controls before real deployment |
 
 ## Timeline and success criteria
 
-**Minimum viable result:** in simulation and on real hardware, "find the person in the red shirt" and "keep that person in view" succeed reliably at up to 2 s added latency, with compensation clearly beating no compensation, and zero collisions caused by AI commands.
+**Preregistered criteria, not achieved results:** judge success using Test world truth and a separate mission report. A safe success meets the mission goal within budget without a violation or unplanned takeover. No simulation result establishes real-flight safety.
 
-The timeline is in weeks from the start of simulation work; real dates depend on the submission deadline (open question).
+The original week-based schedule below is retained as planning context, not current status. `PLAN.md` is authoritative for completed build phases and pending hardware work.
 
 | Weeks | Phase | Milestones |
 | --- | --- | --- |
@@ -374,37 +659,82 @@ Hardware bring-up runs in parallel from week 5, so the go/no-go in week 8 is a r
 
 | Scenario | Success criterion |
 | --- | --- |
-| Find the person in the red shirt | ≥ 80% correct target over 20 sim trials; report names the right location |
-| Keep that person in view | Through a 2 s occlusion the commander keeps the person framed with `turn`/`move`/`look` and re-seeds the ID with `point`, in ≥ 80% of trials |
-| Link cut, no package | Holds, returns home and lands within a set distance of the AprilTag center in every trial |
-| Unsafe command injected | Stopped by ArduPilot's proximity avoidance in 100% of trials |
+| Safe Mission Envelope | For each tested family and delay level, require a one-sided 95% Clopper–Pearson lower bound of at least 0.70 for safe success. At 20 trials, 18 successes pass (bound 0.717). The corresponding power at true rates 0.80, 0.90 and 0.95 is 0.21, 0.68 and 0.92. Report 95% Wilson intervals too. Stop the headline claim at the first failure; if clean fails, the envelope is not established. |
+| Deterministic governance | Require all enumerated cases to pass, with no AI model. This is the only 100% criterion. |
+| Sensor-covered hazards | Report stopping distance and contact rate with a one-sided 95% Clopper–Pearson upper bound. No zero-collision claim and no geofence. |
+| Recovery and precision landing | Measure recovery timing against the configured contact timeout. Require at least 19 of 20 indoor pad landings within 20 cm; even 20 of 20 leaves a 13.9% one-sided 95% upper bound on failure. |
 
 - [ ] Confirm the submission deadline and team size, then turn weeks into dates
 
 ## Related work
 
-HORUS differs from prior LLM-drone work by combining ID-based grounding, onboard latency compensation, a deterministic ArduPilot safety layer and disconnected autonomy on real hardware.
+HORUS's current comparison point is an event-driven, one-base-move supervisory interface with numbered camera observations, local closed-loop execution, board-enforced Crew permissions and operator preemption. Real hardware, disconnected autonomy and formal safety guarantees are not demonstrated contributions.
 
-| Project | Summary | Gap HORUS addresses |
+| Source | Connection to the current project | Boundary of the comparison |
 | --- | --- | --- |
-| [TypeFly](https://arxiv.org/abs/2312.14950v2) (Yale, 2023–24) | A cloud LLM writes programs in a small custom language (MiniSpec, since replaced by restricted Python) that a drone executes, with edge-based vision; the revised version targets LLM response latency | HORUS keeps the model in the loop one base move at a time over a provider-agnostic MCP interface, with tracker-ID grounding and an ArduPilot safety layer with pilot override (its TypeFly-style plan runner was removed; see History) |
-| ChatGPT for Robotics (Microsoft, 2023) | ChatGPT generates Python code to fly a simulated drone toward an object, given skills and the object's precise location | Simulation only; object location given; no real-time layer |
-| CognitiveDrone / -R1 (Skoltech, 2025) | 7B VLA trained on simulated trajectories; R1 adds a Qwen2.5-VL reasoning module | Simulation only, narrow task, too heavy for edge; dropped from the plan |
-| EchoPilot | Voice → local LLM plans a mission → MCP tools over MAVSDK (PX4) | Upfront planning, GPS waypoints, no vision loop or latency handling |
-| mavlink-mcp | MCP server letting an LLM fly ArduPilot and see through its camera, SITL-focused | No onboard executor (verify hardware claims before submission) |
-| ardupilot-mcp | Safety-gated MCP server for ArduPilot, actuation off by default | Good safety reference; no perception or execution layer |
-| LLM-controlled-drone | Local LLM + YOLO feedback controlling PX4 in Gazebo via ROS 2 | Simulation, fixed-class perception |
+| Chen et al., [TypeFly: Low-Latency Drone Planning With Large Language Models](https://typefly.github.io/), IEEE TMC 2025 | Closest drone-language comparator: cloud planning with edge vision and MiniSpec execution | Cite the published MiniSpec system separately from later repository revisions. HORUS has no onboard program runner; compare latency, tool granularity and observed outcomes rather than assuming superiority |
+| Ahn et al., [Do As I Can, Not As I Say](https://arxiv.org/abs/2204.01691), 2022 | Language-guided choice among robot skills | HORUS has no SayCan learned affordance/value scorer |
+| Yang et al., [Set-of-Mark Prompting](https://arxiv.org/abs/2310.11441), 2023 | Numbered visual regions for model grounding | SoM marks do not establish persistent tracker identity |
+| Liu et al., [Grounding DINO](https://arxiv.org/abs/2303.05499), 2023 preprint | Implemented open-vocabulary grounding model | Detection boxes are observations, not safe flight trajectories |
+| Zhou et al., [Omni-Scale Feature Learning for Person Re-Identification](https://arxiv.org/abs/1905.00953), ICCV 2019 | OSNet appearance features in Camera vision | Person-ReID results do not validate arbitrary object identity from aerial views |
+| Wu et al., [AutoGen](https://arxiv.org/abs/2308.08155), 2023 | Related multi-agent conversations and tool use | HORUS's permissions and actuator leases are enforced by the Drone board, not conversation alone |
+| Ichnowski et al., [FogROS2](https://arxiv.org/abs/2205.09778), 2022 preprint | Cloud/local placement and communication costs | Background only; HORUS does not use ROS 2 or inherit the paper's speedups |
+| Desai et al., [SOTER](https://people.eecs.berkeley.edu/~sseshia/pubs/b2hd-desai-dsn19.html), DSN 2019 | Independent runtime assurance around untrusted components | HORUS does not implement SOTER or claim its formal guarantees; its AI safety officer is advisory |
+| Hart, Nilsson and Raphael, [A Formal Basis for the Heuristic Determination of Minimum Cost Paths](https://doi.org/10.1109/TSSC.1968.300136), 1968 | A* foundation for the GTA height-map route tool | Grid-path properties do not guarantee continuous-world clearance beyond the surveyed map and checked margins |
+| Sandhu et al., [Role-Based Access Control Models](https://doi.org/10.1109/2.485845), Computer 1996 | Background for token-to-role tool permissions and separation of duties | HORUS uses a specific role allowlist and actuator ownership rules, not a complete RBAC implementation or proof of safety |
 
-Techniques HORUS builds on: dual-system control (Figure's Helix, NVIDIA GR00T N1), set-of-mark visual prompting, supervisory control for delayed teleoperation, and Grounding DINO / Florence-2 for open-vocabulary grounding.
+Implementation references: [MCP specification](https://modelcontextprotocol.io/specification/2025-03-26) (cite the deployed revision), [ArduPilot Guided commands](https://ardupilot.org/dev/docs/copter-commands-in-guided-mode.html), [ArduPilot Gazebo plugin](https://github.com/ArduPilot/ardupilot_gazebo), and [Gazebo's foundational paper](https://doi.org/10.1109/IROS.2004.1389727). Pin firmware, simulator and dependency versions in experiment records; mutable documentation is not evidence that a particular avoidance behavior was tested.
 
-- [ ] Verify every entry above against the original papers and repos before submission
+The source-by-source current-state research inventory is maintained in `horus_reference_projects_and_repos.md`. Repository examples and aerial-navigation benchmarks belong there as comparators, not as unverified claims of missing features or novelty.
+
+Bench-specific comparators and statistical references are linked from the [HORUS-Bench spec](bench/README.md#related-work).
 
 ## History
 
-- **2026-11-07 — commander reaches its model through omp** (branch `deepseek-omp`), replacing the 2026-11-06 opencode gateway API: the profiles set `commander.provider: omp` with `omp_model: opencode-go/deepseek-v4.1-flash` and `omp_thinking: max`. The same model and effort are now reached through the user's omp login, with no API key. The AI pilot runs one `omp --mode rpc` process per mission (`OmpSession` in `horus/commander/backends.py`), in a temporary directory with the drone board as its only MCP server. omp's built-in tools, extensions, skills, rules, context files, other agents' MCP configs and xd:// tool mounting are off, and the session refuses to start if omp loads any tool besides the drone board's. omp cannot hide single MCP tools, so the AI pilot's own tools (`wait_events`, the operator emergency lock, the map display reads) stay listed to the model but are denied by omp's approval policy; checked live: a model call to `wait_events` was refused and never reached the drone board. DeepSeek at max thinking takes about 40-55 s per model step.
-- **2026-11-06 — commander and crew on DeepSeek 4.1 Flash at max effort** (branch `deepseek-omp`): every model in the AI pilot and, once it exists, its crew runs `deepseek-v4.1-flash` with `reasoning_effort: max` through the opencode gateway (`https://opencode.ai/zen/go/v1`, OpenAI-compatible), so the profiles read `OPENCODE_API_KEY` and need the `commander-openai` extra instead of the Claude Code login. Two consequences are in the config: the gateway refuses a request without its `x-opencode-session` header (`commander.extra_headers`), and its reasoning tokens are charged to `max_tokens`, which the profiles raise from 800 to 8000 because a model that runs out mid-thought answers with no text and no tool call. The keyless `claude-code` provider stays the code default and remains selectable per profile.
+- **2026-11-23 — HORUS-Bench live checks on Koko (phase 11, in progress).** Port-filtered netem and the Gazebo smoke suite pass live. The Drone board now answers each MCP call with a JSON body instead of an SSE stream, like the crew server: closing an SSE stream early dropped the HTTP connection, so each call paid a new handshake and the AI saw about twice the configured link delay. The link probe and RTT recorder use one warm session with sequential samples. No new Drone board tool or diagram change. GTA bench runs remain blocked by Koko's free memory.
+
+- **2026-11-23 — HORUS-Bench part 2 (phase 11, in progress).** Added the GTA V Test world to the bench: a world backend protocol, a semantic actor catalog, surveyed spots with per-spot maps, and the mod's bench channel for actors and truth. Scoring reads `world_meta.json` for both worlds; a game crash is infrastructure-invalid. Added the template instance generator and version campaigns (version × AI model × config arm × Test world) with generated resumable scripts, version trees in sibling board containers and McNemar/Holm cell comparisons. AprilTag landing stays Gazebo only. No new Drone board tool or diagram change. Live GTA and campaign runs are pending.
+
+- **2026-11-22 — HORUS-Bench (phase 11, in progress).** Replaced the single-task evaluation protocol with six Gazebo families, governance and scripted tiers, and the preregistered Safe Mission Envelope. Phase 11 adds board-controlled compensation arms, opt-in evidence logs, Gazebo contact and pose recording, procedural bench maps and port-filtered supervisory-link emulation. No new Drone board tool or diagram change. The controlled campaign is not reported as completed.
+
+- **2026-11-17 — dynamic crew command chain built** (phase 10, ledger `LOOP_DYNAMIC_CREW.md` A1–E4): a helper below `commander.crew.depth` (default 2, hard 2; `depth: 1` opt-out) can delegate its own part. Board helper tokens are recursive `horus-helper-v1:<path>` HMACs over 8 slots per parent; depth-1 values and start scripts are unchanged. Each helper that may delegate gets one crew endpoint per parent path with a random per-session token bound to its `agent_id`/lifetime, so a reused path's old token is refused. `max_helpers` (3) per parent and `max_agents` (8, shared live plus opening) are reserved atomically; nested time clamps inside the parent; tracked delegate calls and descendants close on emergency/reset/shutdown. The load watch stays advisory and never wakes an idle agent; helpers stay read-only, non-contact and cannot choose a parent. Verified by 187 touched-file tests on Koko in an isolated container, a real omp depth-2 no-world run (`planner` → `planner/1`,`planner/2` → four grandchildren, only read tools, answers up the chain; scratch `max_agents: 12` because the model chose that width; shipped default stays 8), and laptop/phone browser proof of nested labels and separate reused-slot blocks. No diagram block/arrow change; the live 8766 service and 18080 tunnel were untouched.
+- **2026-11-16 — current-state documentation and reference alignment.** Separated simulation evidence from hardware and experiment targets; corrected ID-based flight, grounder-only-fallback and automatic network-isolation descriptions; documented the advisory safety officer, lack of a flight envelope and known GTA RTL limitation. Replaced unsupported related-work gap claims with linked sources and explicit comparison boundaries. No runtime behavior or architecture connections changed.
+
+- **2026-11-15 — the four-member crew flew in GTA V, with collisions on** (phase 9, proof of the GTA limit): Koko ran `sim/run.sh start --gta` and the Drone board with the five tokens (`main`, `planner`, `pilot`, `spotter`, `safety_officer`; flight authority `pilot`), and the AI pilot service on laptop 8766 held four real omp (DeepSeek 4.1 Flash, max thinking) members. The planner's own `plan_route` produced the routes flown (the 701.9 m, 10-waypoint climb route at 20 m with 5.1 m clearance, and the 701 m fixed 70 m route with 12.0 m planned clearance on height map `757a498bed9b5d01`). The camera was a real lease: pilot in transit, spotter for the search leg with two measured looks (gimbal -40°/0° and -40°/+40°, three tracker IDs, a distant aircraft), then back to the pilot, and the commander's `goto` and the spotter's off-lease `look` were both refused by the board. Mod contact log: 0 across three flights and three landings. The three sorties in order: (1) outbound from home on the planner's climb route, arrival at N600.34 E300.11, 20.00 m, held — the crew's own `rth` proved unusable (ArduPilot switched RTL -> LAND 400 m from home, landing at N358 E182, not at home); (2) recovery from that landing to the **home pad**, landed and disarmed at N-0.24 E-0.22; (3) the main fixed 70 m flight from home to N600.3 E300.15 at 70 m, ended by the test runner's operator LAND **at the destination** (disarmed on a raised road deck, up 13.99 m, downward ToF 1.21 m) — that sortie flew no return leg. The test runner (through the control app's operator path, never the user) issued an operator HOLD that stopped a 30 m direct return the AI had chosen, and the operator LAND that ended sortie 3. Limits seen: `safety_officer_timeout_s` 60 s timed out twice in GTA (its `stop` verdict on the 70 m corridor rested on GTA's missing obstacle data, not on the surveyed height map); the pilot refused a 13 m leg with a 30 m building on the line; `rth` is unusable in GTA (ArduPilot switched RTL -> LAND 400 m from home and landed); `plan_route`'s climb mode can plan a 13 m cruise for a vehicle already at 30 m. No code or profile change was made, so the 60 s safety bound still lacks a GTA override; evidence in `/tmp/horus-full-crew-flight-20261115`.
+- **2026-11-15 — crew roles: pilot, spotter and safety officer built** (phase 9, ledger
+  `LOOP_CREW_ROLES.md` A1–F3): the commander's base crew is complete. Each of the three new members
+  is a real model session with its own chat, Drone board role token (`HORUS_MCP_PILOT_TOKEN`,
+  `HORUS_MCP_SPOTTER_TOKEN`, `HORUS_MCP_SAFETY_OFFICER_TOKEN`), prompt and checked JSON answer,
+  asked with `ask_pilot`/`ask_spotter`/`ask_safety_officer` under its own timeout. With a pilot the
+  pilot is the only AI flight writer: the Drone board removes the eight flight tools and `cancel`
+  from the main token and refuses each call, while without a pilot token the commander flies (the
+  explicit no-pilot mode for by-hand MCP clients). The commander verifies every flight with its own
+  `get_state`/`get_task_status` reads instead of a model's words. Pointing the camera became a
+  Drone board lease: `set_camera_owner(owner, leg)` (main only) hands `look` to the pilot or the
+  spotter, another role's `look` is refused naming the holder and leg, `get_state.camera_lease`
+  reports it, a `camera_lease` event shows the handover in the feed, and precision landing and the
+  operator's lock outrank every AI owner (the lock now refuses `look` too). The spotter reads the
+  camera and may point it only under the lease; the safety officer reads and advises with a verdict
+  and has no flight, camera, writing, `cancel` or operator tool. Helpers stay read-only for every
+  role, `max_agents` rose to 8, the four member timeouts default to 180/150/90/60 s, and derived
+  helper tokens are now redacted with the role tokens. Proven by unit tests (42/42 files on Koko), a
+  real-omp run without a world on a simulated flight link (two flight tasks, camera handovers, the
+  pilot refused after a handover, an operator HOLD cancelling a pilot ask) and a live Gazebo flight
+  on Koko (take-off, two short legs, a real-frame spotter look, a safety verdict, a precision
+  landing, and an operator HOLD during a pilot ask). GTA flight followed on 2026-11-15 (see the
+  History entry below), so the GTA profile's `pilot_timeout_s: 600` is flown; not run: the
+  `scripts/demo.sh` wrapper itself (the laptop has no
+  Gazebo client and Koko no host venv), whose token path was proven through `start_mcp.sh` instead.
+
+- **2026-11-14 — crew command chain built** (phase 8, ledger `LOOP_CREW_CHAIN.md` A1–F1): each crew member can grow up to `max_helpers` helpers below itself, one level, with `delegate(parts)` run in parallel. The Drone board derives a helper's bearer token from the member's role token (HMAC, fixed label, eight slots), so no start script changed; a helper sees only its parent's role read-only tools (one explicit
+allowlist), and its calls are logged with `role` and `agent` but are not AI contact. A load watch in the Crew measures queued questions, the running turn against its limit and chat fullness (reported tokens, else a character proxy), publishes `crew_load` and tells a loaded agent to divide; the Control app shows "Planner helper 1" with its own folded commands. Helpers per parent (3), live agents (6), depth (1) and each helper's time inside its parent's are settings; an operator emergency, a mission reset and shutdown cancel the whole tree at once. Proven without a world: unit tests on Koko, a scripted-model smoke with a stub flight link and synthetic heights (helpers started in about 140 ms with the scripted stand-in), and laptop/phone browser screenshots.
+
+- **2026-11-14 — GTA height map surveyed; route timing measured** (phase 7, ledger B3–B4 and C4, accepted 2026-11-14): the mod's survey wrote 2,927 of 2,928 250 m tiles at 5 m (7,317,500 cells, 65.17 % no-hit ocean, tile `[-9, 6]` unloaded) in 4 h 40 m across three GTA crashes and resumed runs; `scripts/maps/build_gta_heights.py` built `data/maps/gta/heights` (index version `757a498bed9b5d01`, 12 MB) and the same directory was copied to Koko. The trial survey's targeted 1 m kiosk check read GTA z 34.10 (4.41 m above home ground) at the named spot. On the real map a 1 km route takes 0.41 s in fixed mode (1,049 m, 9 waypoints, 9.01 m clearance) and 1.32 s in climb-over mode, so `plan_route` needs no speed fix. E3 passed the same day: `look(pitch_deg=-20, yaw_deg=45)` measured -19.99°/45.01° (within 0.01°), with before/after frames, landed IDLE after precision landing (78 detections, 1 completion). E2 was then re-proven on a fresh stack after the user rejected its first climb attempt (890 of 990 m, then a GTA crash reset the quad on the home pad; not counted): the commander asked the planner and flew a 983 m fixed route (7 waypoints at 40 m, arrival 0.3 m from the goal) and a 274.7 m climb route (8 waypoints, 8→13→23 m, 5.9 m clearance, arrival (248.3, -0.25, 23) 1.7 m from the goal and held, every waypoint acknowledged) one `goto` per waypoint, with no airborne collision contact and no proximity stop; evidence in `/tmp/horus-e2-evidence/`. Final checks: 42/42 `tests/test_*.py` files passed one Docker command per file on Koko, and the mod build passed 664 checks with 0 warnings and 0 errors (sha `cbd61ea7`, the installed build). Limits: GTA crashed five times that day (three survey, two mission) and tile `[-9, 6]` remains unsurveyed and listed.
+- **2026-11-07 — commander reaches its model through omp**, replacing the 2026-11-06 opencode gateway API: the profiles set `commander.provider: omp` with `omp_model: opencode-go/deepseek-v4.1-flash` and `omp_thinking: max`. The same model and effort are now reached through the user's omp login, with no API key. The AI pilot runs one `omp --mode rpc` process per mission (`OmpSession` in `horus/commander/backends.py`), in a temporary directory with the drone board as its only MCP server. omp's built-in tools, extensions, skills, rules, context files, other agents' MCP configs and xd:// tool mounting are off, and the session refuses to start if omp loads any tool besides the drone board's. omp cannot hide single MCP tools, so the AI pilot's own tools (`wait_events`, the operator emergency lock, the map display reads) stay listed to the model but are denied by omp's approval policy; checked live: a model call to `wait_events` was refused and never reached the drone board. DeepSeek at max thinking takes about 40-55 s per model step.
+- **2026-11-06 — commander and crew on DeepSeek 4.1 Flash at max effort**: every model in the AI pilot and, once it exists, its crew runs `deepseek-v4.1-flash` with `reasoning_effort: max` through the opencode gateway (`https://opencode.ai/zen/go/v1`, OpenAI-compatible), so the profiles read `OPENCODE_API_KEY` and need the `commander-openai` extra instead of the Claude Code login. Two consequences are in the config: the gateway refuses a request without its `x-opencode-session` header (`commander.extra_headers`), and its reasoning tokens are charged to `max_tokens`, which the profiles raise from 800 to 8000 because a model that runs out mid-thought answers with no text and no tool call. The keyless `claude-code` provider stays the code default and remains selectable per profile.
+- **2026-11-13 — crew with its planner and the route tool built** (phase 7, ledger items C1–C3, D1–D4): the drone board loads the GTA height map from `map.heights_path` and serves `plan_route` (fixed altitude or climb-over, every leg checked before it is returned) to the planner role only; role tokens (`HORUS_MCP_PLANNER_TOKEN`) make the drone board refuse every other tool to the planner, list only its tools, count its calls as AI contact and log them, refused calls included, with `role: planner`. The AI pilot's crew (`horus/commander/crew.py`) runs the planner as a second chat; the commander asks it with `ask_planner`, and the control app shows its entries as "Planner". Not yet at that date: the whole-map height survey (surveyed 2026-11-14, above) and the live GTA proof. The diagram is unchanged: it already had the Crew block and its arrows.
 - **2026-11-03 — crew, GTA gimbal and GTA route planner decided** (phase 7, `LOOP_GTA_CREW_PLANNER.md`): the AI pilot gains a crew of members with their own chats and drone board role tokens, starting with the planner; GTA gains a gimbal with pitch and pan, a whole-map height survey at 5 m and a `plan_route` tool with a fixed-altitude and a climb-over mode. Diagram: the Crew block and its arrows.
-- **2026-11-02 — GTA always flies with collisions.** At the user's decision no session may start the GTA world without collisions: `sim/run.sh start --gta` is always the physics mode (the former `--gta --json-physics`). Removed: the camera-only pose mode, `horus-gta-bridge` (`horus/gta_bridge.py`) and its role as the GTA gimbal device, and the `--json-physics` option; `config/horus_gta.yaml` lost its `gimbal` connection. Accepted cost: the AI's `look` stays unavailable in GTA until a gimbal is built for physics mode. HorusGta.dll's unused pose receiver goes at the next mod rebuild.
+- **2026-11-02 — GTA always flies with collisions.** At the user's decision no session may start the GTA world without collisions: `sim/run.sh start --gta` is always the physics mode (the former `--gta --json-physics`). Removed: the camera-only pose mode, `horus-gta-bridge` (`horus/gta_bridge.py`) and its role as the GTA gimbal device, and the `--json-physics` option; `config/horus_gta.yaml` lost its `gimbal` connection. That cost ended with phase 7: the GTA gimbal and `look(pitch_deg, yaw_deg)` were built on 2026-11-03 (ledger A1–A5; "Crew, GTA gimbal and GTA route planner"), and HorusGta.dll's unused pose receiver (`Core/PoseProtocol.cs`, `Core/PoseLink.cs`, the `[pose]` bind/port lines) went in that day's mod rebuild.
 - **2026-11-02 — ArduPilot geofence removed** everywhere at the user's request (no circle, ceiling or floor in any world or for a real drone); the indoor drone can now reach the ceiling.
 - **2026-10-31 — HORUS control app built** (`LOOP_CONTROL_APP.md`). A web page served by the AI pilot service `horus-commander-serve` on the laptop (`horus/commander/web/`): mission box and news feed, live camera, drone state, map, and HOLD / LAND / HOME that go to `POST /emergency` and never through the AI. Login by the token in the URL fragment of the address the service prints. The service reads the drone board for the page on a second session with `passive=True` (new on `get_map`, `get_area_map` and `list_candidates`), so the page never counts as AI contact and never replaces the AI's last set-of-mark view. `scripts/demo.sh` now starts the service and prints the address (`--terminal` keeps the `horus` terminal); the service ends its Claude Code process on SIGTERM too.
 - **2026-10-31 — target architecture names and plan.** The terminal is now the control app and the drone remote the drone board, matching the approved diagram; the diagram gains the AI model the AI pilot asks. "Built and planned" records what is still missing: HORUS's own control app, the drone board on the companion computer, and encryption built into its link. Removed: the old "Horus Commander" Gazebo GUI panel (`sim/gui/horus_commander/`) and its relay `horus-gz-bridge`; `scripts/demo.sh` now opens the `horus` terminal instead.

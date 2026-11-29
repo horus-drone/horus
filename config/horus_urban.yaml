@@ -16,7 +16,7 @@ perception:
   ring_buffer_s: 30.0
 commander:
   timeout_s: 900.0
-  # Branch `deepseek-omp`: every model in the commander and its crew runs DeepSeek 4.1 Flash at max
+  # Shipped profiles: every model in the commander and its crew runs DeepSeek 4.1 Flash at max
   # thinking through omp (oh-my-pi), using the user's existing omp login and no API key.
   provider: omp
   omp_model: opencode-go/deepseek-v4.1-flash

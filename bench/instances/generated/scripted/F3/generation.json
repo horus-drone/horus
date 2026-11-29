@@ -1,0 +1,25 @@
+{
+  "argv": [
+    "--family",
+    "F3",
+    "--backend",
+    "gazebo",
+    "--split",
+    "calibration",
+    "--count",
+    "1",
+    "--seed-base",
+    "2007",
+    "--tier",
+    "scripted",
+    "--out",
+    "bench/instances/generated/scripted/F3"
+  ],
+  "generator_git_rev": "ccde364b9b93cd12c22697f213bca2503563b9cf",
+  "seeds": {
+    "f3_gazebo_calibration_02007_scripted_watch": 2007
+  },
+  "template_sha256": {
+    "F3": "b406d1a683cde13e147bc2573b4a3506cdb395e84a873fc0f04393854a7711ef"
+  }
+}

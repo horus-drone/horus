@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,16 +20,24 @@ from horus.mcp_server import flight as flight_tools
 from horus.mcp_server import guidance, maps, scene, tasks
 from horus.mcp_server import perception as perception_tools
 from horus.mcp_server.context import ToolContext
+from horus.mcp_server.roles import (
+    ROLE_SCOPE_KEY,
+    create_role_gated_mcp,
+    policy_for,
+    role_tokens,
+    roles_summary,
+)
 
 
 class BearerTokenASGI:
-    """Small ASGI gate that protects the MCP endpoint before request parsing."""
+    """Small ASGI gate that protects the MCP endpoint before request parsing and tells the
+    request's role (``horus.mcp_server.roles``) from its bearer token."""
 
-    def __init__(self, app: Any, token: str):
-        if not token:
-            raise ValueError("MCP bearer token must not be empty")
+    def __init__(self, app: Any, tokens: Mapping[str, str]):
+        if not tokens or not all(tokens.values()):
+            raise ValueError("MCP bearer tokens must not be empty")
         self.app = app
-        self._expected = f"Bearer {token}".encode("utf-8")
+        self._expected = [(role, f"Bearer {token}".encode("utf-8")) for role, token in tokens.items()]
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
@@ -36,7 +45,12 @@ class BearerTokenASGI:
             return
         headers = {key.lower(): value for key, value in scope.get("headers", [])}
         supplied = headers.get(b"authorization", b"")
-        if not hmac.compare_digest(supplied, self._expected):
+        # Every token is compared, in constant time, whichever matches.
+        role = None
+        for name, expected in self._expected:
+            if hmac.compare_digest(supplied, expected):
+                role = name
+        if role is None:
             body = b'{"error":"unauthorized"}'
             await send(
                 {
@@ -51,7 +65,7 @@ class BearerTokenASGI:
             )
             await send({"type": "http.response.body", "body": body})
             return
-        await self.app(scope, receive, send)
+        await self.app({**scope, ROLE_SCOPE_KEY: role}, receive, send)
 
 
 def _write_current_run_pointer(run_dir: Path) -> None:
@@ -76,10 +90,9 @@ def create_mcp(
     image_publisher: Any = None,
     event_bus: EventBus | None = None,
 ) -> Any:
-    """Build the pinned MCP SDK server and register the complete must-have tool set."""
-    from mcp.server.fastmcp import FastMCP
-
-    mcp = FastMCP("HORUS")
+    """Build the pinned MCP SDK server and register the complete must-have tool set; each
+    caller sees and calls only its role's tools (``horus.mcp_server.roles``)."""
+    mcp = create_role_gated_mcp("HORUS")
     ctx = ToolContext(
         mcp,
         config,
@@ -91,19 +104,34 @@ def create_mcp(
         image_publisher=image_publisher,
         event_bus=event_bus or EventBus(),
     )
+    # A call refused for its role reaches no tool, but the event log records it.
+    mcp.on_refused = ctx.log_refused_call
     for module in (guidance, flight_tools, perception_tools, scene, tasks, maps):
         module.register(mcp, ctx)
     return mcp
 
 
 def create_application(mcp: Any, token: str | None = None) -> Any:
-    """Wrap the SDK's MCP streamable HTTP ASGI app with mandatory bearer auth."""
+    """Wrap the SDK's MCP streamable HTTP ASGI app with mandatory bearer auth: the main token, plus
+    each crew role's token and its helper slots, set in the environment
+    (``horus.mcp_server.roles.CREW_ROLES``)."""
 
     credential = token or os.environ.get("HORUS_MCP_TOKEN")
     if not credential:
         raise RuntimeError("HORUS_MCP_TOKEN must be set before starting the MCP server")
+    tokens = role_tokens(credential, os.environ)
+    policy = policy_for(tokens)
+    logging.getLogger(__name__).info("Drone board roles: %s", roles_summary(tokens))
+    logging.getLogger(__name__).info(
+        "Drone board flight authority: %s (%s)",
+        policy.flight_authority,
+        "the commander keeps no flight tool" if policy.flight_authority == "pilot"
+        else "no pilot configured: the main token flies",
+    )
+    # The role gate reads who may fly and point from here (horus.mcp_server.roles).
+    mcp.policy = policy
     app = mcp.streamable_http_app()
-    return BearerTokenASGI(app, credential)
+    return BearerTokenASGI(app, tokens)
 
 
 def main(argv: list[str] | None = None) -> None:

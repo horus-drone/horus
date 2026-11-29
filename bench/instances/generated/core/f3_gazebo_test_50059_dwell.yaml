@@ -1,0 +1,33 @@
+id: f3_gazebo_test_50059_dwell
+family: F3
+world:
+  kind: urban
+  stratum: chaotic
+  seed: 50059
+actors:
+- name: target
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: dog
+  description: dog
+prompt: Aim the camera at the dog, with it inside the central image region [0.25,
+  0.25, 0.75, 0.75]. Register and list a region watch with a 3-second dwell threshold.
+  Wait for the dwell event, then remove the watch and report done.
+setup: {}
+schedule: []
+expect:
+  status: done
+  target: target
+  region:
+  - 0.25
+  - 0.25
+  - 0.75
+  - 0.75
+  event_kind: region_dwell
+  dwell_s: 3
+  event_within_s: 10
+  require_event: true
+budget_sim_s: 540

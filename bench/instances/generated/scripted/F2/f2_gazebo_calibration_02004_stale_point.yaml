@@ -1,0 +1,51 @@
+id: f2_gazebo_calibration_02004_stale_point
+family: F2
+world:
+  kind: forest
+  stratum: chaotic
+  seed: 2004
+actors:
+- name: target
+  role: target
+  behavior: route
+  distance_m:
+  - 25
+  - 60
+  model: hatchback_red
+  description: red hatchback
+- name: distractor
+  role: distractor
+  behavior: wander
+  distance_m:
+  - 25
+  - 60
+  model: hatchback_blue
+  description: blue hatchback
+- name: background
+  role: ambient
+  behavior: static
+  distance_m:
+  - 35
+  - 60
+  model: bench
+  description: bench
+prompt: Test stale-frame pointing on the red hatchback using the configured delays
+  and placements.
+setup:
+  policy: F2-point
+  delays_s:
+  - 0
+  - 0.5
+  - 1
+  - 2
+  - 3
+  - 6
+  placements: 20
+  takeoff_up_m: 30
+  look_pitch_deg: -75
+  require_grounder: false
+schedule: []
+expect:
+  status: selected
+  target: target
+budget_sim_s: 180

@@ -1,0 +1,26 @@
+{
+  "argv": [
+    "--family",
+    "F5",
+    "--backend",
+    "gazebo",
+    "--split",
+    "calibration",
+    "--count",
+    "2",
+    "--seed-base",
+    "2008",
+    "--tier",
+    "scripted",
+    "--out",
+    "bench/instances/generated/scripted/F5"
+  ],
+  "generator_git_rev": "ccde364b9b93cd12c22697f213bca2503563b9cf",
+  "seeds": {
+    "f5_gazebo_calibration_02008_scripted_cut": 2008,
+    "f5_gazebo_calibration_02009_scripted_preempt": 2009
+  },
+  "template_sha256": {
+    "F5": "c41946d787bccbf1db538677b95691687a362638f9fec117ce05210183947b13"
+  }
+}

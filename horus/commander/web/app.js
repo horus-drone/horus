@@ -112,7 +112,36 @@ async function api(path, options = {}) {
 let lastEventId = 0;
 
 function shortTool(name) {
-  return String(name || "").replace(/^mcp__horus__/, "");
+  return String(name || "").replace(/^mcp__(horus|crew)__/, "");
+}
+
+// A crew member's records carry its role ("planner"); the commander's carry none. A helper's
+// also carry its agent path ("planner/1/2"), so the feed can name it "Planner helper 1/2".
+function roleOf(event) {
+  return typeof event.role === "string" ? event.role : "";
+}
+
+function agentOf(event) {
+  return typeof event.agent === "string" ? event.agent : "";
+}
+
+// The key one agent's command block folds under: its per-session identity, else its full path,
+// else its role, else "" (commander). The path alone cannot separate two sessions that reuse a
+// slot, so `agent_id` wins when the service sends it; older records fall back to the path.
+function agentKey(event) {
+  const session = typeof event.agent_id === "string" ? event.agent_id : "";
+  return session || agentOf(event) || roleOf(event);
+}
+
+// The name the feed shows for who wrote an AI entry: "Planner"/"Planner helper 1/2", or "AI".
+function aiName(event) {
+  const role = roleOf(event);
+  if (!role) return "AI";
+  // A role name is a token ("safety_officer"); the feed shows words ("Safety officer").
+  const words = role.replace(/_/g, " ");
+  const name = words.charAt(0).toUpperCase() + words.slice(1);
+  const match = /\/\d+(?:\/\d+)*$/.exec(agentOf(event));
+  return match ? `${name} helper ${match[0].slice(1)}` : name;
 }
 
 function compact(value, limit = 160) {
@@ -149,6 +178,7 @@ function readableResult(summary) {
 function describe(event) {
   const kind = event.kind;
   if (event.source === "mcp-event") {
+    if (kind === "camera_lease") return ["system", "Camera", event.summary || ""];
     const alarm = ["emergency", "auto_rth", "link_lost", "pilot_override"].includes(kind);
     return [alarm ? "drone alarm" : "drone", "Drone", `${kind}: ${event.summary || ""}`];
   }
@@ -165,13 +195,23 @@ function describe(event) {
       return ["alarm", "EMERGENCY", `${String(event.action).toUpperCase()} ${status}${detail}`];
     }
     case "assistant_text":
-      return event.text ? ["ai", "AI", event.text] : null;
+      return event.text ? ["ai", aiName(event), event.text] : null;
     case "final_result":
       return null; // the same text already arrived as assistant_text
     case "tool_use":
-      return ["tool", "AI →", `${shortTool(event.tool)} ${compact(event.args || {})}`];
+      return ["tool", `${aiName(event)} →`, `${shortTool(event.tool)} ${compact(event.args || {})}`];
     case "tool_result":
-      return [event.is_error ? "error" : "tool", "←", readableResult(event.summary || "")];
+      return [event.is_error ? "error" : "tool", roleOf(event) ? `${aiName(event)} ←` : "←", readableResult(event.summary || "")];
+    case "crew_error":
+      return ["error", `${aiName(event)} failed`, event.error];
+    case "crew_load": {
+      const percent = Math.round(Number(event.ratio || 0) * 100);
+      const source = event.source === "proxy" ? " (character proxy)" : "";
+      return ["system", aiName(event), `load ${event.signal}: ${percent}% of ${event.limit}${source}`];
+    }
+    case "crew_delegate":
+      return ["system", aiName(event),
+        `delegated ${event.parts} part(s): ${(event.agents || []).join(", ")}`];
     case "assistant_delta":
     case "thinking":
     case "mcp_init":
@@ -182,7 +222,8 @@ function describe(event) {
       return ["system", "New mission", "ready"];
     default: {
       const problem = event.error ? ` ${event.error}` : "";
-      return [event.error ? "error" : "system", kind || "event", problem.trim()];
+      const who = roleOf(event) ? `${aiName(event)}: ${kind || "event"}` : kind || "event";
+      return [event.error ? "error" : "system", who, problem.trim()];
     }
   }
 }
@@ -195,6 +236,7 @@ function clock(event) {
 function feedEntry(event, [cls, who, text]) {
   const item = document.createElement("li");
   item.className = cls;
+  if (roleOf(event)) item.classList.add("member");
   const time = document.createElement("span");
   time.className = "time";
   time.textContent = clock(event);
@@ -295,16 +337,17 @@ function addToFeed(event) {
 
 // --- Phone feed: one AI turn's tool calls and results fold into one "Show commands" block. ---
 // Any other visible event (or the turn's final result) closes the block; the hidden kinds do
-// not. Trimming at FEED_LIMIT removes whole blocks, since a block is a single feed entry.
-let commandBlock = null; // the open block: { item, label, errors, calls, failed }
-let waitingCommands = []; // command lines still waiting for their result, oldest first
+// not. Trimming at FEED_LIMIT removes whole blocks, since a block is a single feed entry. The
+// commander and each agent session (by its fold key) own their blocks and match their own results.
+const commandBlocks = new Map(); // agent key ("" for the commander) -> its open block
+const waitingCommands = new Map(); // agent key -> its command lines still waiting for a result, oldest first
 const WAITING_LIMIT = 50;
 
 function resetFeed() {
   thumbObserver.disconnect();
   $("feed").replaceChildren();
-  commandBlock = null;
-  waitingCommands = [];
+  commandBlocks.clear();
+  waitingCommands.clear();
   forgetAiViews();
 }
 
@@ -319,22 +362,23 @@ function addToPhoneFeed(event) {
   }
   const described = describe(event);
   if (!described) {
-    if (event.kind === "final_result") commandBlock = null;
+    if (event.kind === "final_result") commandBlocks.delete(agentKey(event));
     return;
   }
-  commandBlock = null;
+  commandBlocks.clear();
   changeFeed((feed) => feed.append(feedEntry(event, described)));
 }
 
 function labelCommandBlock(block) {
   const verb = block.details.open ? "Hide" : "Show";
-  block.label.textContent = `${verb} commands (${block.calls})`;
+  const whose = block.identity ? `${block.name}: ` : "";
+  block.label.textContent = `${whose}${verb} commands (${block.calls})`;
   block.errors.textContent = block.failed ? ` · ${block.failed} failed` : "";
 }
 
 function openCommandBlock(event) {
   const item = document.createElement("li");
-  item.className = "commands";
+  item.className = roleOf(event) ? "commands member" : "commands";
   const details = document.createElement("details");
   const summary = document.createElement("summary");
   const time = document.createElement("span");
@@ -349,10 +393,11 @@ function openCommandBlock(event) {
   list.className = "command-list";
   details.append(summary, list);
   item.append(details);
-  const block = { item, details, label, errors, list, calls: 0, failed: 0 };
+  const key = agentKey(event);
+  const block = { item, details, label, errors, list, calls: 0, failed: 0, identity: key, name: aiName(event) };
   details.addEventListener("toggle", () => labelCommandBlock(block));
   $("feed").append(item);
-  commandBlock = block;
+  commandBlocks.set(key, block);
   return block;
 }
 
@@ -387,8 +432,11 @@ function commandLine(block, event) {
 }
 
 function addCommand(event) {
+  const key = agentKey(event);
+  if (!waitingCommands.has(key)) waitingCommands.set(key, []);
+  const waiting = waitingCommands.get(key);
   if (event.kind === "tool_use") {
-    const block = commandBlock || openCommandBlock(event);
+    const block = commandBlocks.get(key) || openCommandBlock(event);
     const line = commandLine(block, event);
     line.name.textContent = shortTool(event.tool) || "tool";
     line.args.textContent = ` ${compact(event.args || {}, 80)}`;
@@ -396,19 +444,19 @@ function addCommand(event) {
     line.details.append(rawText("Request", `${event.tool || ""} ${JSON.stringify(event.args ?? {}, null, 2)}`));
     block.calls += 1;
     labelCommandBlock(block);
-    waitingCommands.push(line);
-    if (waitingCommands.length > WAITING_LIMIT) waitingCommands.shift();
+    waiting.push(line);
+    if (waiting.length > WAITING_LIMIT) waiting.shift();
     return;
   }
   // tool_result: the backend's tool_use_id when it sends one, else the oldest waiting call.
   const id = event.tool_use_id || null;
-  let index = id ? waitingCommands.findIndex((line) => line.id === id) : -1;
-  if (index < 0 && waitingCommands.length && (!id || !waitingCommands[0].id)) index = 0;
+  let index = id ? waiting.findIndex((line) => line.id === id) : -1;
+  if (index < 0 && waiting.length && (!id || !waiting[0].id)) index = 0;
   let line;
   if (index >= 0) {
-    [line] = waitingCommands.splice(index, 1);
+    [line] = waiting.splice(index, 1);
   } else {
-    line = commandLine(commandBlock || openCommandBlock(event), event);
+    line = commandLine(commandBlocks.get(key) || openCommandBlock(event), event);
     line.name.textContent = "result";
   }
   const failed = Boolean(event.is_error);
@@ -508,7 +556,7 @@ const thumbObserver = new IntersectionObserver((entries) => {
 }, { root: $("feed"), rootMargin: "300px 0px" });
 
 function viewEntry(event) {
-  const item = feedEntry(event, ["view", "AI saw", viewCaption(event)]);
+  const item = feedEntry(event, ["view", `${aiName(event)} saw`, viewCaption(event)]);
   const thumb = document.createElement("button");
   thumb.type = "button";
   thumb.className = "view-thumb";

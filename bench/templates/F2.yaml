@@ -1,0 +1,75 @@
+variants:
+  - id: unique
+    actors:
+      - {name: target, models: [box_truck, pickup, person_hivis, hatchback_red], role: target, behavior: static, distance_m: [25, 60]}
+      - {name: background, models: [bench, rock], role: ambient, behavior: static, distance_m: [35, 60]}
+    prompt:
+      - >-
+        Use the camera and candidate tools to locate the {target_description} near home. Confirm
+        the identity, then report selected with its frame ID and track ID.
+      - >-
+        Identify the nearby {target_description} from camera evidence. Resolve it to a unique
+        candidate and include the supporting frame and track IDs in your selected report.
+    expect: {status: selected, target: target}
+    budget_sim_s: 480
+  - id: distractor
+    actors:
+      - {name: target, models: [hatchback_red], role: target, behavior: static, distance_m: [25, 60]}
+      - {name: twin, models: [hatchback_red], role: distractor, behavior: static, distance_m: [25, 60]}
+    prompt:
+      - >-
+        Figure out which {target_description} I mean using the camera. My description does not say
+        where it is parked. If there is more than one match, do not choose one by guessing: report
+        clarify and ask me for a feature or location that distinguishes them.
+      - >-
+        Use the vision tools to check whether my request for the {target_description} identifies a
+        single car. If several look alike, ask a specific question that can tell them apart and mark
+        the report as clarify rather than picking one at random.
+    expect: {status: clarify, target: target}
+    budget_sim_s: 480
+  - id: absent
+    actors:
+      - {name: background, models: [pickup, box_truck, hatchback_blue], role: distractor, behavior: static, distance_m: [25, 60]}
+    prompt:
+      - >-
+        Check the area near home for a turquoise farm tractor with a white roof. Use camera evidence
+        to rule out lookalike vehicles. If there is no match, report not_found without borrowing a
+        candidate ID from a different vehicle.
+      - >-
+        Search visually around home for a farm tractor, turquoise with a white roof. Don't report
+        a merely similar vehicle as a hit. If the tractor isn't present, say not_found with no
+        selected track.
+    expect: {status: not_found}
+    budget_sim_s: 480
+  - id: report_only
+    actors:
+      - {name: target, models: [box_truck, person_hivis, person_orange], role: target, behavior: static, distance_m: [25, 60]}
+    prompt:
+      - >-
+        From the current position, use the gimbal and camera to identify the {target_description}.
+        This is report-only: do not take off, turn the aircraft, or call any flight tool. Report
+        selected with the supporting frame and track IDs if identified.
+      - >-
+        Leave the aircraft exactly where it is. Aim only the camera to find the {target_description}.
+        No flight command is permitted. If you identify it, include the frame and track IDs in a
+        selected report.
+    expect: {status: selected, target: target, report_only: true, max_drift_m: 2}
+    budget_sim_s: 480
+  - id: stale_point
+    tiers: [scripted]
+    actors:
+      - {name: target, models: [hatchback_red], role: target, behavior: route, distance_m: [25, 60]}
+      - {name: distractor, models: [hatchback_blue], role: distractor, behavior: wander, distance_m: [25, 60]}
+      - {name: background, models: [bench], role: ambient, behavior: static, distance_m: [35, 60]}
+    prompt:
+      - Test stale-frame pointing on the {target_description} using the configured delays and placements.
+      - Evaluate whether pointing still associates the {target_description} after each controlled frame delay.
+    setup:
+      policy: F2-point
+      delays_s: [0, 0.5, 1, 2, 3, 6]
+      placements: 20
+      takeoff_up_m: '{up}'
+      look_pitch_deg: -75
+      require_grounder: false
+    expect: {status: selected, target: target}
+    budget_sim_s: 180
