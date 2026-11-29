@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { horusApi, initToken, saveToken, subscribeEvents } from "./api";
+import { FlightSettingsPanel } from "./components/FlightSettingsPanel";
 import { ManualFlightPanel } from "./components/ManualFlightPanel";
 import { PhoneView } from "./components/PhoneView";
 import { PreflightPanel } from "./components/PreflightPanel";
@@ -45,7 +46,7 @@ import type {
 } from "./types";
 
 type StageTab = "camera" | "3d" | "map" | "aiviews";
-type FlightPanelTab = "mission" | "manual" | "preflight";
+type FlightPanelTab = "mission" | "manual" | "preflight" | "settings";
 type ThemeMode = "system" | "dark" | "light";
 
 const NAV_GROUPS: Array<{
@@ -893,7 +894,7 @@ export function App() {
                   )}
                 </div>
 
-                {/* Right Flight Control Panel: Mission | Manual | Pre-Flight */}
+                {/* Right Flight Control Panel: Mission | Manual | Pre-Flight | Settings */}
                 <div className="flex min-h-[440px] flex-col bg-surface lg:min-h-0 lg:overflow-hidden">
                   <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4">
                     <div className="flex gap-5" role="tablist" aria-label="Flight control panel">
@@ -939,6 +940,20 @@ export function App() {
                       >
                         <span>Pre-Flight</span>
                         {preflightWorstStatus !== "idle" && <StatusDot status={preflightWorstStatus} />}
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={flightPanelTab === "settings"}
+                        onClick={() => setFlightPanelTab("settings")}
+                        className={`inline-flex items-center gap-1.5 border-b-2 py-3 text-[13.5px] font-medium transition-colors cursor-pointer ${
+                          flightPanelTab === "settings"
+                            ? "border-primary text-primary"
+                            : "border-transparent text-secondary hover:text-primary"
+                        }`}
+                      >
+                        <span>Settings</span>
+                        {(linkCut || linkDelayMs > 0) && <StatusDot status={linkCut ? "danger" : "warn"} />}
                       </button>
                     </div>
 
@@ -1065,6 +1080,14 @@ export function App() {
                       items={preflight}
                       loading={loadingPreflight}
                       onRefresh={() => void loadPreflight(true)}
+                    />
+                  )}
+
+                  {flightPanelTab === "settings" && (
+                    <FlightSettingsPanel
+                      token={token}
+                      studioStatus={studioStatus}
+                      onUpdated={refreshStudio}
                     />
                   )}
                 </div>

@@ -1,5 +1,5 @@
 export type NavId = "flight" | "worlds" | "settings" | "system";
-export type SettingsTab = "general" | "ai" | "flight" | "phone";
+export type SettingsTab = "general" | "ai" | "phone";
 
 export interface Pose {
   north_m: number;
