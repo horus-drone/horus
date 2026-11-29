@@ -313,11 +313,86 @@ export function SettingsView({
         </Section>
       </div>
 
-      {/* 2. AI & VISION */}
+      {/* 2. AI & MCP */}
       <div id="settings-ai" className="scroll-mt-20 flex flex-col gap-8">
+        <div className="grid gap-3 rounded-[12px] border border-border bg-surface p-4 sm:grid-cols-2">
+          <div className="flex flex-col gap-1 rounded-[8px] border border-border bg-canvas p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13.5px] font-semibold text-primary">Option A · External MCP Harness</span>
+              <StatusBadge tone="ok" className="!py-0.5 !text-[11px]">No API key needed</StatusBadge>
+            </div>
+            <p className="text-[12.5px] text-secondary">
+              Connect Antigravity, Claude Code, Codex, or OMP/Pi directly to the Drone board. Endpoint &amp; bearer token persist across restarts.
+            </p>
+          </div>
+          <div className="flex flex-col gap-1 rounded-[8px] border border-border bg-canvas p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[13.5px] font-semibold text-primary">Option B · Built-in AI Pilot</span>
+              <StatusBadge tone={view?.ai_status.configured ? "ok" : "neutral"} className="!py-0.5 !text-[11px]">
+                {view?.ai_status.configured ? `${view.ai_status.provider} ready` : "Optional"}
+              </StatusBadge>
+            </div>
+            <p className="text-[12.5px] text-secondary">
+              Only needed if you want to chat with the AI pilot inside Flight Deck&apos;s Mission tab.
+            </p>
+          </div>
+        </div>
+
         <Section
-          title="Built-in AI Pilot"
-          description="Powers the Mission composer in Flight Deck. API keys are saved write-only in chmod 0600 storage and never echoed back."
+          title="Connect External Agents (MCP)"
+          description={
+            mcpConfigs
+              ? `Persistent Drone board endpoint: ${mcpConfigs.mcp_url} (${hasLiveMcpSession ? "session running" : "idle · token ready"}). Add once to your harness.`
+              : "Loading MCP configurations…"
+          }
+          action={
+            <label
+              className="inline-flex cursor-pointer items-center gap-2 text-[13.5px] text-secondary hover:text-primary"
+              title="Embed the persistent bearer token directly into copyable snippets"
+            >
+              <input
+                type="checkbox"
+                checked={includeMcpToken}
+                onChange={() => setIncludeMcpToken((v) => !v)}
+              />
+              <KeyRound size={14} />
+              <span>Include bearer token</span>
+            </label>
+          }
+        >
+          <div className="flex flex-col gap-4">
+            {(mcpConfigs?.clients || []).map((c) => (
+              <div key={c.id} className="flex flex-col gap-3 rounded-[10px] border border-border bg-surface p-5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-[15px] font-semibold text-primary">{c.name}</h3>
+                    <p className="mt-0.5 text-[13px] text-secondary">{c.description}</p>
+                  </div>
+                  <div className="flex gap-1.5">
+                    <Button size="sm" onClick={() => copyText(c.id, c.snippet)}>
+                      {copiedId === c.id ? <Check size={13} /> : <Copy size={13} />}
+                      {copiedId === c.id ? "Copied" : "Config"}
+                    </Button>
+                    <Button size="sm" onClick={() => copyText(`${c.id}-cli`, c.cli)}>
+                      {copiedId === `${c.id}-cli` ? <Check size={13} /> : <Copy size={13} />}
+                      {copiedId === `${c.id}-cli` ? "Copied" : "CLI"}
+                    </Button>
+                  </div>
+                </div>
+                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] leading-relaxed text-primary">
+                  {c.snippet}
+                </pre>
+                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] text-secondary">
+                  {c.cli}
+                </pre>
+              </div>
+            ))}
+          </div>
+        </Section>
+
+        <Section
+          title="Built-in AI Pilot (Optional)"
+          description="Only needed for Flight Deck's built-in Mission chat. Skip this if you control the drone via MCP. API keys are saved write-only (0600)."
           action={
             <StatusBadge tone={view?.ai_status.configured ? "ok" : "neutral"}>
               {view?.ai_status.configured ? `${view.ai_status.provider} ready` : "Not configured"}
@@ -483,64 +558,6 @@ export function SettingsView({
         </Section>
 
         <GrounderSection token={token} grounderCap={grounderCap} onSaved={onUpdated} />
-
-        <Section
-          title="Connect External Agents (MCP)"
-          description={
-            mcpConfigs
-              ? `Let external agents like Claude Code, Codex, or Pi/OMP control the drone directly. Endpoint: ${mcpConfigs.mcp_url} (${hasLiveMcpSession ? "live session active" : "start a session to generate a live bearer token"}).`
-              : "Loading MCP configurations…"
-          }
-          action={
-            <label
-              className={`inline-flex items-center gap-2 text-[13.5px] ${
-                hasLiveMcpSession ? "cursor-pointer text-secondary" : "cursor-not-allowed text-muted opacity-70"
-              }`}
-              title={hasLiveMcpSession ? "Embed the running session bearer token in snippets" : "Start a flight session first to generate an active bearer token"}
-            >
-              <input
-                type="checkbox"
-                disabled={!hasLiveMcpSession}
-                checked={hasLiveMcpSession && includeMcpToken}
-                onChange={() => setIncludeMcpToken((v) => !v)}
-              />
-              <KeyRound size={14} />
-              <span>
-                Include active bearer token
-                {!hasLiveMcpSession ? " (start a session first)" : ""}
-              </span>
-            </label>
-          }
-        >
-          <div className="flex flex-col gap-4">
-            {(mcpConfigs?.clients || []).map((c) => (
-              <div key={c.id} className="flex flex-col gap-3 rounded-[10px] border border-border bg-surface p-5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div>
-                    <h3 className="text-[15px] font-semibold text-primary">{c.name}</h3>
-                    <p className="mt-0.5 text-[13px] text-secondary">{c.description}</p>
-                  </div>
-                  <div className="flex gap-1.5">
-                    <Button size="sm" onClick={() => copyText(c.id, c.snippet)}>
-                      {copiedId === c.id ? <Check size={13} /> : <Copy size={13} />}
-                      {copiedId === c.id ? "Copied" : "Config"}
-                    </Button>
-                    <Button size="sm" onClick={() => copyText(`${c.id}-cli`, c.cli)}>
-                      {copiedId === `${c.id}-cli` ? <Check size={13} /> : <Copy size={13} />}
-                      {copiedId === `${c.id}-cli` ? "Copied" : "CLI"}
-                    </Button>
-                  </div>
-                </div>
-                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] leading-relaxed text-primary">
-                  {c.snippet}
-                </pre>
-                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] text-secondary">
-                  {c.cli}
-                </pre>
-              </div>
-            ))}
-          </div>
-        </Section>
       </div>
 
       {/* 3. PHONE APP */}
