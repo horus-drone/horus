@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import secrets
-import shutil
 from typing import Any, Mapping
 
-from horus.world.sitl import wait_for_tcp_port
 from horus.worlds.base import (
     WorldAdapter,
     WorldCapabilities,
     WorldContext,
     WorldEndpoints,
+    launch_sim_container,
     run_external_stop_command,
 )
 
@@ -57,31 +55,21 @@ class GazeboAdapter(WorldAdapter):
         if action != "launch":
             raise ValueError(f"unsupported external sim action {action!r}")
 
-        run_sh = ctx.cwd / "sim" / "run.sh"
-        if not run_sh.is_file():
-            raise RuntimeError("sim/run.sh not found; run HORUS from the repo checkout or use Attach mode.")
-        if shutil.which("docker") is None:
-            raise RuntimeError("Docker CLI not found on PATH; cannot launch local Gazebo container.")
-
-        argv = ["bash", str(run_sh), "start"]
+        run_args: list[str] = []
         if params.get("gui"):
-            argv.append("--gui")
+            run_args.append("--gui")
         if params.get("procedural"):
-            argv.append("--procedural")
+            run_args.append("--procedural")
             if params.get("kind") in {"forest", "urban"}:
-                argv.extend(["--kind", str(params["kind"])])
+                run_args.extend(["--kind", str(params["kind"])])
             if params.get("seed") is not None:
-                argv.extend(["--seed", str(int(params["seed"]))])
+                run_args.extend(["--seed", str(int(params["seed"]))])
         elif params.get("world"):
-            argv.append(str(params["world"]))
+            run_args.append(str(params["world"]))
 
-        ctx.run_dir.mkdir(parents=True, exist_ok=True)
         mcp_token = str(params.get("mcp_token") or os.environ.get("HORUS_MCP_TOKEN") or secrets.token_urlsafe(24))
-        env = {**os.environ, "HORUS_MCP_TOKEN": mcp_token}
-        self._stop_cmd = ["bash", str(run_sh), "stop"]
-        ctx.procs.spawn("gazebo_sim", argv, cwd=str(ctx.cwd), env=env, log_path=str(ctx.run_dir / "gazebo.log"))
-        if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 60.0):
-            raise RuntimeError("Gazebo Drone board did not open tcp:127.0.0.1:8000 within 60s (check gazebo.log)")
+        self._stop_cmd = ["bash", str(ctx.cwd / "sim" / "run.sh"), "stop"]
+        self._stop_cmd = await launch_sim_container(ctx, run_args, mcp_token, camera_stream=True)
 
         self._endpoints = WorldEndpoints(
             mcp_url="http://127.0.0.1:8000/mcp",

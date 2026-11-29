@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
-import shutil
 import sys
 from typing import Any, Mapping
 
@@ -17,6 +16,7 @@ from horus.worlds.base import (
     WorldContext,
     WorldEndpoints,
     child_log_env,
+    launch_sim_container,
     run_external_stop_command,
 )
 
@@ -135,20 +135,10 @@ class GtaAdapter(WorldAdapter):
             if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 30.0):
                 raise RuntimeError("GTA Drone board did not open tcp:127.0.0.1:8000")
         else:
-            run_sh = ctx.cwd / "sim" / "run.sh"
-            if not run_sh.is_file() or shutil.which("docker") is None:
-                raise RuntimeError("Linux GTA launch requires Docker + sim/run.sh (or use Attach mode).")
-            env = {**os.environ, "HORUS_MCP_TOKEN": mcp_token}
-            self._stop_cmd = ["bash", str(run_sh), "stop"]
-            ctx.procs.spawn(
-                "gta_sim",
-                ["bash", str(run_sh), "start", "--gta"],
-                cwd=str(ctx.cwd),
-                env=env,
-                log_path=str(ctx.run_dir / "gta.log"),
-            )
-            if not await asyncio.to_thread(wait_for_tcp_port, "127.0.0.1", 8000, 60.0):
-                raise RuntimeError("GTA Drone board did not open tcp:127.0.0.1:8000 within 60s")
+            # Linux: GTA runs on the host and horus-sim holds SITL and the bridges;
+            # the camera comes from HorusGta.dll, so there is no Gazebo stream to enable.
+            self._stop_cmd = ["bash", str(ctx.cwd / "sim" / "run.sh"), "stop"]
+            self._stop_cmd = await launch_sim_container(ctx, ["--gta"], mcp_token, camera_stream=False)
 
         self._endpoints = WorldEndpoints(
             mcp_url="http://127.0.0.1:8000/mcp",

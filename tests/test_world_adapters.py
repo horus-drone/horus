@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 import sys
 from typing import Any, Mapping
@@ -249,3 +250,86 @@ def test_gazebo_and_gta_adapters_attach_and_health(tmp_path: Path, monkeypatch) 
         asyncio.run(run())
     finally:
         procs.close()
+
+
+def test_gazebo_and_gta_container_launch_starts_board_via_env_and_stops_cleanly(tmp_path: Path, monkeypatch) -> None:
+    if sys.platform == "win32":
+        pytest.skip("POSIX bash container launch test")
+
+    sim_dir = tmp_path / "sim"
+    scripts_dir = sim_dir / "scripts"
+    bin_dir = tmp_path / "bin"
+    scripts_dir.mkdir(parents=True)
+    bin_dir.mkdir(parents=True)
+
+    calls_log = tmp_path / "calls.log"
+    run_sh = sim_dir / "run.sh"
+    run_sh.write_text(
+        f"#!/usr/bin/env bash\necho \"run.sh:$*\" >> '{calls_log}'\n",
+        encoding="utf-8",
+    )
+    run_sh.chmod(0o755)
+
+    cam_sh = scripts_dir / "enable_camera_stream.sh"
+    cam_sh.write_text(
+        f"#!/usr/bin/env bash\necho \"cam:$*\" >> '{calls_log}'\n",
+        encoding="utf-8",
+    )
+    cam_sh.chmod(0o755)
+
+    docker_bin = bin_dir / "docker"
+    docker_bin.write_text(
+        f"#!/usr/bin/env bash\necho \"docker:$*:TOKEN=${{HORUS_MCP_TOKEN:-}}\" >> '{calls_log}'\nsleep 5\n",
+        encoding="utf-8",
+    )
+    docker_bin.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("HORUS_SIM_CONTAINER_NAME", "custom-sim")
+    monkeypatch.setattr(
+        "horus.worlds.base.wait_for_process_port",
+        lambda proc, host, port, timeout_s, log_path, label: None,
+    )
+
+    ctx, procs = _make_ctx(tmp_path)
+
+    async def run() -> None:
+        gz = GazeboAdapter()
+        ep = await gz.start(
+            ctx,
+            {"action": "launch", "world": "horus_indoor.sdf", "mcp_token": "secret-gz-tok"},
+        )
+        assert ep.mcp_url == "http://127.0.0.1:8000/mcp"
+        assert ep.mcp_token == "secret-gz-tok"
+        await asyncio.sleep(0.1)
+        await gz.stop(ctx)
+
+        gta = GtaAdapter()
+        ep_gta = await gta.start(
+            ctx,
+            {"action": "launch", "mcp_token": "secret-gta-tok"},
+        )
+        assert ep_gta.mcp_url == "http://127.0.0.1:8000/mcp"
+        assert ep_gta.mcp_token == "secret-gta-tok"
+        await asyncio.sleep(0.1)
+        await gta.stop(ctx)
+
+    try:
+        asyncio.run(run())
+    finally:
+        procs.close()
+
+    lines = calls_log.read_text(encoding="utf-8").splitlines()
+    assert "run.sh:start horus_indoor.sdf" in lines
+    assert "run.sh:start --gta" in lines
+    assert lines.count("run.sh:stop") == 2
+    assert any("cam:custom-sim" == line for line in lines)
+    assert sum(1 for line in lines if line.startswith("cam:")) == 1
+
+    docker_lines = [line for line in lines if line.startswith("docker:")]
+    assert len(docker_lines) == 2
+    assert "PYTHONPATH=/horus" in docker_lines[0]
+    assert "custom-sim /opt/horus-venv/bin/horus-mcp" in docker_lines[0]
+    assert docker_lines[0].endswith(":TOKEN=secret-gz-tok")
+    assert "secret-gz-tok" not in docker_lines[0].split(":TOKEN=")[0]
+    assert docker_lines[1].endswith(":TOKEN=secret-gta-tok")
