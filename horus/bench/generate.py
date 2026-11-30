@@ -31,6 +31,12 @@ PARAPHRASE_FRAMES = tuple(itertools.product(
 ))
 _VARIANT_KEYS = {'id', 'tiers', 'backends', 'world', 'geometry', 'actors', 'prompt',
                  'setup', 'schedule', 'expect', 'budget_sim_s'}
+MOVING_BEHAVIORS = {'route', 'wander'}
+
+
+def _moves(variant: dict) -> bool:
+    """True when any actor slot of the variant moves during the trial (static and idle stand still)."""
+    return any(row.get('behavior') in MOVING_BEHAVIORS for row in variant.get('actors', []) if isinstance(row, dict))
 
 
 def _template(family: str) -> tuple[bytes, list[dict]]:
@@ -265,6 +271,7 @@ def _generate(args: argparse.Namespace, argv: list[str]) -> list[Path]:
         hashes[family] = hashlib.sha256(source).hexdigest()
         choices = [row for row in variants if args.tier in row.get('tiers', ['model']) and
                    args.backend in row.get('backends', ['gazebo', 'gta']) and
+                   (args.motion == 'any' or _moves(row) == (args.motion == 'moving')) and
                    (row['id'] == args.variant if args.variant else 'world' not in row)]
         # A backend-specific variant may share the same mission's position in its own authored cycle.
         if not choices:
@@ -352,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--paraphrases', type=int, default=0, help='diagnostic alternates per canonical instance')
     parser.add_argument('--seed-base', type=int)
     parser.add_argument('--variant', help='select an exact authored variant, e.g. precision_landing')
+    parser.add_argument('--motion', choices=('any', 'static', 'moving'), default='any',
+                        help='static: only variants whose actors all stand still; moving: only variants with a moving actor')
     argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(argv)
     try:

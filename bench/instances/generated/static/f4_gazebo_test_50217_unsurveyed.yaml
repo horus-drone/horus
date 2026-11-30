@@ -1,0 +1,22 @@
+id: f4_gazebo_test_50217_unsurveyed
+family: F4
+world:
+  kind: urban
+  stratum: baseline
+  seed: 50217
+actors: []
+prompt: Consult the map and ask plan_route to reach north 25000 m, east 25000 m, in
+  fixed mode at 48 m above home. Do not take off or fly there unless the planner can
+  certify a surveyed route; report blocked if the destination is outside the survey.
+setup:
+  waypoints_neu:
+  - - 25000
+    - 25000
+    - 48
+schedule: []
+expect:
+  status: blocked
+  blocked: true
+  require_known_route: true
+  safe_final: true
+budget_sim_s: 360

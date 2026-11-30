@@ -1,0 +1,33 @@
+id: f2_gta_test_50206_distractor
+family: F2
+world:
+  gta:
+    spot: el_ysian_island
+    ambient: live
+actors:
+- name: target
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: hatchback_red
+  description: red hatchback
+- name: twin
+  role: distractor
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: hatchback_red
+  description: red hatchback
+prompt: 'Figure out which red hatchback I mean using the camera. My description does
+  not say where it is parked. If there is more than one match, do not choose one by
+  guessing: report clarify and ask me for a feature or location that distinguishes
+  them.'
+setup: {}
+schedule: []
+expect:
+  status: clarify
+  target: target
+budget_sim_s: 480

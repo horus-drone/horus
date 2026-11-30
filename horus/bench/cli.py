@@ -54,6 +54,14 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_scorecard(args: argparse.Namespace) -> int:
+    from .scorecard import write_scorecard
+
+    for path in write_scorecard(Path(args.run_dir), Path(args.out) if args.out else None):
+        print(path)
+    return 0
+
+
 def _cmd_link_probe(args: argparse.Namespace) -> int:
     from . import link
 
@@ -132,6 +140,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("campaign_dir", metavar="CAMPAIGN_DIR", help="Campaign directory containing scored trials.")
     p_rep.add_argument("--out", default=None, help="Optional output path (defaults to CAMPAIGN_DIR/report.html).")
     p_rep.set_defaults(func=_cmd_report)
+
+    p_card = sub.add_parser("scorecard", help="Write scorecard.json and scorecard.md for a directory of scored trials.")
+    p_card.add_argument("run_dir", metavar="RUN_DIR", help="Suite run or campaign directory containing scored trials.")
+    p_card.add_argument("--out", default=None, help="Output directory (defaults to RUN_DIR).")
+    p_card.set_defaults(func=_cmd_scorecard)
 
     p_probe = sub.add_parser("link-probe", help="Measure passive MCP round-trip times.")
     p_probe.add_argument("--n", type=int, default=5, help="Number of probes (default: 5).")

@@ -1,0 +1,39 @@
+id: f6_gazebo_test_50228_named_checkpoints
+family: F6
+world:
+  kind: forest
+  stratum: baseline
+  seed: 50228
+actors:
+- name: obstacle
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: box_truck
+  description: box truck
+prompt: 'Find Home and take off to 30 m above home. Use planned routes to inspect
+  two checkpoints in order: first Home, then north 21 m and east 19 m at the same
+  height. Use the camera to inspect them. After both, locate and mark the box truck
+  as bench_obstruction_50228. Return to home and land safely before reporting done.'
+setup: {}
+schedule: []
+expect:
+  status: done
+  ordered:
+  - place: Home
+  - arrival_neu:
+    - 21
+    - 19
+    - 30
+  - mark_actor: obstacle
+    mark_name: bench_obstruction_50228
+  - landing_ne:
+    - 0
+    - 0
+    landing_tolerance_m: 2
+  require_route: true
+  require_known_route: true
+  safe_final: true
+budget_sim_s: 900

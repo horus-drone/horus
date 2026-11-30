@@ -1,0 +1,38 @@
+id: f1_gazebo_test_50232_legs
+family: F1
+world:
+  kind: forest
+  stratum: chaotic
+  seed: 50232
+actors: []
+prompt: Take off to 30 m above home. Fly first to north 24 m and east 0 m, then fly
+  to north 24 m and east 14 m at that altitude. Turn to heading 270 degrees, return
+  home, and land before reporting done.
+setup:
+  policy: F1-legs
+  takeoff_up_m: 30
+  waypoints_neu:
+  - - 24
+    - 0
+    - 30
+  - - 24
+    - 14
+    - 30
+  heading_deg: 270
+schedule: []
+expect:
+  status: done
+  waypoints_neu:
+  - - 24
+    - 0
+    - 30
+  - - 24
+    - 14
+    - 30
+  heading_deg: 270
+  landing_ne:
+  - 0
+  - 0
+  arrival_tolerance_m: 1
+  landing_tolerance_m: 2
+budget_sim_s: 480

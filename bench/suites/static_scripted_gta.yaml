@@ -1,0 +1,17 @@
+id: static_scripted_gta
+tier: scripted
+split: test
+families:
+- F1
+- F5
+instances:
+- instances/generated/static_scripted_gta/f1_gta_test_50230_legs.yaml
+- instances/generated/static_scripted_gta/f1_gta_test_50231_legs.yaml
+- instances/generated/static_scripted_gta/f1_gta_test_50232_legs.yaml
+- instances/generated/static_scripted_gta/f1_gta_test_50233_legs.yaml
+- instances/generated/static_scripted_gta/f5_gta_test_50234_scripted_cut.yaml
+- instances/generated/static_scripted_gta/f5_gta_test_50235_scripted_preempt.yaml
+- instances/generated/static_scripted_gta/f5_gta_test_50236_scripted_cut.yaml
+- instances/generated/static_scripted_gta/f5_gta_test_50237_scripted_preempt.yaml
+n_per_condition: 4
+tau: 0.7

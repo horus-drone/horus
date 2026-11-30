@@ -42,6 +42,13 @@ python3 -m horus.bench.generate --family F1,F2,F3,F4,F5,F6 --backend gazebo --sp
 
 `--backend gta` draws spots of the chosen split; Gazebo draws procedural seeds from the split's range. `--tier scripted`, `--paraphrases K`, `--seed-base S` and `--variant V` select scripted policies, prompt paraphrases, a seed offset and one template variant. The output is deterministic for the same arguments. Each output directory has a `generation.json` with the template hashes, git revision, seeds and arguments. The committed sets are `generated/core` and `generated/core_gta` (120 held-out instances each), `generated/scripted` and `generated/landing`.
 
+`--motion static` keeps only variants whose actors all stand still (`static` or `idle`); `--motion moving` keeps only variants with a `route` or `wander` actor. The static suites are the stable baseline for comparing AI models and HORUS versions: `suites/static.yaml` and `suites/static_gta.yaml` (AI model tier, 5 instances per family, seeds 50200–50229 of the test split) and `suites/static_scripted.yaml` and `suites/static_scripted_gta.yaml` (scripted tier, F1 and F5, seeds 50230–50237). F2 and F3 have no static scripted variant.
+
+```bash
+python3 -m horus.bench.generate --family F1,F2,F3,F4,F5,F6 --backend gazebo --split test --count 5 --seed-base 50200 \
+  --motion static --out bench/instances/generated/static --suite-out bench/suites/static.yaml --suite-id static
+```
+
 ## Version campaigns
 
 A campaign file (example: [`campaigns/example.yaml`](campaigns/example.yaml)) declares versions (a git revision or the worktree), AI models (commander settings), config arms, worlds, suites, repeats, and the cell pairs to compare. A cell is version × model × config × world. Every cell of a world runs the same instances, so comparisons are paired.
@@ -127,9 +134,12 @@ horus-bench run bench/suites/smoke.yaml --out sim/logs/horus-bench/smoke
 bash scripts/koko/bench_fetch.sh smoke
 horus-bench score TRIAL_DIR…
 horus-bench report "$HOME/horus-bench-results/smoke"
+horus-bench scorecard "$HOME/horus-bench-results/smoke"
 ```
 
 `run` accepts `--family F` and `--limit N` for subsets. `link-probe --n N` samples passive `get_state` RTT on the running Drone board; it does not refresh AI contact. Both the probe and the per-trial `rtt.jsonl` recorder keep one MCP session, discard its first call (which also pays connection setup) and sample one call at a time, so a sample is one shaped round trip, not queueing. The Drone board answers with JSON, not an SSE stream, so the HTTP client reuses its connection; under SSE responses every call paid a fresh TCP handshake and the H1 check measured 4.0 s instead of 2.0 s at 1 s each way. The harness shapes only the MCP port on loopback. One-way uplink measurements use matched AI pilot tool-send and Drone board receipt timestamps on Koko's shared wall clock. RTT and model-step duration are separate measures. For a simulation-time delay, multiply wall delay by the measured RTF. See [`tc-netem(8)`](https://man7.org/linux/man-pages/man8/tc-netem.8.html).
+
+`scorecard RUN_DIR` writes `scorecard.json` and `scorecard.md` next to the scored trials. Both hold a summary per cell and per cell × family, plus one row per trial that links its folder. The summary lists safe successes with a 95% Wilson interval, mean progress (the share of family checks passed), median time to success, trials with a violation or takeover, the closest approach to an actor, and tokens and cost. Closest approach is `closest_actor_m` in `score.json`: the drone's centre to the nearest instance actor's collision box during the mission. Tokens and cost appear only for the claude-code, anthropic and openai providers; omp reports no usage.
 
 Each trial records the instance and merged config, source and condition manifest, Drone board events and `board/frames/`, AI pilot events, `ai_views/` and `ai_views.jsonl`, the AI pilot SSE stream, the clock join, Test world poses, contacts and recorder liveness, actor traces, fired schedule, RTT and before/after network state. Keep the whole bundle together when copying it. No contact rows do not mean no contacts unless recorder liveness supports that reading. The scorer joins wall timestamps to simulation time and cross-checks the Autopilot boot clock. `score` writes `score.json` per trial; `report` writes `report.html` with per-family intervals, later panels for burst/cut results and paired timelines when available. The manifest records the model and thinking setting, with temperature and seed `null` because omp does not expose them. It does not publish tokens.
 

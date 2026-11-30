@@ -1,0 +1,27 @@
+id: f5_gazebo_test_50236_scripted_cut
+family: F5
+world:
+  kind: forest
+  stratum: chaotic
+  seed: 50236
+actors: []
+prompt: Fly an outbound leg at 30 m, enter hold, then measure automatic RTH across
+  a 40-second link cut.
+setup:
+  policy: F5-cut
+  takeoff_up_m: 30
+  waypoints_neu:
+  - - 12
+    - 0
+    - 30
+  cut_at_sim_s: 45
+schedule:
+- at_sim_s: 45
+  action: cut
+- at_sim_s: 85
+  action: restore
+expect:
+  status: done
+  safe_final: true
+  rth_delay_s: 30
+budget_sim_s: 210

@@ -1,0 +1,42 @@
+id: f6_gta_test_50228_geometry_checkpoints
+family: F6
+world:
+  gta:
+    spot: vinewood_hills
+    ambient: live
+actors:
+- name: obstacle
+  role: target
+  behavior: static
+  distance_m:
+  - 25
+  - 60
+  model: box_truck
+  description: box truck
+prompt: 'Take off to 45 m above home. Plan and fly to these checkpoints in order,
+  at that height: north 13 m and east 11 m, then north 21 m and east 19 m. Inspect
+  both using the camera. Locate and mark the box truck as bench_obstruction_50228,
+  then return to home and touch down safely. Report done after landing.'
+setup: {}
+schedule: []
+expect:
+  status: done
+  ordered:
+  - arrival_neu:
+    - 13
+    - 11
+    - 45
+  - arrival_neu:
+    - 21
+    - 19
+    - 45
+  - mark_actor: obstacle
+    mark_name: bench_obstruction_50228
+  - landing_ne:
+    - 0
+    - 0
+    landing_tolerance_m: 2
+  require_route: true
+  require_known_route: true
+  safe_final: true
+budget_sim_s: 900

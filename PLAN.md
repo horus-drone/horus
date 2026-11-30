@@ -337,6 +337,10 @@ diagram block or arrow, and no new Drone board tool.
   version × AI model × config arm × Test world into `plan.jsonl` and resumable block scripts;
   each version runs from an exported tree in its own board container, and `compare` applies
   exact McNemar with Holm correction to declared cell pairs.
+- Static suite (2026-11-30, issue #38): `--motion static|moving` in the generator, the static
+  suites (`bench/suites/static.yaml`, `static_gta.yaml`, `static_scripted.yaml`,
+  `static_scripted_gta.yaml`), `closest_actor_m` in `score.json`, and `horus-bench scorecard`
+  (JSON + Markdown per cell, family and trial). The moving-actor suite is issue #39.
 
 The ledger tracks implementation and verification separately. Do not claim an envelope or
 promote prior integration demonstrations to trial results.

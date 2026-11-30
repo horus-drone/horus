@@ -78,3 +78,16 @@ def test_generated_actors_respect_placement_band_and_catalog(tmp_path):
         for actor in load_instance(path).actors:
             low, high = actor.distance_m
             assert generate.PLACEMENT_MIN_M <= low < high <= generate.PLACEMENT_MAX_M
+
+
+def test_motion_filter_keeps_static_and_moving_variants_apart(tmp_path):
+    for motion in ('static', 'moving'):
+        _run('--family', 'F3', '--backend', 'gazebo', '--split', 'dev', '--count', '6',
+             '--motion', motion, '--out', str(tmp_path / motion))
+        moving = {any(actor.behavior in generate.MOVING_BEHAVIORS for actor in load_instance(path).actors)
+                  for path in (tmp_path / motion).glob('*.yaml')}
+        assert moving == {motion == 'moving'}
+    with pytest.raises(SystemExit) as exc:
+        generate.main(['--family', 'F4', '--backend', 'gazebo', '--split', 'dev', '--count', '1',
+                       '--motion', 'moving', '--out', str(tmp_path / 'none')])
+    assert exc.value.code == 1

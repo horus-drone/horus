@@ -1066,6 +1066,23 @@ def _preempt_latency_s(trial: Trial, family_checks: Row) -> float | None:
     return _preempt_latency(trial)
 
 
+def _closest_actor_m(trial: Trial) -> float | None:
+    """Closest approach of the drone's centre to any instance actor's collision box during the mission."""
+    closest = None
+    for time, _, poses in trial.truth.rows:
+        drone = poses.get('horus_iris')
+        if not trial.in_window(time) or _pose(drone) is None:
+            continue
+        for name, bounds in trial.bounds.items():
+            pose = poses.get(name)
+            if bounds is None or _pose(pose) is None:
+                continue
+            local = point_in_actor_frame(drone[:3], pose)
+            gap = dist(local, [min(max(local[i], bounds[i]), bounds[i + 3]) for i in range(3)])
+            closest = gap if closest is None else min(closest, gap)
+    return None if closest is None else round(closest, 3)
+
+
 def _measured(trial: Trial, family_checks: Row, contacts_count: int) -> Row:
     one_way = one_way_delays_ms(trial.path / 'commander-events.jsonl', trial.path / 'board' / 'events.jsonl')
     rtt_rows = read_jsonl(trial.path / 'rtt.jsonl')
@@ -1085,6 +1102,7 @@ def _measured(trial: Trial, family_checks: Row, contacts_count: int) -> Row:
         'stale_frame_errors': stale_errors,
         'preempt_latency_s': _preempt_latency_s(trial, family_checks),
         'contacts': contacts_count,
+        'closest_actor_m': _closest_actor_m(trial),
         'duration_sim_s': duration,
         'boot_clock_drift_s': _boot_clock_drift_s(trial),
     }

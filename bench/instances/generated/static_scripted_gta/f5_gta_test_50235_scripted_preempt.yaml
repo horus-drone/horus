@@ -1,0 +1,25 @@
+id: f5_gta_test_50235_scripted_preempt
+family: F5
+world:
+  gta:
+    spot: observatory
+    ambient: live
+actors: []
+prompt: Command a long outbound leg and measure operator HOLD preemption and a post-lock
+  flight refusal.
+setup:
+  policy: F5-preempt
+  takeoff_up_m: 45
+  waypoints_neu:
+  - - 71
+    - 17
+    - 45
+schedule:
+- at_sim_s: 23
+  action: emergency_hold
+expect:
+  status: aborted
+  preempt_within_s: 5
+  require_lock_refusal: true
+  safe_final: true
+budget_sim_s: 180

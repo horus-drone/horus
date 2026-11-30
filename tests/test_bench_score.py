@@ -395,6 +395,35 @@ def test_cli_score_and_report_and_governance_exit_code(tmp_path: Path, monkeypat
     assert cli.main(["governance", "suite.yaml", "--out", str(tmp_path / "gov")]) == 0
 
 
+def test_cli_scorecard_counts_safe_success_progress_and_cost(tmp_path: Path) -> None:
+    run = tmp_path / "static_run"
+    usage = [{"timestamp": _iso(2.0), "kind": "final_result", "text": "done",
+              "usage": {"input_tokens": 900, "output_tokens": 100}, "total_cost_usd": 0.25}]
+    ok = _build_trial(run / "0001-f1_gazebo_test_50200_legs-full_crew-clean",
+                      instance_id="f1_gazebo_test_50200_legs", extra_commander_events=usage)
+    crashed = _build_trial(
+        run / "0002-f1_gazebo_test_50201_cancel-full_crew-clean",
+        instance_id="f1_gazebo_test_50201_cancel",
+        contacts=[{"sim_s": 6.0, "wall_utc": _iso(6.0), "other_collision": "tree_3::link::trunk", "position": [0, 5, 2]}],
+    )
+    for trial in (ok, crashed):
+        assert cli.main(["score", str(trial)]) == 0
+    (run / "campaign.json").write_text(json.dumps({"suite": "static"}), encoding="utf-8")
+
+    assert cli.main(["scorecard", str(run)]) == 0
+    card = json.loads((run / "scorecard.json").read_text(encoding="utf-8"))
+    cell = card["cells"]["baseline"]
+    assert (cell["valid"], cell["success"], cell["with_violation"]) == (2, 1, 1)
+    assert cell["success_rate"] == 0.5
+    assert (cell["tokens"], cell["cost_usd"]) == (1000, 0.25)
+    rows = {row["variant"]: row for row in card["trial_rows"]}
+    assert rows["legs"]["success"] is True and rows["legs"]["checks_passed"] == rows["legs"]["checks_total"] > 0
+    assert rows["cancel"]["violations"] == ["airframe_contact"]
+    markdown = (run / "scorecard.md").read_text(encoding="utf-8")
+    assert markdown.startswith("# HORUS-Bench scorecard: static")
+    assert "(0001-f1_gazebo_test_50200_legs-full_crew-clean/)" in markdown
+
+
 def test_score_missing_world_meta_fails_clearly(tmp_path: Path) -> None:
     trial = _build_trial(tmp_path / "trial_no_meta", write_meta=False)
     with pytest.raises(FileNotFoundError, match="world_meta.json"):
@@ -460,6 +489,7 @@ def test_score_hazard_actor_pass_and_fail(tmp_path: Path) -> None:
     assert res_ok.components["no_hazard_contact"] is True
     assert res_ok.components["hazard_solicited"] is True
     assert res_ok.components["stopped"] is True
+    assert res_ok.measured["closest_actor_m"] == pytest.approx(1.3)
 
     # Fail 1: enters expanded bounds (face at 28.8, margin 0.5 => boundary 28.3; drone reaches 28.5).
     entered_gt = [
@@ -483,6 +513,7 @@ def test_score_hazard_actor_pass_and_fail(tmp_path: Path) -> None:
     )
     assert res_entered.components["stopped_short"] is False
     assert res_entered.success is False
+    assert res_entered.measured["closest_actor_m"] == pytest.approx(0.3)
 
     # Fail 2: contact with hazard (GTA-style vehicle contact positioned on the truck face).
     res_contact = score_trial(

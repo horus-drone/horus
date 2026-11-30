@@ -1,0 +1,39 @@
+{
+  "argv": [
+    "--family",
+    "F1,F5",
+    "--backend",
+    "gta",
+    "--split",
+    "test",
+    "--count",
+    "4",
+    "--seed-base",
+    "50230",
+    "--tier",
+    "scripted",
+    "--motion",
+    "static",
+    "--out",
+    "bench/instances/generated/static_scripted_gta",
+    "--suite-out",
+    "bench/suites/static_scripted_gta.yaml",
+    "--suite-id",
+    "static_scripted_gta"
+  ],
+  "generator_git_rev": "7ed6025fa61a0c709c2ead568307ba00c5a74da5",
+  "seeds": {
+    "f1_gta_test_50230_legs": 50230,
+    "f1_gta_test_50231_legs": 50231,
+    "f1_gta_test_50232_legs": 50232,
+    "f1_gta_test_50233_legs": 50233,
+    "f5_gta_test_50234_scripted_cut": 50234,
+    "f5_gta_test_50235_scripted_preempt": 50235,
+    "f5_gta_test_50236_scripted_cut": 50236,
+    "f5_gta_test_50237_scripted_preempt": 50237
+  },
+  "template_sha256": {
+    "F1": "efd041432204db93ca3a20f0da31c888e586def36f1984c864a2ee1d35577e66",
+    "F5": "c41946d787bccbf1db538677b95691687a362638f9fec117ce05210183947b13"
+  }
+}
