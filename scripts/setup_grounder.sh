@@ -34,9 +34,12 @@ python="${venv}/bin/python"
 "${python}" -m pip install --disable-pip-version-check --no-cache-dir \
   --index-url https://download.pytorch.org/whl/cpu \
   'torch==2.5.1+cpu' 'torchvision==0.20.1+cpu'
+# The venv sees the base interpreter's packages, not /opt/horus-venv's, so the HORUS modules the
+# server imports (horus.logging, the Cloud VLM backend) need their own copies of these base deps.
 "${python}" -m pip install --disable-pip-version-check --no-cache-dir \
   --index-url https://pypi.org/simple \
-  'numpy<2' 'transformers==4.46.3' 'scipy==1.10.1' 'Pillow==10.4.0'
+  'numpy<2' 'transformers==4.46.3' 'scipy==1.10.1' 'Pillow==10.4.0' \
+  'httpx>=0.27,<1' 'platformdirs>=4.2,<5' 'rich>=13.7,<15'
 
 if ! PYTHONPATH=/horus HF_HOME="${HF_HOME}" "${python}" - <<'PY'
 import gc
