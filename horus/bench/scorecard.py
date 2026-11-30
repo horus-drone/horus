@@ -47,7 +47,8 @@ def _trial_row(trial: TrialRecord, root: Path) -> Row:
         'arm': trial.arm_id,
         'tier': trial.manifest.get('tier'),
         'provider': trial.manifest.get('provider'),
-        'model': trial.manifest.get('model'),
+        # Scripted trials fly a fixed policy; the manifest's model is only the config default.
+        'model': 'scripted policy' if trial.manifest.get('tier') == 'scripted' else trial.manifest.get('model'),
         'valid': trial.valid,
         'success': trial.valid and trial.success,
         'outcome': _failure_reason(trial),
