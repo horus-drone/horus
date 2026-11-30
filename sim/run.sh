@@ -453,6 +453,7 @@ case "${command}" in
       "${config_env_args[@]}" \
       "${gta_env_args[@]}" \
       --env "HORUS_SITL_PARAM_FILE=${HORUS_SITL_PARAM_FILE:-}" \
+      --env HORUS_GROUNDER_THREADS \
       --env HORUS_SIM_CONTAINER=1 \
       --env "HORUS_SIM_GUI=${gui_enabled}" \
       --env "HORUS_SIM_GUI_CLIENT=${gui_client_enabled}" \

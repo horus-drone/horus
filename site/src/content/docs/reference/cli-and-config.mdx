@@ -89,3 +89,4 @@ YAML configs are parsed **strictly**: unknown keys are rejected at startup so ty
 | `HORUS_SKIP_SETUP`, `HORUS_NO_START` | Skip automatic `horus setup` on Studio startup/install (`1`), or skip auto-launching `horus` after one-line install (`1`) |
 | `HORUS_SITL_BIN`, `HORUS_YOLO_MODEL`, `HORUS_REID_MODEL` | Explicit binary/model overrides |
 | `HORUS_GROUNDER_HF_CACHE` | Offline Hugging Face cache directory (`HF_HUB_OFFLINE=1`) |
+| `HORUS_GROUNDER_THREADS` | CPU threads for the simulator's grounder (`6`). Each busy core slows Gazebo on a laptop-class CPU: lower it when bench trials fall below the 0.5 real-time-factor validity line |
