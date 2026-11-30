@@ -10,14 +10,12 @@ import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import IO, Any
+from typing import Any
 
 # Gazebo protobuf-text messages are echoed one message at a time; this only bounds a
 # pathological stream. A message that exceeds it is flushed (never silently truncated).
 TOPIC_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 TOPIC_BODY_MARKERS = ("pose {", "real_time_factor:", "sim_time {", "contact {")
-# The CLI never indents top-level fields, so only a message's own header starts a line.
-_TOP_LEVEL_HEADER = b"\nheader {"
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
 
@@ -91,31 +89,6 @@ def topic_messages(lines: Iterable[str], *, max_message_bytes: int = TOPIC_MAX_M
             yield flush(), True
     if buffer:
         yield flush(), False
-
-
-def latest_messages(stream: IO[bytes], *, chunk_bytes: int = 1 << 20,
-                    max_message_bytes: int = TOPIC_MAX_MESSAGE_BYTES) -> Iterator[str]:
-    """Newest whole message per read of a ``gz topic -e`` stream, skipping any backlog.
-
-    For streams whose every message starts with a top-level ``header {`` (Pose_V), where
-    only the current state matters.  A full world ``pose/info`` echo can outrun line-by-line
-    framing (thousands of entities, hundreds of KB per message every few ms); this splits
-    on raw bytes and yields only the last complete message in each read, so a slow consumer
-    stays current instead of falling ever further behind.
-    """
-    buffer = bytearray()
-    while chunk := stream.read1(chunk_bytes):
-        searched = max(0, len(buffer) - len(_TOP_LEVEL_HEADER) + 1)
-        buffer += chunk
-        end = buffer.rfind(_TOP_LEVEL_HEADER, searched)
-        if end < 0:
-            if len(buffer) > max_message_bytes:
-                raise RuntimeError(f"Gazebo message exceeded {max_message_bytes} bytes")
-            continue
-        start = buffer.rfind(_TOP_LEVEL_HEADER, 0, end) + 1  # 0 for the buffer's first message
-        text = buffer[start:end + 1].decode()
-        del buffer[:end + 1]
-        yield text
 
 
 # Brace matching skips straight between the only characters that matter: braces and quotes

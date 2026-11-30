@@ -20,11 +20,16 @@ from typing import Any, TextIO
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.gz_sim import contact_entries, header_stamp_s, latest_messages, pose_entries, sim_time_s, topic_messages
+from scripts.gz_sim import contact_entries, header_stamp_s, load_gz_bindings, pose_entries, sim_time_s, topic_messages
 
 CONTACT_TOPIC = "/horus/airframe/contact"
 CAMERA_CHAIN = ("horus_iris", "iris_with_gimbal", "gimbal", "pitch_link")
 POSE_INTERVAL_S = 0.1
+# The full world pose stream carries every entity (about 3,260 on a generated city) every
+# few milliseconds. A ``gz topic -e`` text echo of it costs a whole core and falls seconds
+# behind, so the recorder subscribes in-process to binary messages, rate-limited by the
+# transport before decoding; 20 per wall second keeps samples 0.05 sim s apart at RTF 1.
+FULL_POSE_RATE_HZ = 20
 
 
 def _wall_utc() -> str:
@@ -73,10 +78,12 @@ class _Recorder:
             _write(self._clock_log, wall_utc=wall_utc, sim_s=sim_s)
             self._last_clock = time.monotonic()
 
-    def full_pose(self, text: str, _wall_utc: str) -> None:
-        sim_s = header_stamp_s(text)
-        if sim_s is not None and abs(sim_s - self._full_pose[0]) >= POSE_INTERVAL_S / 2 - 1e-9:
-            self._full_pose = (sim_s, pose_entries(text, names=self.static_names))
+    def full_pose(self, message: Any) -> None:
+        """Store a binary ``gz.msgs.Pose_V``'s static-name poses with its header stamp."""
+        if message.HasField("header"):
+            stamp = message.header.stamp
+            self._full_pose = (stamp.sec + stamp.nsec * 1e-9,
+                               _pose_v_entries(message, self.static_names))
 
     def dynamic_pose(self, text: str, _wall_utc: str) -> None:
         sim_s = header_stamp_s(text)
@@ -127,7 +134,49 @@ class _Recorder:
             _write(self._alive_log, wall_utc=_wall_utc())
 
 
-def _stop_reader(process: subprocess.Popen[Any], thread: threading.Thread) -> None:
+def _pose_v_entries(message: Any, names: frozenset[str]) -> dict[str, tuple[float, ...]]:
+    """Named poses of a binary ``gz.msgs.Pose_V``, as (x, y, z, qx, qy, qz, qw)."""
+    entries: dict[str, tuple[float, ...]] = {}
+    for pose in message.pose:
+        if pose.name not in names or pose.name in entries:
+            continue
+        p = pose.position
+        if pose.HasField("orientation"):
+            q = pose.orientation
+            rotation = (q.x, q.y, q.z, q.w)
+        else:
+            rotation = (0.0, 0.0, 0.0, 1.0)
+        entries[pose.name] = (p.x, p.y, p.z) + rotation
+        if len(entries) == len(names):
+            break
+    return entries
+
+
+def _subscribe_full_pose(topic: str, recorder: _Recorder, errors: list[str],
+                         stop: threading.Event, stack: ExitStack) -> None:
+    bindings = load_gz_bindings(include_pose_vector=True)
+    from gz.transport13 import SubscribeOptions
+
+    options = SubscribeOptions()
+    options.msgs_per_sec = FULL_POSE_RATE_HZ
+    node = bindings.node()
+
+    def receive(message: Any) -> None:
+        if stop.is_set():
+            return
+        # The bindings print and swallow callback exceptions: fail the recording instead.
+        try:
+            recorder.full_pose(message)
+        except Exception as exc:
+            errors.append(f"{topic}: {exc}")
+            stop.set()
+
+    if not node.subscribe(bindings.pose_vector, topic, receive, options):
+        raise RuntimeError(f"cannot subscribe to {topic}")
+    stack.callback(node.unsubscribe, topic)
+
+
+def _stop_reader(process: subprocess.Popen[str], thread: threading.Thread) -> None:
     if process.poll() is None:
         process.terminate()
         try:
@@ -150,21 +199,16 @@ def _record(world: str, out: Path, names: frozenset[str], duration: float | None
         topics = [(f"{prefix}/stats", recorder.clock),
                   (f"{prefix}/dynamic_pose/info", recorder.dynamic_pose),
                   (CONTACT_TOPIC, recorder.contacts)]
-        full_topic = f"{prefix}/pose/info"
         if recorder.static_names:
             # Bench vehicles and props can be static models moved through set_pose, so
             # the full stream is needed continuously, not just for an initial position.
-            topics.append((full_topic, recorder.full_pose))
+            _subscribe_full_pose(f"{prefix}/pose/info", recorder, errors, stop, stack)
 
-        def read_topic(topic: str, process: subprocess.Popen[Any],
+        def read_topic(topic: str, process: subprocess.Popen[str],
                        handle: Callable[[str, str], None]) -> None:
             assert process.stdout is not None
             try:
-                # The full stream carries every world entity (hundreds of KB per message on a
-                # generated city) and only its newest state matters: skip the backlog.
-                messages = (((text, False) for text in latest_messages(process.stdout))
-                            if topic == full_topic else topic_messages(process.stdout))
-                for text, truncated in messages:
+                for text, truncated in topic_messages(process.stdout):
                     if stop.is_set():
                         return
                     if truncated:
@@ -177,12 +221,9 @@ def _record(world: str, out: Path, names: frozenset[str], duration: float | None
                 stop.set()
 
         for topic, handle in topics:
-            full = topic == full_topic
-            # Line buffering would cost the echo one write per line of a full-world message.
             process = subprocess.Popen(
-                ["gz", "topic", "-e", "-t", topic] if full
-                else ["stdbuf", "-oL", "gz", "topic", "-e", "-t", topic],
-                stdout=subprocess.PIPE, text=not full, bufsize=-1 if full else 1,
+                ["stdbuf", "-oL", "gz", "topic", "-e", "-t", topic],
+                stdout=subprocess.PIPE, text=True, bufsize=1,
             )
             thread = threading.Thread(target=read_topic, args=(topic, process, handle), daemon=True)
             thread.start()

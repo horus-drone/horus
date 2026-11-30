@@ -8,15 +8,7 @@ from textwrap import dedent
 
 import pytest
 
-from scripts.gz_sim import (
-    _SimClock,
-    contact_entries,
-    header_stamp_s,
-    latest_messages,
-    pose_entries,
-    sim_time_s,
-    topic_messages,
-)
+from scripts.gz_sim import _SimClock, contact_entries, header_stamp_s, pose_entries, sim_time_s, topic_messages
 from sim.scripts import bench_recorder
 
 
@@ -117,41 +109,6 @@ def test_topic_stream_flags_oversized_messages_without_dropping_lines():
     assert messages[0][0].startswith("header {")
 
 
-class _Chunks:
-    """A pipe that hands out one prepared chunk per read, like an echo the reader lags."""
-
-    def __init__(self, *chunks: bytes) -> None:
-        self._chunks = list(chunks)
-
-    def read1(self, _size: int) -> bytes:
-        return self._chunks.pop(0) if self._chunks else b""
-
-
-def _pose_v(sec: int, name: str) -> str:
-    return (f'header {{\n  stamp {{\n    sec: {sec}\n  }}\n}}\n'
-            f'pose {{\n  header {{\n    stamp {{\n      sec: {sec}\n    }}\n  }}\n'
-            f'  name: "{name}"\n  position {{\n    x: {sec}.0\n  }}\n}}\n')
-
-
-def test_latest_messages_skips_a_backlog_but_keeps_the_newest_whole_message():
-    first, second, third, fourth = (_pose_v(sec, "background") for sec in (1, 2, 3, 4))
-    backlog = (first + second + third).encode()
-    # One read delivers three whole messages plus the start of a fourth; the reader must
-    # yield only the newest whole one (sec 3), never split on the indented entity headers,
-    # and finish the fourth from the next read once its successor begins.
-    split = len(backlog) + 20
-    stream = _Chunks((backlog + fourth.encode())[:split], (fourth.encode() + first.encode())[20:])
-
-    messages = list(latest_messages(stream))
-
-    assert messages == [third, fourth]
-    assert [header_stamp_s(text) for text in messages] == [3.0, 4.0]
-    assert pose_entries(messages[1], names=frozenset({"background"}))["background"][0] == 4.0
-
-    with pytest.raises(RuntimeError, match="exceeded 25 bytes"):
-        list(latest_messages(_Chunks(first.encode()), max_message_bytes=25))
-
-
 # Representative Harmonic protobuf text, with default-zero fields omitted as in gz topic -e.
 POSE_SAMPLE = dedent("""\
     header {
@@ -211,25 +168,6 @@ POSE_SAMPLE = dedent("""\
       name: "ambient"
       id: 12
       position {
-      }
-      orientation {
-        w: 1
-      }
-    }
-    """)
-PROP_SAMPLE = dedent("""\
-    header {
-      stamp {
-        sec: 7
-        nsec: 200000000
-      }
-    }
-    pose {
-      name: "bench_prop"
-      id: 47
-      position {
-        x: -12
-        y: 31
       }
       orientation {
         w: 1
@@ -310,19 +248,47 @@ def test_world_statistics_and_contact_samples():
     assert [text for text, _ in topic_messages(stream)] == [CONTACT_SAMPLE] * 2
 
 
+class _Field:
+    """A protobuf message stand-in: attributes plus ``HasField`` for the ones that were set."""
+
+    def __init__(self, **fields: object) -> None:
+        self.__dict__.update(fields)
+
+    def HasField(self, name: str) -> bool:  # noqa: N802 - protobuf's spelling
+        return name in self.__dict__
+
+
+def _vector3(x: float = 0.0, y: float = 0.0, z: float = 0.0) -> _Field:
+    return _Field(x=x, y=y, z=z)
+
+
+def _prop_pose_v(sec: int, nsec: int, *poses: _Field) -> _Field:
+    """A binary ``gz.msgs.Pose_V`` as the rate-limited world pose subscription delivers it."""
+    return _Field(header=_Field(stamp=_Field(sec=sec, nsec=nsec)), pose=list(poses))
+
+
+def _prop(name: str, x: float, y: float, orientation: _Field | None = None) -> _Field:
+    fields: dict[str, object] = {"name": name, "position": _vector3(x, y)}
+    if orientation is not None:
+        fields["orientation"] = orientation
+    return _Field(**fields)
+
+
 def test_recorder_writes_filtered_world_poses_and_health_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr(bench_recorder.time, "monotonic", lambda: 100.0)
     wall = "2026-10-31T22:01:00.012345+00:00"
     names = frozenset({"horus_iris", "pitch_link", "bench_prop"})
+    turned = _Field(x=0.0, y=0.0, z=0.70710678, w=0.70710678)
     with ExitStack() as stack:
         recorder = bench_recorder._Recorder(tmp_path, names, stack)
         recorder.alive(100)
         assert not (tmp_path / "recorder_alive.jsonl").read_text()
         recorder.clock(STAT_SAMPLE, wall)
-        recorder.full_pose(PROP_SAMPLE, "")
+        # Gazebo omits an identity orientation; an unset field must read as identity, not zero.
+        recorder.full_pose(_prop_pose_v(7, 200000000, _prop("scenery", 1, 1), _prop("bench_prop", -12, 31)))
         recorder.dynamic_pose(POSE_SAMPLE, "")
         recorder.dynamic_pose(POSE_SAMPLE.replace("200000000", "220000000"), "")
-        recorder.full_pose(PROP_SAMPLE.replace("200000000", "310000000"), "")
+        recorder.full_pose(_prop_pose_v(7, 310000000, _prop("bench_prop", -12, 33, turned)))
         recorder.dynamic_pose(POSE_SAMPLE.replace("200000000", "310000000"), "")
         recorder.alive(100)
         recorder.alive(103)
@@ -332,6 +298,7 @@ def test_recorder_writes_filtered_world_poses_and_health_evidence(tmp_path, monk
     assert [row["sim_s"] for row in samples] == pytest.approx([7.2, 7.31])
     assert samples[0]["poses"].keys() == names
     assert samples[0]["poses"]["bench_prop"] == [-12, 31, 0, 0, 0, 0, 1]
+    assert samples[1]["poses"]["bench_prop"] == pytest.approx([-12, 33, 0, 0, 0, 0.70710678, 0.70710678])
     assert samples[0]["poses"]["pitch_link"] == pytest.approx(
         [10, 22, -0.149, 0, 0, 0.70710678, 0.70710678],
     )
