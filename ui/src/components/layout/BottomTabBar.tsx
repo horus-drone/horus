@@ -3,6 +3,7 @@ import {
   Box,
   ChevronRight,
   Compass,
+  FlaskConical,
   Menu,
   Monitor,
   Moon,
@@ -133,6 +134,22 @@ export function BottomTabBar({
                   <span className="flex min-w-0 items-center gap-3">
                     <Smartphone size={18} strokeWidth={1.65} className="shrink-0 text-secondary" />
                     <span className="truncate">Phone App &amp; QR</span>
+                  </span>
+                  <ChevronRight size={15} strokeWidth={1.6} className="text-muted" aria-hidden="true" />
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    onSelectNav("bench");
+                  }}
+                  className="flex min-h-12 w-full items-center justify-between gap-3 px-4 py-3 text-left text-[14.5px] font-medium text-primary transition-colors hover:bg-hover/70 active:bg-hover cursor-pointer"
+                >
+                  <span className="flex min-w-0 items-center gap-3">
+                    <FlaskConical size={18} strokeWidth={1.65} className="shrink-0 text-secondary" />
+                    <span className="truncate">Benchmarks</span>
                   </span>
                   <ChevronRight size={15} strokeWidth={1.6} className="text-muted" aria-hidden="true" />
                 </button>

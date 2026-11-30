@@ -19,6 +19,7 @@ from horus.bootstrap import assets_ready, check_assets, ensure_assets
 from horus.logging import unwrap_exception
 from horus.mcp_client import open_session
 from horus.paths import default_grounder_hf_dir, default_runs_dir, detect_project_root
+from horus.studio.benchmarks import BenchmarkStudio
 from horus.studio.capabilities import check_capabilities
 from horus.studio.link_shaper import LinkShaper
 from horus.studio.mcp_configs import generate_mcp_configs
@@ -66,9 +67,14 @@ class StudioSupervisor:
         display: Any = None,
         session_opener: Callable[[str, str], Any] = open_session,
         adapter_registry: WorldAdapterRegistry | None = None,
+        bench_studio: BenchmarkStudio | None = None,
     ) -> None:
         self.settings_store = settings_store or StudioSettingsStore()
         self.link_shaper = link_shaper or LinkShaper()
+        self.bench = bench_studio or BenchmarkStudio(
+            publish=self._emit_event,
+            session_active=lambda: self._state.lifecycle != "idle",
+        )
         self.runs_root = Path(runs_root) if runs_root is not None else default_runs_dir()
         self.publish_event = publish_event
         self.commander = commander
@@ -110,12 +116,15 @@ class StudioSupervisor:
         self.commander = commander
         self.display = display
 
-    def _emit_status(self) -> None:
+    def _emit_event(self, event: Mapping[str, Any]) -> None:
         if self.publish_event is not None:
             try:
-                self.publish_event({"kind": "studio_status", **self.status()})
+                self.publish_event(dict(event))
             except Exception:
                 pass
+
+    def _emit_status(self) -> None:
+        self._emit_event({"kind": "studio_status", **self.status()})
 
     def status(self) -> dict[str, Any]:
         raw_assets = check_assets()
@@ -302,6 +311,7 @@ class StudioSupervisor:
         )
 
     async def close(self) -> None:
+        self.bench.close()
         async with self._lock:
             await self._stop_unlocked()
         self._procs.close()

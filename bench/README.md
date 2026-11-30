@@ -66,6 +66,16 @@ horus-bench compare sim/logs/horus-bench/example
 
 `plan` writes `plan.jsonl` (one row per trial), `campaign.json`, one script per (world backend, version) block, `sync_versions.sh` and `run_all.sh`. Gazebo and GTA blocks never overlap. Each block script first runs `horus-bench campaign probe`. A version that lacks the evidence settings or the MCP tools a suite needs is reported as `not benchable`, never silently scored. Every row runs `horus-bench run-trial --plan … --row N --out …`. This checks the row's AI model (in `omp models`, or a logged-in Claude CLI), then runs and scores the trial in `CELL/TRIAL_ID`. An invalid trial gets one identical replacement. A failed mission is a result; the block stops only when teardown fails or both attempts are invalid, and a later `run_all.sh` resumes it. The harness itself stays pinned in `~/horus-bench`. The version under test runs its Drone board in a sibling container `horus-board-ID` (the read-only tree under `/horus`, via `start_mcp.sh`'s fifth argument) and its AI pilot from the same tree. `compare` reports safe success with Clopper–Pearson and Wilson intervals per cell and family, the envelope edge per cell, cost per cell, and exact McNemar tests between the declared cell pairs with Holm correction.
 
+## HORUS Studio
+
+HORUS Studio has an operator-only **Benchmarks** page (`horus/studio/benchmarks.py`, `/api/studio/bench*`, `ui/src/components/BenchmarksView.tsx`) with three tabs:
+
+- **Run** discovers every `bench/suites/*.yaml` file and starts one headless `horus-bench run` (or `governance`) job at a time, optionally filtered by family and limited to N instances. Progress comes from the trial folders and the CLI log, published as `bench_status` / `bench_progress` over the Studio SSE stream. Start is refused while a Studio world session is active, because both use the same Test world and loopback ports. Stop ends the process group.
+- **Results** reads `scorecard.json` when present and otherwise builds the same scorecard in memory from the trial folders. It shows the per-cell and per-family summaries and one row per trial, with the trial's `score.json` and `manifest.json` inspectable in place.
+- **Compare** opens the campaign's `compare.html` and shows a side-by-side summary of up to four past runs.
+
+The page reads only the public bench surface (`load_suite`, `build_scorecard`, `summarize_trials`, `compare`). A new suite is picked up from the directory, and a new scorecard field is rendered without a UI change; one broken suite is listed with its error instead of breaking the page. All routes require the operator laptop token and are never exposed on the Drone board. Live Gazebo/GTA runs still belong on Koko; use the page there, or copy a run bundle under `sim/logs/horus-bench/` and inspect it on any machine.
+
 ## Report and outcome
 
 Append this instruction to each model mission prompt. The example uses `…` for values and `|` to list status choices; the response itself is one line with valid JSON and one status.

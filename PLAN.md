@@ -57,7 +57,7 @@ same block.
 operator path, not the user) ended the last sortie disarmed at the destination with 0 mod contacts —
 that sortie flew no return leg; the earlier recovery sortie is the one that landed on the home pad. Limits: `scripts/demo.sh` itself was not run (no laptop Gazebo client, no Koko host venv), and the GTA `safety_officer_timeout_s` (60 s default) timed out twice, so its `stop` verdicts need either a profile override or a shorter ask. |
 | 10 | Dynamic crew command chain: a helper may itself delegate, bounded to depth 2 | Built and verified 2026-11-17 (`LOOP_DYNAMIC_CREW.md`): A1–A2, B1–B5, C1, D1 and E1–E4; 187 tests in the touched files on Koko in an isolated scratch container, a real omp depth-2 run without a world, and laptop/phone browser proof. The shipped `max_agents` stays 8; the real-model scratch profile used 12 to fit its two root helpers and four grandchildren. No new diagram block or arrow; the live simulation was untouched. |
-| 11 | HORUS-Bench: general evaluation bench | In progress 2026-11-23: Gazebo and GTA backends, generator and version campaigns built; live Koko checks pending (LOOP_HORUS_BENCH.md) |
+| 11 | HORUS-Bench: general evaluation bench | In progress 2026-11-23: Gazebo and GTA backends, generator and version campaigns built; Studio Benchmarks page built 2026-11-30 (issue #17); live Koko checks pending (LOOP_HORUS_BENCH.md) |
 | 12 | Standalone cross-platform HORUS Studio (`horus`), built-in 3D test world `#4e2c`, and one-line installers | Built and unit/ASGI/build-verified 2026-11-26 (12A, 12B, 12C); live SITL release workflow ready (`assets-copter-4.7.1`) |
 | 13 | Astro Starlight documentation site (`site/`) at `horus-drone.github.io/horus/` & modern `README.md` | Built and verified 2026-11-26 (`site/` build, `install.sh` / `install.ps1`, `.github/workflows/docs.yml`, `README.md`) |
 
@@ -341,6 +341,14 @@ diagram block or arrow, and no new Drone board tool.
   suites (`bench/suites/static.yaml`, `static_gta.yaml`, `static_scripted.yaml`,
   `static_scripted_gta.yaml`), `closest_actor_m` in `score.json`, and `horus-bench scorecard`
   (JSON + Markdown per cell, family and trial). The moving-actor suite is issue #39.
+- HORUS Studio (2026-11-30, issue #17): the **Benchmarks** page (`horus/studio/benchmarks.py`,
+  `/api/studio/bench*`, `ui/src/components/BenchmarksView.tsx`) discovers `bench/suites/*.yaml`
+  and scored runs under `sim/logs/horus-bench/`, launches the existing `horus-bench` CLI headlessly
+  with live progress, and renders scorecards, trial `score.json`/`manifest.json`, campaign
+  comparisons and cross-run summaries. It reads the public scorecard JSON and suite loader, so new
+  suites and score fields need no UI change. One job at a time; refused while a Studio world session
+  runs and operator-laptop-only. No new Drone board tool and no flight-path change. Live runs still
+  happen on Koko; the page can inspect copied run bundles from any machine.
 
 The ledger tracks implementation and verification separately. Do not claim an envelope or
 promote prior integration demonstrations to trial results.

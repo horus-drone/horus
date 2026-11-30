@@ -1,4 +1,7 @@
 import type {
+  BenchOverview,
+  BenchRunComparison,
+  BenchRunDetail,
   CameraFrame,
   CapabilityItem,
   DroneState,
@@ -165,6 +168,35 @@ export const horusApi = {
   getSpectatorBlobUrl: (token: string, preset: string, showTof: boolean) =>
     apiBlobUrl(`/api/studio/spectator-frame?preset=${encodeURIComponent(preset)}&tof=${showTof ? 1 : 0}`, token),
   getAiViewBlobUrl: (token: string, id: string) => apiBlobUrl(`/api/ai-view/${encodeURIComponent(id)}`, token),
+  getBenchOverview: (token: string) => apiJson<BenchOverview>("/api/studio/bench", token),
+  getBenchRun: (token: string, id: string) =>
+    apiJson<BenchRunDetail>(`/api/studio/bench/run?id=${encodeURIComponent(id)}`, token),
+  startBench: (token: string, payload: { suite: string; family?: string; limit?: number }) =>
+    apiJson<{ id: string; status: string }>("/api/studio/bench/start", token, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  stopBench: (token: string) =>
+    apiJson<{ status: string }>("/api/studio/bench/stop", token, { method: "POST" }),
+  getBenchCompareBlobUrl: (token: string, id: string) =>
+    apiBlobUrl(`/api/studio/bench/compare?id=${encodeURIComponent(id)}`, token),
+  compareBenchRuns: (token: string, ids: string[]) =>
+    apiJson<BenchRunComparison>(
+      `/api/studio/bench/compare-runs?ids=${encodeURIComponent(ids.join(","))}`,
+      token,
+    ),
+  getBenchArtifactText: async (token: string, id: string, path: string) => {
+    const resp = await apiFetch(
+      `/api/studio/bench/artifact?id=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`,
+      token,
+    );
+    return resp.text();
+  },
+  getBenchArtifactBlobUrl: (token: string, id: string, path: string) =>
+    apiBlobUrl(
+      `/api/studio/bench/artifact?id=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`,
+      token,
+    ),
 };
 
 export function subscribeEvents(

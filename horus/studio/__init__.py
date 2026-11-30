@@ -1,5 +1,6 @@
 """Operator Studio runtime supervisor, capabilities, MCP config generator, settings, link shaper, and preflight."""
 
+from horus.studio.benchmarks import BenchmarkStudio
 from horus.studio.capabilities import check_capabilities
 from horus.studio.link_shaper import LinkShaper, LinkShaperState, ShapedMCPSession
 from horus.studio.mcp_configs import generate_mcp_configs
@@ -9,6 +10,7 @@ from horus.studio.settings import StudioSettings, StudioSettingsStore, mask_secr
 from horus.studio.supervisor import StudioState, StudioSupervisor
 
 __all__ = [
+    "BenchmarkStudio",
     "LinkShaper",
     "LinkShaperState",
     "ManagedProcess",

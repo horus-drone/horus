@@ -7,6 +7,12 @@ description: The evaluation bench, its port-filtered link emulation, compensatio
 
 The static suites (`bench/suites/static*.yaml`, generated with `--motion static`) hold missions where every actor stands still, as the stable baseline for comparing AI models and versions. `horus-bench scorecard RUN_DIR` turns a scored run into `scorecard.json` and `scorecard.md`: safe success rate with a 95% interval, progress, time, violations, closest approach to an actor, and tokens and cost, with one linked row per trial.
 
+## HORUS Studio
+
+The **Benchmarks** page in HORUS Studio runs the same harness without a terminal. **Run** lists the committed suites, starts one headless job with live progress and a log tail, and refuses to start while a Studio world session is active. **Results** shows the per-cell, per-family and per-trial scorecard, and opens a trial's `score.json` or `manifest.json` in place. **Compare** opens the campaign comparison report and summarises up to four past runs side by side.
+
+The page discovers suites and runs from the bench directories and renders the public scorecard JSON, so new suites, families and score fields appear automatically. It is operator-laptop-only: the Drone board and the AI model cannot reach it. Live Gazebo and GTA V trials still belong on Koko; the page also inspects run bundles copied from there.
+
 ## Port-filtered link emulation
 
 HORUS-Bench uses port mode instead. It filters IPv4 loopback traffic to and from the Drone board's MCP port (normally 8000) and sets the uplink and downlink separately. This mode refuses protected simulator ports and a loopback root qdisc it does not own. Run `scripts/koko/netem/install.sh` once with `sudo` on Koko to install the restricted `/usr/local/sbin/horus-netem` wrapper. The following commands show its port mode:

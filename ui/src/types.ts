@@ -1,4 +1,4 @@
-export type NavId = "flight" | "worlds" | "settings" | "system";
+export type NavId = "flight" | "worlds" | "settings" | "system" | "bench";
 export type SettingsTab = "general" | "ai" | "phone";
 
 export interface Pose {
@@ -279,3 +279,133 @@ export interface LiveMap {
 export type MapSelection =
   | { kind: "point"; label: string; point: [number, number] }
   | { kind: "area"; label: string; points: Array<[number, number]> };
+
+// HORUS-Bench. The Studio renders these generically; new suites and scorecard fields
+// need no UI change. Optional/extra fields stay visible in the JSON detail views.
+export interface BenchSuite {
+  id: string;
+  path: string;
+  tier?: string;
+  split?: string;
+  families: string[];
+  instances: number;
+  arms: string[];
+  impairments: string[];
+  backend: string;
+  backends: string[];
+  n_per_condition?: number;
+  tau?: number;
+  planned_trials: number | null;
+  error?: string | null;
+}
+
+export interface BenchRunSummary {
+  id: string;
+  suite: string | null;
+  tier: string | null;
+  tau: number | null;
+  trials: number;
+  attempted?: number | null;
+  valid?: number | null;
+  excluded?: number | null;
+  has_scorecard: boolean;
+  has_compare: boolean;
+  modified_utc: string;
+}
+
+export type BenchJobStatus = "running" | "stopping" | "done" | "failed" | "stopped";
+
+export interface BenchJob {
+  id: string;
+  suite: string;
+  tier: string;
+  out: string;
+  status: BenchJobStatus;
+  completed: number;
+  planned: number | null;
+  started_at: string;
+  finished_at: string | null;
+  returncode: number | null;
+  error: string | null;
+  log_tail: string[];
+}
+
+export interface BenchSummary {
+  trials: number;
+  valid: number;
+  success: number;
+  success_rate: number | null;
+  success_ci95: [number | null, number | null] | null;
+  mean_progress: number | null;
+  median_time_to_success_s: number | null;
+  with_violation: number;
+  with_takeover: number;
+  closest_actor_m: number | null;
+  tokens: number | null;
+  cost_usd: number | null;
+}
+
+export interface BenchTrialRow {
+  trial: string;
+  instance_id: string;
+  family: string;
+  variant?: string | null;
+  cell: string;
+  arm?: string | null;
+  tier?: string | null;
+  provider?: string | null;
+  model?: string | null;
+  valid: boolean;
+  success: boolean;
+  outcome?: string | null;
+  checks_passed: number;
+  checks_total: number;
+  time_sim_s: number | null;
+  contacts?: unknown;
+  closest_actor_m: number | null;
+  violations?: string[];
+  takeovers?: string[];
+  model_step_s_p50?: number | null;
+  tokens: number | null;
+  cost_usd: number | null;
+  [key: string]: unknown;
+}
+
+export interface BenchScorecard {
+  run_dir: string;
+  suite: string | null;
+  cells: Record<string, BenchSummary>;
+  families: Record<string, BenchSummary>;
+  trial_rows: BenchTrialRow[];
+}
+
+export interface BenchOverview {
+  available: boolean;
+  bench_root: string;
+  suites_root: string;
+  protocol_url: string;
+  suites: BenchSuite[];
+  runs: BenchRunSummary[];
+  job: BenchJob | null;
+}
+
+export interface BenchRunComparisonEntry {
+  id: string;
+  suite: string | null;
+  trials: number;
+  summary: BenchSummary | null;
+  cells: Record<string, BenchSummary>;
+}
+
+export interface BenchRunComparison {
+  runs: BenchRunComparisonEntry[];
+}
+
+export interface BenchRunDetail {
+  id: string;
+  scorecard: BenchScorecard | null;
+  markdown: string | null;
+  campaign: Record<string, unknown> | null;
+  has_compare: boolean;
+  has_report: boolean;
+}

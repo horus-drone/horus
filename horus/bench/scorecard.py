@@ -90,6 +90,15 @@ def _summary(rows: list[Row]) -> Row:
     }
 
 
+def summarize_trials(rows: list[Row]) -> Row:
+    """Public summary for a list of ``trial_rows``; the Studio reuses it for cross-run views.
+
+    Keeping this in the scorecard module means a new score field is summarised once, in the same
+    place the per-suite scorecard already uses.
+    """
+    return _summary(rows)
+
+
 def build_scorecard(run_dir: Path) -> Row:
     """Collect every scored trial under ``run_dir`` into per-cell, per-family and per-trial rows."""
     run_dir = Path(run_dir)

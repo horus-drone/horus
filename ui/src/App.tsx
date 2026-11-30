@@ -1,6 +1,7 @@
 import {
   Box,
   Compass,
+  FlaskConical,
   Monitor,
   Moon,
   PanelLeft,
@@ -12,6 +13,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { horusApi, initToken, saveToken, subscribeEvents } from "./api";
+import { BenchmarksView } from "./components/BenchmarksView";
 import { FlightSettingsPanel } from "./components/FlightSettingsPanel";
 import { ManualFlightPanel } from "./components/ManualFlightPanel";
 import { MissionChatPanel } from "./components/MissionChatPanel";
@@ -76,6 +78,7 @@ const NAV_GROUPS: Array<{
   {
     heading: "Workspace",
     items: [
+      { id: "bench", label: "Benchmarks", icon: <FlaskConical size={16} strokeWidth={1.7} /> },
       { id: "settings", label: "Settings", icon: <Sliders size={16} strokeWidth={1.7} /> },
       { id: "system", label: "System & Logs", icon: <Settings size={16} strokeWidth={1.7} /> },
     ],
@@ -1049,6 +1052,10 @@ export function App() {
                 </div>
               </div>
             ))}
+
+          {nav === "bench" && (
+            <BenchmarksView token={token} studioStatus={studioStatus} events={events} />
+          )}
 
           {nav === "worlds" && (
             <WorldsView

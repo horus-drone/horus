@@ -199,6 +199,13 @@ class CommanderASGI:
             "/api/studio/grounder/stop",
             "/api/studio/phone",
             "/api/studio/phone/serve",
+            "/api/studio/bench",
+            "/api/studio/bench/run",
+            "/api/studio/bench/compare",
+            "/api/studio/bench/compare-runs",
+            "/api/studio/bench/artifact",
+            "/api/studio/bench/start",
+            "/api/studio/bench/stop",
         })
         if studio is not None:
             self._routes.update({
@@ -223,6 +230,13 @@ class CommanderASGI:
                 "/api/studio/grounder/stop": ("POST", self._studio_grounder_stop),
                 "/api/studio/phone": ("GET", self._studio_phone),
                 "/api/studio/phone/serve": ("POST", self._studio_phone_serve),
+                "/api/studio/bench": ("GET", self._studio_bench),
+                "/api/studio/bench/run": ("GET", self._studio_bench_run),
+                "/api/studio/bench/compare": ("GET", self._studio_bench_compare),
+                "/api/studio/bench/compare-runs": ("GET", self._studio_bench_compare_runs),
+                "/api/studio/bench/artifact": ("GET", self._studio_bench_artifact),
+                "/api/studio/bench/start": ("POST", self._studio_bench_start),
+                "/api/studio/bench/stop": ("POST", self._studio_bench_stop),
             })
 
         previous_callback = commander.event_callback
@@ -872,6 +886,114 @@ class CommanderASGI:
 
     async def _studio_runs(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         await _send_json(send, 200, {"runs": self.studio.list_runs()})
+
+    # HORUS-Bench is operator tooling: all routes are laptop-only and never on the Drone board.
+    async def _studio_bench(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, await asyncio.to_thread(self.studio.bench.overview))
+
+    async def _studio_bench_run(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        run_id = (query.get("id") or [""])[0]
+        try:
+            detail = await asyncio.to_thread(self.studio.bench.run_detail, run_id)
+        except (ValueError, OSError) as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, detail)
+
+    async def _studio_bench_compare(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        run_id = (query.get("id") or [""])[0]
+        try:
+            html = await asyncio.to_thread(self.studio.bench.compare_html, run_id)
+        except (ValueError, OSError) as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        body = html.encode("utf-8")
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", b"text/html; charset=utf-8"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+    async def _studio_bench_compare_runs(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        ids = [item.strip() for item in (query.get("ids") or [""])[0].split(",") if item.strip()]
+        try:
+            result = await asyncio.to_thread(self.studio.bench.compare_runs, ids)
+        except (ValueError, OSError) as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, result)
+
+    async def _studio_bench_artifact(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        run_id = (query.get("id") or [""])[0]
+        relpath = (query.get("path") or [""])[0]
+        try:
+            body, media_type = await asyncio.to_thread(self.studio.bench.artifact, run_id, relpath)
+        except (ValueError, OSError) as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await send({
+            "type": "http.response.start",
+            "status": 200,
+            "headers": [
+                (b"content-type", media_type.encode("ascii")),
+                (b"content-length", str(len(body)).encode("ascii")),
+                (b"cache-control", b"no-store"),
+                (b"x-content-type-options", b"nosniff"),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+    async def _studio_bench_start(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        suite = payload.get("suite")
+        if not isinstance(suite, str) or not suite.strip():
+            await _send_json(send, 400, {"error": "suite must be a non-empty string"})
+            return
+        family = payload.get("family")
+        if family is not None and (not isinstance(family, str) or not family.strip()):
+            await _send_json(send, 400, {"error": "family must be a non-empty string"})
+            return
+        limit = payload.get("limit")
+        if limit is not None:
+            if type(limit) is not int or limit <= 0:
+                await _send_json(send, 400, {"error": "limit must be a positive integer"})
+                return
+        try:
+            result = self.studio.bench.start(suite.strip(), family=family or None, limit=limit)
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, result)
+
+    async def _studio_bench_stop(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, self.studio.bench.stop())
 
     async def _studio_capabilities(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
