@@ -5,6 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from horus.flight.readiness import (
+    READINESS_MAX_AGE_S,
+    latest_takeoff_diagnostic,
+    position_wait_reason,
+)
+
 
 def list_serial_ports() -> list[dict[str, str]]:
     """Return available USB/UART serial ports across Windows and Linux."""
@@ -56,12 +62,34 @@ def run_preflight(
         "detail": f"Age {age:.2f}s" if isinstance(age, (int, float)) else "No pose timestamp",
     })
 
-    ekf_ok = bool(vehicle.get("ekf_ok", True)) and vehicle.get("pose") is not None
+    diagnostic = None if vehicle.get("armed") else latest_takeoff_diagnostic(vehicle, positions_only=True)
+    wait_reason = position_wait_reason(vehicle, diagnostic)
+    readiness_ages = [
+        vehicle.get(f"{signal}_age_s")
+        for signal in ("ekf_position", "prearm")
+        if vehicle.get(f"{signal}_ok") is not None
+    ]
+    ekf_status = "pass"
+    if vehicle.get("pose") is None:
+        ekf_status = "fail"
+        ekf_detail = "Waiting for EKF3 convergence (no local position yet)"
+    elif wait_reason:
+        ekf_status = "warn"
+        ekf_detail = wait_reason[0].upper() + wait_reason[1:]
+        if diagnostic:
+            ekf_detail += f" (ArduPilot: {diagnostic[0]})"
+    elif not readiness_ages:
+        ekf_detail = "ArduPilot readiness not reported"
+    elif any(age is None or age > READINESS_MAX_AGE_S for age in readiness_ages):
+        ekf_status = "warn"
+        ekf_detail = "Waiting for fresh ArduPilot readiness telemetry"
+    else:
+        ekf_detail = "ArduPilot reports readiness"
     items.append({
         "id": "ekf",
         "label": "EKF3 local position",
-        "status": "pass" if ekf_ok else "fail",
-        "detail": "Local NED pose active" if ekf_ok else "Waiting for EKF3 convergence",
+        "status": ekf_status,
+        "detail": ekf_detail,
     })
 
     battery = vehicle.get("battery_remaining_pct")

@@ -154,6 +154,7 @@ See the [CLI & Configuration reference](https://horus-drone.github.io/horus/refe
 
 - **Standalone 3D Test world:** Cross-platform Python/MuJoCo 3D simulation running real ArduCopter 4.7.1 SITL (`--model JSON`), 7-beam ToF proximity avoidance, stabilized 2-axis gimbal, textured SAR scenes, and an AprilTag `tag36h11` precision landing pad.
 - **HORUS Studio Control app:** Unified web dashboard with live annotated camera, 3D spectator view, offline-capable Tactical 2D Map, Fault Lab (latency and AI link-cut simulator), Manual Flight Pad, and multi-provider AI setup (OpenAI, Anthropic, Gemini, OpenRouter, Ollama, Claude Code CLI, OMP).
+  Pre-Flight shows ArduPilot readiness, and manual Take Off gives ArduPilot up to 90 seconds to become ready and complete the move. The timeline shows why take-off is waiting or expired.
 - **Latency-tolerant Camera vision:** Onboard YOLOv8n + OSNet ReID set-of-mark numbered targets, CSRT ring-buffer fast-forward compensation (`point()`), scene motion/region watches, and optional open-vocabulary grounding (`horus-grounder`).
 - **Bench to field:** Connect USB/telemetry radios directly in Studio, deploy `horus mcp` (`pip install -e ".[board]"`) on companion computers, attach Gazebo Harmonic or GTA V, or install the Tailscale phone PWA (`/?view=phone`).
 - **Crew:** a planner, pilot, spotter and safety officer under the commander, each with its own Drone board role token; one AI flight writer, one camera owner, and helpers a member can grow with `delegate` (see [Crew](https://horus-drone.github.io/horus/concepts/crew/)).

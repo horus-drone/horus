@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import threading
 import time
@@ -34,7 +35,8 @@ def test_goto_completes_only_at_measured_target_and_enters_guided_hold():
 def test_take_off_waits_for_guided_mode_and_arming_before_native_takeoff():
     flight = FakeFlight(Pose(0.0, 0.0, 0.2))
     gimbal = FakeGimbal()
-    executor = HorusExecutor(flight, _settings(), gimbal=gimbal, autostart=False)
+    event_bus = EventBus()
+    executor = HorusExecutor(flight, _settings(), gimbal=gimbal, autostart=False, event_bus=event_bus)
     task = executor.submit_skill("take_off", {"altitude_m": 2.0}, ttl_s=5.0)
 
     executor.tick()
@@ -63,6 +65,7 @@ def test_take_off_waits_for_guided_mode_and_arming_before_native_takeoff():
     final = executor.get_task_status(task_id)
     assert final["status"] == "succeeded"
     assert final["result"]["success"] is True
+    assert [event["kind"] for event in asyncio.run(event_bus.wait(0, 0))] == ["task_finished"]
     executor.close()
 
 
@@ -70,7 +73,8 @@ def test_take_off_retries_arming_after_prearm_rejection(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     flight = FakeFlight(Pose(0.0, 0.0, 0.2))
-    executor = HorusExecutor(flight, _settings(), autostart=False)
+    event_bus = EventBus()
+    executor = HorusExecutor(flight, _settings(), autostart=False, event_bus=event_bus)
     task_id = executor.submit_skill("take_off", {"altitude_m": 2.0}, ttl_s=30.0)["task_id"]
 
     flight._telemetry.mode = "GUIDED"
@@ -79,17 +83,103 @@ def test_take_off_retries_arming_after_prearm_rejection(monkeypatch):
     assert flight.commands.count(("arm",)) == 1
 
     # Arming was rejected by a pre-arm check: no retry before the interval, one retry after it.
+    position_error = 'Arm: Need Position Estimate "EKF3"'
+    monkeypatch.setattr(flight._telemetry, "as_dict", lambda: {
+        "ekf_position_ok": False, "ekf_position_age_s": 0.2,
+        "statustext": [position_error, "Unrelated telemetry"], "statustext_age_s": [0.2, 0.1],
+    })
     clock[0] += HorusExecutor.ARM_RETRY_INTERVAL_S / 2
     executor.tick()
     assert flight.commands.count(("arm",)) == 1
     clock[0] += HorusExecutor.ARM_RETRY_INTERVAL_S
     executor.tick()
     assert flight.commands.count(("arm",)) == 2
-    assert executor.get_task_status(task_id)["status"] == "running"
+    status = executor.get_task_status(task_id)
+    assert status["status"] == "running"
+    assert status["wait_reason"] == f"waiting for position estimate: {json.dumps(position_error)}"
+    events = asyncio.run(event_bus.wait(after_id=0, timeout_s=0.0))
+    waiting = [event for event in events if event["kind"] == "task_waiting"]
+    assert len(waiting) == 1
+    assert waiting[0]["summary"] == f"Take-off {status['wait_reason']}"
 
     flight._telemetry.armed = True
     executor.tick()
     assert flight.commands[-1] == ("takeoff", 2.0)
+    assert executor.get_task_status(task_id)["wait_reason"] is None
+    executor.close()
+
+
+def test_take_off_retries_unconfirmed_guided_and_arms_after_confirmation(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight()
+    event_bus = EventBus()
+    executor = HorusExecutor(flight, _settings(), autostart=False, event_bus=event_bus)
+    task_id = executor.submit_skill("take_off", {"altitude_m": 2.0}, ttl_s=90.0)["task_id"]
+
+    executor.tick()
+    failure = "Mode change to Guided failed: requires position"
+    monkeypatch.setattr(flight._telemetry, "as_dict", lambda: {
+        "statustext": [failure], "statustext_age_s": [0.1],
+    })
+    clock[0] += 2
+    executor.tick()
+    assert flight.commands == [("guided",)]
+    assert executor.get_task_status(task_id)["wait_reason"] == f'waiting for position estimate: "{failure}"'
+
+    clock[0] += HorusExecutor.MODE_CHANGE_CONFIRM_S
+    executor.tick()
+    assert flight.commands == [("guided",), ("guided",)]
+    flight._telemetry.mode = "GUIDED"
+    executor.tick()
+    assert flight.commands[-1] == ("arm",)
+    assert executor.get_state()["pilot_override"] is None
+    assert [event["kind"] for event in asyncio.run(event_bus.wait(0, 0))] == ["task_waiting"]
+    executor.close()
+
+
+@pytest.mark.parametrize("armed", [False, True])
+def test_take_off_does_not_retry_guided_over_a_mode_switch(monkeypatch, armed):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(armed=armed)
+    executor = HorusExecutor(flight, _settings(), autostart=False)
+    task_id = executor.submit_skill("take_off", {"altitude_m": 2.0}, ttl_s=90.0)["task_id"]
+    executor.tick()
+
+    flight._telemetry.mode = "LOITER"
+    clock[0] += HorusExecutor.MODE_CHANGE_CONFIRM_S + 1
+    executor.tick()
+    assert flight.commands == [("guided",)]
+    assert executor.get_task_status(task_id)["status"] == "cancelled"
+    assert executor.get_state()["pilot_override"] == ("LOITER" if armed else None)
+    executor.close()
+
+
+@pytest.mark.parametrize("mode", ["STABILIZE", "GUIDED"])
+def test_take_off_expiry_reports_latest_position_refusal_in_timeline(monkeypatch, mode):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(mode=mode)
+    event_bus = EventBus()
+    executor = HorusExecutor(flight, _settings(), autostart=False, event_bus=event_bus)
+    task_id = executor.submit_skill("take_off", {"altitude_m": 2.0}, ttl_s=5)["task_id"]
+    executor.tick()
+    executor.tick()
+    failure = "Arm: Need Position Estimate" if mode == "GUIDED" else "Mode change to Guided failed: requires position"
+    monkeypatch.setattr(flight._telemetry, "as_dict", lambda: {
+        "statustext": [failure], "statustext_age_s": [0.1],
+    })
+    clock[0] += 5
+    executor.tick()
+
+    status = executor.get_task_status(task_id)
+    assert status["status"] == "expired"
+    assert status["error"] == f'take-off expired waiting for position estimate: "{failure}"'
+    finished = [event for event in asyncio.run(event_bus.wait(0, 0)) if event["kind"] == "task_finished"]
+    assert [event["summary"] for event in finished] == [status["error"]]
+    assert flight.commands.count(("guided",)) == (0 if mode == "GUIDED" else 1)
+    assert ("hold",) not in flight.commands
     executor.close()
 
 

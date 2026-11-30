@@ -33,7 +33,7 @@ async def _poll_until(
 
 
 def get_task_status(ctx: ToolContext, task_id: str) -> str:
-    """Inspect an asynchronous task's state, TTL, errors, and requested/executed targets."""
+    """Inspect an asynchronous task's state, wait reason, errors, and requested/executed targets."""
     return to_json(ctx.executor.get_task_status(task_id))
 
 

@@ -61,6 +61,8 @@ class _EventWakePolicy:
 
     def admit(self, event: Mapping[str, Any], now: float) -> bool:
         kind = str(event.get("kind", ""))
+        if kind == "task_waiting":
+            return False
         if kind == "object_detected":
             data = event.get("data")
             label = str(data.get("label", "")).casefold() if isinstance(data, Mapping) else ""

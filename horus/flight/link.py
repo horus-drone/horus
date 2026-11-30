@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -84,6 +85,11 @@ class Telemetry:
     time_boot_updated_monotonic: float | None = None
     # Downward rangefinder reading (DISTANCE_SENSOR orientation 25): height above ground.
     ground_distance: DistanceSensor | None = None
+    ekf_position_ok: bool | None = None
+    ekf_position_updated_monotonic: float | None = None
+    prearm_ok: bool | None = None
+    prearm_updated_monotonic: float | None = None
+    statustext_updated_monotonic: tuple[float, ...] = ()
 
     def as_dict(self, now: float | None = None) -> dict[str, Any]:
         monotonic = time.monotonic() if now is None else now
@@ -110,6 +116,17 @@ class Telemetry:
             "ground_distance": None if self.ground_distance is None else asdict(self.ground_distance),
             # Status text is deliberately an untrusted quoted value at API boundaries.
             "statustext": list(self.statustext),
+            "statustext_age_s": [max(0.0, monotonic - ts) for ts in self.statustext_updated_monotonic],
+            "ekf_position_ok": self.ekf_position_ok,
+            "ekf_position_age_s": (
+                None if self.ekf_position_updated_monotonic is None
+                else max(0.0, monotonic - self.ekf_position_updated_monotonic)
+            ),
+            "prearm_ok": self.prearm_ok,
+            "prearm_age_s": (
+                None if self.prearm_updated_monotonic is None
+                else max(0.0, monotonic - self.prearm_updated_monotonic)
+            ),
             "heartbeat_age_s": (
                 None if self.heartbeat_monotonic is None
                 else max(0.0, monotonic - self.heartbeat_monotonic)
@@ -151,7 +168,11 @@ class MavlinkFlightLink:
         self._battery_remaining_pct: int | None = None
         self._battery_voltage_v: float | None = None
         self._proximity: dict[int, DistanceSensor] = {}
-        self._statustext: list[str] = []
+        self._statustext: deque[tuple[str, float]] = deque(maxlen=20)
+        self._ekf_position_ok: bool | None = None
+        self._ekf_position_updated_monotonic: float | None = None
+        self._prearm_ok: bool | None = None
+        self._prearm_updated_monotonic: float | None = None
         self._ground_distance: DistanceSensor | None = None
         self._last_received_monotonic = time.monotonic()
         self._last_observed_at = datetime.now(timezone.utc).isoformat()
@@ -235,6 +256,7 @@ class MavlinkFlightLink:
             mavlink.MAVLINK_MSG_ID_DISTANCE_SENSOR,
             mavlink.MAVLINK_MSG_ID_BATTERY_STATUS,
             mavlink.MAVLINK_MSG_ID_SYS_STATUS,
+            mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT,
             mavlink.MAVLINK_MSG_ID_STATUSTEXT,
         )
         try:
@@ -333,6 +355,21 @@ class MavlinkFlightLink:
                 self._battery_remaining_pct = remaining if 0 <= remaining <= 100 else None
                 voltage = int(message.voltage_battery)
                 self._battery_voltage_v = voltage / 1000.0 if voltage > 0 else None
+                prearm = load_mavutil().mavlink.MAV_SYS_STATUS_PREARM_CHECK
+                present = int(getattr(message, "onboard_control_sensors_present", 0))
+                health = int(getattr(message, "onboard_control_sensors_health", 0))
+                self._prearm_ok = bool(health & prearm) if present & prearm else None
+                self._prearm_updated_monotonic = now if self._prearm_ok is not None else None
+            elif kind == "EKF_STATUS_REPORT":
+                mavlink = load_mavutil().mavlink
+                flags = int(message.flags)
+                position = (
+                    mavlink.EKF_POS_HORIZ_ABS
+                    | mavlink.EKF_PRED_POS_HORIZ_ABS
+                    | mavlink.EKF_PRED_POS_HORIZ_REL
+                )
+                self._ekf_position_ok = bool(flags & position)
+                self._ekf_position_updated_monotonic = now
             elif kind == "BATTERY_STATUS":
                 remaining = int(message.battery_remaining)
                 self._battery_remaining_pct = remaining if 0 <= remaining <= 100 else None
@@ -359,8 +396,7 @@ class MavlinkFlightLink:
                     text = text.decode("utf-8", errors="replace")
                 text = str(text).rstrip("\x00")
                 if text:
-                    self._statustext.append(text)
-                    self._statustext = self._statustext[-20:]
+                    self._statustext.append((text, now))
 
     def _accept_heartbeat(self, message: Any, now: float | None = None) -> None:
         mavutil = load_mavutil()
@@ -386,7 +422,12 @@ class MavlinkFlightLink:
                 battery_remaining_pct=self._battery_remaining_pct,
                 battery_voltage_v=self._battery_voltage_v,
                 proximity=tuple(sorted(self._proximity.values(), key=lambda value: value.orientation)),
-                statustext=tuple(self._statustext),
+                statustext=tuple(text for text, _ in self._statustext),
+                statustext_updated_monotonic=tuple(ts for _, ts in self._statustext),
+                ekf_position_ok=self._ekf_position_ok,
+                ekf_position_updated_monotonic=self._ekf_position_updated_monotonic,
+                prearm_ok=self._prearm_ok,
+                prearm_updated_monotonic=self._prearm_updated_monotonic,
                 heartbeat_monotonic=self._heartbeat_monotonic,
                 heading_deg=self._heading_deg,
                 pose_updated_monotonic=self._pose_updated_monotonic,

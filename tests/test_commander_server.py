@@ -879,6 +879,17 @@ def test_wait_only_events_are_neither_mirrored_nor_wake_the_mission():
     assert len(messages) == 1 and "goto succeeded" in messages[0] and "terms" not in messages[0]
 
 
+def test_take_off_wait_reaches_the_control_app_without_waking_the_mission():
+    summary = 'Take-off waiting for position estimate: "Arm: Need Position Estimate"'
+    messages, mirrored = _pump_one_batch([
+        {"id": 1, "time": "t", "kind": "task_waiting", "summary": summary, "data": {}},
+        {"id": 2, "time": "t", "kind": "task_finished", "summary": "take_off succeeded", "data": {}},
+    ])
+
+    assert len(messages) == 1 and "take_off succeeded" in messages[0] and summary not in messages[0]
+    assert [event["summary"] for event in mirrored] == [summary, "take_off succeeded"]
+
+
 def test_commander_service_reads_the_mcp_token_from_the_configured_auth_token_env(
     monkeypatch, capsys, tmp_path
 ):
