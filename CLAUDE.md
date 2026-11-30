@@ -58,7 +58,11 @@
 
 - Never touch the lecture deliverables `docs/course/` and `docs/paf/`, or `annotated.jpg`,
   `omp-session-*.html`, `models/`, `data/`, `runs/`, `.venv-host/`.
-- Never `git push` without asking.
+- Team rule (2026-11-30): a change you are sure of, have tested yourself, and that passes all
+  tests (the unit suite file by file as above, plus `npm run build` in `ui/` when the UI changed)
+  goes straight to `main`: commit and push, no PR. Open a PR only when you want a review or are
+  unsure, and merge your own PR yourself once it is tested. Never force-push `main` or rewrite
+  its history.
 - Work with many atomic items runs as a seref_loop ledger `LOOP_<SLUG>.md` (see `PLAN.md`,
   "How to run a phase as a loop"); `LOOP_DIAGRAM_ALIGN.md` is the worked example.
 - Leave pick-up notes for the next session in `NEXT_SESSION.md`.
