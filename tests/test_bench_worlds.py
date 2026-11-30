@@ -237,6 +237,31 @@ def test_gta_world_request_json_shape_without_game(tmp_path: Path, monkeypatch: 
     }
 
 
+def test_gta_launch_failure_is_a_crash_that_stops_the_half_started_game(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The game process came up but never reached story mode: the trial must be a gta_crash (no
+    # TypeError from a heartbeat path that does not exist yet) and the game must be stopped.
+    actions: list[str] = []
+    running = [False]
+
+    def _fake_game(action: str) -> None:
+        actions.append(action)
+        if action == "start":
+            running[0] = True
+            raise RuntimeError("bash scripts/koko/gta_game.sh start exited 1")
+        running[0] = False
+
+    monkeypatch.setattr(gta_mod, "_game", _fake_game)
+    monkeypatch.setattr(gta_mod, "_game_running", lambda: running[0])
+    world = GtaWorld({"spot": "legion_square", "ambient": "controlled"})
+    with pytest.raises(RuntimeError, match="start exited 1"):
+        world.start(SimpleNamespace(), Path("unused"), None)
+    assert actions == ["start", "stop"]
+    assert world.health(Path("unused")) == "gta_crash"
+    # Health before spawn, with the game up: no heartbeat path exists yet, so nothing to judge.
+    running[0] = True
+    assert GtaWorld({"spot": "legion_square", "ambient": "controlled"}).health(Path("unused")) is None
+
+
 def test_scorer_identical_results_for_gazebo_and_gta_with_same_truth(tmp_path: Path) -> None:
     base_wall = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
     iso = lambda s: (base_wall + timedelta(seconds=s)).isoformat()

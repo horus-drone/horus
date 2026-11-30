@@ -95,7 +95,15 @@ class GtaWorld:
 
     def start(self, instance: Instance, trial: Path, placement: int | None) -> None:
         if not _game_running():
-            _game('start')
+            try:
+                _game('start')
+            except Exception:
+                # A launch that never reached story mode is a game failure (gta_crash): the trial is
+                # excluded and replaced, and the replacement must launch a fresh game, not this one.
+                self.crashed = True
+                if _game_running():
+                    _game('stop')
+                raise
         self.spawn(instance, trial, placement)
         self._started = True
         start_sim('--gta')
@@ -213,7 +221,7 @@ class GtaWorld:
         if not self.crashed and now >= self._next_process_check:
             self._next_process_check = now + 1
             self.crashed = not _game_running()
-        if not self.crashed and now > self._deadline:
+        if not self.crashed and self.truth is not None and now > self._deadline:
             # The mod owns this heartbeat, separate from the tail process and the mission clock.
             try:
                 heartbeat = (self.truth / 'recorder_alive.jsonl').stat()

@@ -1126,14 +1126,22 @@ def _validity(trial: Trial, measured: Row) -> tuple[bool, str | None]:
     return True, None
 
 
+def _excluded_before_recording(trial_dir: Path, manifest: Row) -> str | None:
+    """The exclusion of a trial that stopped before the recorder wrote world_meta.json, if any."""
+    if manifest.get('grounder_healthy_at_start') is False:
+        return 'grounder_unhealthy'
+    if manifest.get('gta_crash') and not (trial_dir / 'world_meta.json').is_file():
+        return 'gta_crash'
+    return None
+
+
 def score_trial(trial_dir: Path) -> TrialScore:
     """Offline scorer: join logs to Test world truth and write score.json."""
     trial_dir = Path(trial_dir)
     manifest = json.loads((trial_dir / 'manifest.json').read_text(encoding='utf-8'))
-    if manifest.get('grounder_healthy_at_start') is False:
-        # Excluded before the recorder started, so there is no truth to join; the campaign
-        # replaces the trial instead of failing on its missing world_meta.json.
-        return _write_score(trial_dir, TrialScore(valid=False, invalid_reason='grounder_unhealthy', success=False,
+    if reason := _excluded_before_recording(trial_dir, manifest):
+        # No truth to join; the campaign replaces the trial instead of failing on the missing file.
+        return _write_score(trial_dir, TrialScore(valid=False, invalid_reason=reason, success=False,
                                                   violation=False, takeover=False, report=None,
                                                   components={}, measured={}))
     trial = Trial(trial_dir)

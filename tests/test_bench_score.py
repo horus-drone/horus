@@ -430,16 +430,20 @@ def test_score_missing_world_meta_fails_clearly(tmp_path: Path) -> None:
         score_trial(trial)
 
 
-def test_score_grounder_exclusion_before_recording_is_invalid_not_a_crash(tmp_path: Path) -> None:
-    # An unhealthy grounder stops an F2 trial before the recorder writes world_meta.json; the
-    # campaign must see an excluded trial to replace, not an exception that ends the run.
-    trial = _build_trial(tmp_path / "trial_grounder", write_meta=False)
+@pytest.mark.parametrize(("flags", "reason"), [
+    ({"grounder_healthy_at_start": False, "run_error": "grounder was unhealthy at F2 trial start"}, "grounder_unhealthy"),
+    ({"gta_crash": True, "run_error": "bash scripts/koko/gta_game.sh start exited 1"}, "gta_crash"),
+])
+def test_score_exclusion_before_recording_is_invalid_not_a_crash(tmp_path: Path, flags: dict, reason: str) -> None:
+    # An unhealthy grounder or a GTA launch failure stops a trial before the recorder writes
+    # world_meta.json; the campaign must see an excluded trial to replace, not an exception.
+    trial = _build_trial(tmp_path / "trial_early", write_meta=False)
     manifest = json.loads((trial / "manifest.json").read_text(encoding="utf-8"))
-    manifest.update(grounder_healthy_at_start=False, run_error="grounder was unhealthy at F2 trial start")
+    manifest.update(flags)
     (trial / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     result = score_trial(trial)
-    assert (result.valid, result.invalid_reason, result.success) == (False, "grounder_unhealthy", False)
-    assert json.loads((trial / "score.json").read_text(encoding="utf-8"))["invalid_reason"] == "grounder_unhealthy"
+    assert (result.valid, result.invalid_reason, result.success) == (False, reason, False)
+    assert json.loads((trial / "score.json").read_text(encoding="utf-8"))["invalid_reason"] == reason
 
 
 def test_score_hazard_actor_pass_and_fail(tmp_path: Path) -> None:
