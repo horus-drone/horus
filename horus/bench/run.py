@@ -604,9 +604,10 @@ def _trial(trial: Path, instance: Instance, arm: Arm, impairment: Impairment, ti
             manifest["grounder_healthy_at_start"] = _grounder_ready(config)
             if not manifest["grounder_healthy_at_start"]:
                 raise RuntimeError("grounder was unhealthy at F2 trial start")
+        # Spawn first: on Gazebo it also enables the camera's RTP stream, which the frame wait needs.
+        backend.spawn(instance, trial, placement)
         if instance.family in {"F2", "F3"}:
             asyncio.run(_ready_camera(tokens["main"]))
-        backend.spawn(instance, trial, placement)
         trial.joinpath("actors.jsonl").touch(exist_ok=True)
         asyncio.run(_capture(trial, instance, impairment, tier, backend, tokens, env, config, manifest,
                              command_token, sut_tree))

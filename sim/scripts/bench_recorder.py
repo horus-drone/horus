@@ -15,12 +15,12 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from scripts.gz_sim import contact_entries, header_stamp_s, pose_entries, sim_time_s, topic_messages
+from scripts.gz_sim import contact_entries, header_stamp_s, latest_messages, pose_entries, sim_time_s, topic_messages
 
 CONTACT_TOPIC = "/horus/airframe/contact"
 CAMERA_CHAIN = ("horus_iris", "iris_with_gimbal", "gimbal", "pitch_link")
@@ -127,7 +127,7 @@ class _Recorder:
             _write(self._alive_log, wall_utc=_wall_utc())
 
 
-def _stop_reader(process: subprocess.Popen[str], thread: threading.Thread) -> None:
+def _stop_reader(process: subprocess.Popen[Any], thread: threading.Thread) -> None:
     if process.poll() is None:
         process.terminate()
         try:
@@ -150,16 +150,21 @@ def _record(world: str, out: Path, names: frozenset[str], duration: float | None
         topics = [(f"{prefix}/stats", recorder.clock),
                   (f"{prefix}/dynamic_pose/info", recorder.dynamic_pose),
                   (CONTACT_TOPIC, recorder.contacts)]
+        full_topic = f"{prefix}/pose/info"
         if recorder.static_names:
             # Bench vehicles and props can be static models moved through set_pose, so
             # the full stream is needed continuously, not just for an initial position.
-            topics.append((f"{prefix}/pose/info", recorder.full_pose))
+            topics.append((full_topic, recorder.full_pose))
 
-        def read_topic(topic: str, process: subprocess.Popen[str],
+        def read_topic(topic: str, process: subprocess.Popen[Any],
                        handle: Callable[[str, str], None]) -> None:
             assert process.stdout is not None
             try:
-                for text, truncated in topic_messages(process.stdout):
+                # The full stream carries every world entity (hundreds of KB per message on a
+                # generated city) and only its newest state matters: skip the backlog.
+                messages = (((text, False) for text in latest_messages(process.stdout))
+                            if topic == full_topic else topic_messages(process.stdout))
+                for text, truncated in messages:
                     if stop.is_set():
                         return
                     if truncated:
@@ -172,9 +177,12 @@ def _record(world: str, out: Path, names: frozenset[str], duration: float | None
                 stop.set()
 
         for topic, handle in topics:
+            full = topic == full_topic
+            # Line buffering would cost the echo one write per line of a full-world message.
             process = subprocess.Popen(
-                ["stdbuf", "-oL", "gz", "topic", "-e", "-t", topic],
-                stdout=subprocess.PIPE, text=True, bufsize=1,
+                ["gz", "topic", "-e", "-t", topic] if full
+                else ["stdbuf", "-oL", "gz", "topic", "-e", "-t", topic],
+                stdout=subprocess.PIPE, text=not full, bufsize=-1 if full else 1,
             )
             thread = threading.Thread(target=read_topic, args=(topic, process, handle), daemon=True)
             thread.start()

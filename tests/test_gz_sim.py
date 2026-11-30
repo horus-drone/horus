@@ -8,7 +8,15 @@ from textwrap import dedent
 
 import pytest
 
-from scripts.gz_sim import _SimClock, contact_entries, header_stamp_s, pose_entries, sim_time_s, topic_messages
+from scripts.gz_sim import (
+    _SimClock,
+    contact_entries,
+    header_stamp_s,
+    latest_messages,
+    pose_entries,
+    sim_time_s,
+    topic_messages,
+)
 from sim.scripts import bench_recorder
 
 
@@ -107,6 +115,41 @@ def test_topic_stream_flags_oversized_messages_without_dropping_lines():
     assert all(text for text, _truncated in messages)
     assert "".join(text for text, _truncated in messages) == "".join(stream)
     assert messages[0][0].startswith("header {")
+
+
+class _Chunks:
+    """A pipe that hands out one prepared chunk per read, like an echo the reader lags."""
+
+    def __init__(self, *chunks: bytes) -> None:
+        self._chunks = list(chunks)
+
+    def read1(self, _size: int) -> bytes:
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+def _pose_v(sec: int, name: str) -> str:
+    return (f'header {{\n  stamp {{\n    sec: {sec}\n  }}\n}}\n'
+            f'pose {{\n  header {{\n    stamp {{\n      sec: {sec}\n    }}\n  }}\n'
+            f'  name: "{name}"\n  position {{\n    x: {sec}.0\n  }}\n}}\n')
+
+
+def test_latest_messages_skips_a_backlog_but_keeps_the_newest_whole_message():
+    first, second, third, fourth = (_pose_v(sec, "background") for sec in (1, 2, 3, 4))
+    backlog = (first + second + third).encode()
+    # One read delivers three whole messages plus the start of a fourth; the reader must
+    # yield only the newest whole one (sec 3), never split on the indented entity headers,
+    # and finish the fourth from the next read once its successor begins.
+    split = len(backlog) + 20
+    stream = _Chunks((backlog + fourth.encode())[:split], (fourth.encode() + first.encode())[20:])
+
+    messages = list(latest_messages(stream))
+
+    assert messages == [third, fourth]
+    assert [header_stamp_s(text) for text in messages] == [3.0, 4.0]
+    assert pose_entries(messages[1], names=frozenset({"background"}))["background"][0] == 4.0
+
+    with pytest.raises(RuntimeError, match="exceeded 25 bytes"):
+        list(latest_messages(_Chunks(first.encode()), max_message_bytes=25))
 
 
 # Representative Harmonic protobuf text, with default-zero fields omitted as in gz topic -e.
