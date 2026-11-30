@@ -61,7 +61,7 @@ HELPER_ALLOWED = frozenset({
 # tests/test_mcp_server_roles.py fails while a new tool is in neither set.
 HELPER_EXCLUDED = frozenset({
     "take_off", "goto", "move", "turn", "look", "hold", "rth", "land",
-    "operator_emergency", "operator_release", "set_camera_owner",
+    "operator_emergency", "operator_release", "operator_command", "set_camera_owner",
     "point", "set_vocabulary", "set_mode", "watch_region", "remove_region_watch",
     "mark_place", "cancel",
 })

@@ -16,7 +16,8 @@ from horus.config import CommanderSettings
 
 _MCP_TOOLS = [
     SimpleNamespace(name=name, description=f"{name} tool", inputSchema={"type": "object"})
-    for name in ("get_state", "wait_events", "wait_for_event", "hold", "operator_emergency", "operator_release")
+    for name in ("get_state", "wait_events", "wait_for_event", "hold",
+                 "operator_emergency", "operator_release", "operator_command")
 ]
 
 
@@ -164,9 +165,26 @@ def test_api_backend_offers_only_the_tools_claude_code_allows(monkeypatch, provi
 
     tools = requests[0]["tools"]
     names = [tool["function"]["name"] if provider == "openai" else tool["name"] for tool in tools]
-    assert {"wait_events", "operator_emergency", "operator_release", "get_map_index", "get_map_tile",
+    assert {"wait_events", "operator_emergency", "operator_release", "operator_command", "get_map_index", "get_map_tile",
             "get_live_map"} <= MODEL_DISALLOWED_TOOLS
     assert names == ["get_state", "wait_for_event", "hold"]
+
+
+@pytest.mark.parametrize("provider", ["openai", "anthropic"])
+def test_api_backend_refuses_unadvertised_operator_commands(monkeypatch, provider):
+    requests = []
+    arguments = {"action": "move", "arguments": {"forward_m": 1.0}}
+    _install_fake_provider(
+        monkeypatch, provider,
+        lambda index: ("tool", "operator_command", arguments) if index == 0 else ("text", "ok"),
+        requests, [],
+    )
+    session = _Session()
+    backend = _backend(provider, session)
+
+    assert asyncio.run(backend.send("[operator] hello")) == "ok"
+    assert session.calls == []
+    assert "operator_command is reserved for the Control app" in json.dumps(requests[1]["messages"][-1])
 
 
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])

@@ -371,8 +371,12 @@ export function App() {
       return false;
     }
     try {
-      await horusApi.manualMove(token, action, params);
-      toast.info(`Command sent: ${action}`);
+      const { result } = await horusApi.manualMove(token, action, params);
+      if (result && typeof result === "object" && "task_id" in result && typeof result.task_id === "string") {
+        toast.info(`Command queued: ${action}`, `Task ${result.task_id}`);
+      } else {
+        toast.info(`Command sent: ${action}`);
+      }
       return true;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -1028,6 +1032,7 @@ export function App() {
                       token={token}
                       running={running}
                       onManualMove={manualMove}
+                      onHold={() => void sendEmergency("hold")}
                       onOpenSettings={openSettings}
                     />
                   )}

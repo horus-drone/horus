@@ -223,9 +223,32 @@ def operator_release(ctx: ToolContext) -> str:
     return to_json(ctx.executor.release_operator_lock())
 
 
+def operator_command(
+    ctx: ToolContext, action: str, arguments: dict[str, Any], ttl_s: float | None = None,
+) -> str:
+    """For control apps only. Replace queued and running work with one base move.
+
+    Actions are take_off, move, turn and goto. Pass the corresponding tool's arguments
+    in the arguments object, with ttl_s separate. Release any operator emergency lock
+    first. Returns the asynchronous task for the new move.
+    """
+    allowed_arguments = {
+        "take_off": {"altitude_m", "heading_deg"},
+        "move": {"forward_m", "right_m", "up_m"},
+        "turn": {"heading_deg", "by_deg", "rate_deg_s"},
+        "goto": {"pose", "heading_deg"},
+    }
+    if action not in allowed_arguments:
+        raise ValueError("action must be take_off, move, turn or goto")
+    unexpected = arguments.keys() - allowed_arguments[action]
+    if unexpected:
+        raise ValueError(f"unexpected {action} arguments: {', '.join(sorted(unexpected))}")
+    return to_json(ctx.executor.submit_skill(action, arguments, ttl_s, replace=True))
+
+
 def register(mcp: Any, ctx: ToolContext) -> None:
     for function in (
         get_state, get_map, get_link_status, take_off, goto, move, turn, look, set_camera_owner,
-        hold, rth, land, operator_emergency, operator_release,
+        hold, rth, land, operator_emergency, operator_release, operator_command,
     ):
         ctx.tool(function)

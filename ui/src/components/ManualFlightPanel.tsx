@@ -10,12 +10,13 @@ interface Props {
   token: string;
   running: boolean;
   onManualMove: (action: string, params: Record<string, unknown>) => Promise<boolean> | void;
+  onHold: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
 }
 
-export function ManualFlightPanel({ token, running, onManualMove, onOpenSettings }: Props) {
+export function ManualFlightPanel({ token, running, onManualMove, onHold, onOpenSettings }: Props) {
   const [vocab, setVocab] = useState("red backpack, injured person");
-  const [pendingMove, setPendingMove] = useState<string | null>(null);
+  const [vocabBusy, setVocabBusy] = useState(false);
   const [grounder, setGrounder] = useState<GrounderStatus | null>(null);
   const [grounderBusy, setGrounderBusy] = useState<"start" | "stop" | null>(null);
   const toast = useToast();
@@ -24,12 +25,14 @@ export function ManualFlightPanel({ token, running, onManualMove, onOpenSettings
     horusApi.getGrounder(token).then(setGrounder).catch(() => {});
   }, [token]);
 
-  const runMove = async (key: string, action: string, params: Record<string, unknown>) => {
-    setPendingMove(key);
+  const updateVocabulary = async () => {
+    setVocabBusy(true);
     try {
-      await onManualMove(action, params);
+      await onManualMove("set_vocabulary", {
+        terms: vocab.split(",").map((s) => s.trim()).filter(Boolean),
+      });
     } finally {
-      setPendingMove(null);
+      setVocabBusy(false);
     }
   };
 
@@ -50,7 +53,7 @@ export function ManualFlightPanel({ token, running, onManualMove, onOpenSettings
   return (
     <div className="flex flex-1 flex-col gap-4 overflow-y-auto p-4">
       <p className="text-[13px] text-secondary">
-        Fly directly without AI keys. Sending any manual move clears operator lock automatically.
+        Each flight command replaces the current and queued moves. Hold stops flight and locks AI flight tools.
       </p>
 
       {/* Takeoff & Altitude */}
@@ -61,24 +64,21 @@ export function ManualFlightPanel({ token, running, onManualMove, onOpenSettings
             size="sm"
             variant="primary"
             disabled={!running}
-            loading={pendingMove === "takeoff"}
-            onClick={() => void runMove("takeoff", "take_off", { altitude_m: 2.0 })}
+            onClick={() => void onManualMove("take_off", { altitude_m: 2.0 })}
           >
             Take Off (2m)
           </Button>
           <Button
             size="sm"
             disabled={!running}
-            loading={pendingMove === "up"}
-            onClick={() => void runMove("up", "move", { up_m: 1.0 })}
+            onClick={() => void onManualMove("move", { up_m: 1.0 })}
           >
             Climb +1m
           </Button>
           <Button
             size="sm"
             disabled={!running}
-            loading={pendingMove === "down"}
-            onClick={() => void runMove("down", "move", { up_m: -0.8 })}
+            onClick={() => void onManualMove("move", { up_m: -0.8 })}
           >
             Descend -0.8m
           </Button>
@@ -93,45 +93,40 @@ export function ManualFlightPanel({ token, running, onManualMove, onOpenSettings
           <Button
             size="sm"
             disabled={!running}
-            loading={pendingMove === "fwd"}
-            onClick={() => void runMove("fwd", "move", { forward_m: 1.5 })}
+            onClick={() => void onManualMove("move", { forward_m: 1.5 })}
           >
-            {pendingMove !== "fwd" && <ArrowUp size={14} />} Fwd
+            <ArrowUp size={14} /> Fwd
           </Button>
           <div />
           <Button
             size="sm"
             disabled={!running}
-            loading={pendingMove === "left"}
-            onClick={() => void runMove("left", "move", { right_m: -1.5 })}
+            onClick={() => void onManualMove("move", { right_m: -1.5 })}
           >
-            {pendingMove !== "left" && <ArrowLeft size={14} />} Left
+            <ArrowLeft size={14} /> Left
           </Button>
           <Button
             size="sm"
             variant="primary"
             disabled={!running}
-            loading={pendingMove === "hold"}
-            onClick={() => void runMove("hold", "hold", {})}
+            onClick={onHold}
           >
             Hold
           </Button>
           <Button
             size="sm"
             disabled={!running}
-            loading={pendingMove === "right"}
-            onClick={() => void runMove("right", "move", { right_m: 1.5 })}
+            onClick={() => void onManualMove("move", { right_m: 1.5 })}
           >
-            Right {pendingMove !== "right" && <ArrowRight size={14} />}
+            Right <ArrowRight size={14} />
           </Button>
           <div />
           <Button
             size="sm"
             disabled={!running}
-            loading={pendingMove === "back"}
-            onClick={() => void runMove("back", "move", { forward_m: -1.5 })}
+            onClick={() => void onManualMove("move", { forward_m: -1.5 })}
           >
-            {pendingMove !== "back" && <ArrowDown size={14} />} Back
+            <ArrowDown size={14} /> Back
           </Button>
           <div />
         </div>
@@ -144,18 +139,16 @@ export function ManualFlightPanel({ token, running, onManualMove, onOpenSettings
           <Button
             size="sm"
             disabled={!running}
-            loading={pendingMove === "turn_l"}
-            onClick={() => void runMove("turn_l", "turn", { yaw_deg: -45 })}
+            onClick={() => void onManualMove("turn", { by_deg: -45 })}
           >
-            {pendingMove !== "turn_l" && <RotateCcw size={13} />} Turn Left 45°
+            <RotateCcw size={13} /> Turn Left 45°
           </Button>
           <Button
             size="sm"
             disabled={!running}
-            loading={pendingMove === "turn_r"}
-            onClick={() => void runMove("turn_r", "turn", { yaw_deg: 45 })}
+            onClick={() => void onManualMove("turn", { by_deg: 45 })}
           >
-            {pendingMove !== "turn_r" && <RotateCw size={13} />} Turn Right 45°
+            <RotateCw size={13} /> Turn Right 45°
           </Button>
         </div>
       </div>
@@ -175,15 +168,8 @@ export function ManualFlightPanel({ token, running, onManualMove, onOpenSettings
               size="sm"
               variant="primary"
               disabled={!running}
-              loading={pendingMove === "vocab"}
-              onClick={() =>
-                void runMove("vocab", "set_vocabulary", {
-                  terms: vocab
-                    .split(",")
-                    .map((s) => s.trim())
-                    .filter(Boolean),
-                })
-              }
+              loading={vocabBusy}
+              onClick={() => void updateVocabulary()}
             >
               Update
             </Button>

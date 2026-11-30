@@ -52,8 +52,12 @@ def test_shaped_session_delays_and_cuts_ai_calls_but_never_operator_safety() -> 
         with pytest.raises(ConnectionError, match="cut"):
             await shaped.call_tool("wait_events", {"after_id": 0})
 
-        # Operator emergency and release bypass the AI radio link shaper.
-        op_res = await shaped.call_tool("operator_emergency", {"action": "hold"})
-        assert op_res["tool"] == "operator_emergency"
+        for name, args in (
+            ("operator_emergency", {"action": "hold"}),
+            ("operator_release", {}),
+            ("operator_command", {"action": "move", "arguments": {"forward_m": 1}}),
+        ):
+            op_res = await shaped.call_tool(name, args)
+            assert op_res["tool"] == name
 
     asyncio.run(run())
