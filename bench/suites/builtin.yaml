@@ -1,0 +1,19 @@
+id: builtin
+tier: scripted
+split: smoke
+families:
+- F1
+- F5
+instances:
+- instances/builtin/f1_builtin_smoke_legs.yaml
+- instances/builtin/f5_builtin_smoke_preempt.yaml
+arms:
+- id: scripted
+  crew: full
+  config_overrides: {}
+impairments:
+- id: clean
+  up: 0ms
+  down: 0ms
+n_per_condition: 1
+tau: 0.7

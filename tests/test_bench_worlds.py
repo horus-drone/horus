@@ -18,6 +18,7 @@ from horus.bench.score import score_trial
 from horus.bench.spec import Actor, Instance
 from horus.bench.worlds import backend_for
 from horus.bench.worlds.base import read_world_meta, write_world_meta
+from horus.bench.worlds.builtin import BuiltinWorld
 from horus.bench.worlds.gazebo import GazeboWorld, asset_bounds
 from horus.bench.worlds.gta import GtaWorld
 import horus.bench.worlds.gta as gta_mod
@@ -83,7 +84,7 @@ def test_world_meta_validation_rejects_invalid(tmp_path: Path, mutator: Any) -> 
         write_world_meta(tmp_path, meta)
 
 
-def test_backend_for_selects_gazebo_or_gta() -> None:
+def test_backend_for_selects_builtin_gazebo_or_gta() -> None:
     def _inst(world: dict[str, Any]) -> Instance:
         return Instance(
             id="inst_1",
@@ -109,6 +110,39 @@ def test_backend_for_selects_gazebo_or_gta() -> None:
     assert isinstance(gta_world, GtaWorld)
     assert gta_world.world == "legion_square"
     assert gta_world.ambient == "controlled"
+
+    builtin_world = backend_for(_inst({"builtin": {"scene": "indoor_sar", "seed": 42}}))
+    assert isinstance(builtin_world, BuiltinWorld)
+    assert builtin_world.world == "builtin_indoor_sar_p42"
+    assert builtin_world.uses_docker is False
+    assert builtin_world.supports_netem is False
+
+
+def test_builtin_world_meta_and_state_payload_match_the_bench_contract(tmp_path: Path) -> None:
+    world = BuiltinWorld({"scene": "indoor_sar", "seed": 42})
+    meta = world.world_meta(None, tmp_path, {})  # type: ignore[arg-type]
+    write_world_meta(tmp_path, meta)
+
+    loaded = read_world_meta(tmp_path)
+    assert loaded["backend"] == "builtin"
+    assert loaded["world"] == "builtin_indoor_sar_p42"
+    camera = camera_from_meta(loaded)
+    assert (camera.width, camera.height) == (640, 480)
+    assert 0 < camera.hfov < math.pi
+    assert loaded["actors"] == {}
+
+    from horus.world.scenes import build_scene_bundle
+
+    bundle = build_scene_bundle("indoor_sar", tmp_path / "assets", seed=42)
+    from horus.world.physics import MuJoCoQuadWorld
+
+    physics = MuJoCoQuadWorld(bundle)
+    payload = physics.state_payload(["horus_iris", "pitch_link"])
+    assert payload["sim_s"] >= 0
+    assert set(payload["poses"]) == {"horus_iris", "pitch_link"}
+    for pose in payload["poses"].values():
+        assert len(pose) == 7 and all(math.isfinite(value) for value in pose)
+    assert isinstance(payload["contacts"], list)
 
 
 def test_catalog_and_gta_spots_load() -> None:

@@ -50,7 +50,9 @@ class Instance:
 
     @property
     def backend(self) -> str:
-        return 'gta' if 'gta' in self.world else 'gazebo'
+        if 'gta' in self.world:
+            return 'gta'
+        return 'builtin' if 'builtin' in self.world else 'gazebo'
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,8 +229,15 @@ def _criteria(raw: Any, field: str, keys: set[str]) -> dict[str, Any]:
 def _world(raw: Any) -> dict[str, Any]:
     from horus.bench.catalog import load_spots
 
-    world = _mapping(raw, 'world', keys={'canonical', 'kind', 'stratum', 'seed', 'gta'})
-    if 'gta' in world:
+    world = _mapping(raw, 'world', keys={'canonical', 'kind', 'stratum', 'seed', 'gta', 'builtin'})
+    if 'builtin' in world:
+        if set(world) != {'builtin'}:
+            raise ValueError('world.builtin cannot be combined with Gazebo or GTA world fields')
+        builtin = _mapping(world['builtin'], 'world.builtin', keys={'scene', 'seed'},
+                           required=('scene', 'seed'))
+        _text(builtin['scene'], 'world.builtin.scene')
+        _integer(builtin['seed'], 'world.builtin.seed')
+    elif 'gta' in world:
         if set(world) != {'gta'}:
             raise ValueError('world.gta cannot be combined with Gazebo world fields')
         gta = _mapping(world['gta'], 'world.gta', keys={'spot', 'ambient'}, required=('spot', 'ambient'))

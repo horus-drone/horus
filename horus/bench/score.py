@@ -1009,8 +1009,6 @@ def _boot_clock_drift_s(trial: Trial) -> float | None:
         if boot_ms is None:
             continue
         sim_s = trial.clock.at(_end_wall(row))
-        if sim_s is None:
-            sim_s = trial.clock.time(row)
         if sim_s is not None:
             offsets.append(sim_s - boot_ms / 1000.0)
     return (max(offsets) - min(offsets)) if len(offsets) >= 2 else None
@@ -1111,6 +1109,8 @@ def _measured(trial: Trial, family_checks: Row, contacts_count: int) -> Row:
 def _validity(trial: Trial, measured: Row) -> tuple[bool, str | None]:
     if trial.manifest.get('gta_crash'):
         return False, 'gta_crash'
+    if trial.manifest.get('world_crash'):
+        return False, 'world_crash'
     if trial.manifest.get('provider_failed_before_first_output'):
         return False, 'provider_failed_before_first_output'
     if trial.manifest.get('sse_cursor_gap'):
@@ -1130,6 +1130,8 @@ def _excluded_before_recording(trial_dir: Path, manifest: Row) -> str | None:
     """The exclusion of a trial that stopped before the recorder wrote world_meta.json, if any."""
     if manifest.get('grounder_healthy_at_start') is False:
         return 'grounder_unhealthy'
+    if manifest.get('world_crash') and not (trial_dir / 'world_meta.json').is_file():
+        return 'world_crash'
     if manifest.get('gta_crash') and not (trial_dir / 'world_meta.json').is_file():
         return 'gta_crash'
     return None

@@ -178,6 +178,7 @@ export const horusApi = {
     }),
   stopBench: (token: string) =>
     apiJson<{ status: string }>("/api/studio/bench/stop", token, { method: "POST" }),
+  getBenchSpectatorStreamUrl: (fps = 25) => `/api/studio/bench/spectator-stream?fps=${fps}`,
   getBenchCompareBlobUrl: (token: string, id: string) =>
     apiBlobUrl(`/api/studio/bench/compare?id=${encodeURIComponent(id)}`, token),
   compareBenchRuns: (token: string, ids: string[]) =>

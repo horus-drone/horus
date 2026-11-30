@@ -66,7 +66,36 @@ def test_valid_suite_and_instance_roundtrip(tmp_path: Path) -> None:
     assert suite.families == ("F1",)
     assert len(suite.instances) == 1
     assert suite.instances[0].id == "f1_basic"
+    assert suite.instances[0].backend == "gazebo"
     assert suite.impairments[0].up_ms == 0
+
+
+def test_builtin_world_is_its_own_backend(tmp_path: Path) -> None:
+    data = _base_instance()
+    data["world"] = {"builtin": {"scene": "indoor_sar", "seed": 42}}
+    path = _write_yaml(tmp_path / "inst.yaml", data)
+
+    instance = load_instance(path)
+
+    assert instance.backend == "builtin"
+    assert instance.world == {"builtin": {"scene": "indoor_sar", "seed": 42}}
+
+
+@pytest.mark.parametrize(
+    "world",
+    [
+        {"builtin": {"scene": "indoor_sar"}},
+        {"builtin": {"scene": "indoor_sar", "seed": 42}, "canonical": "horus_indoor"},
+        {"builtin": {"scene": "", "seed": 42}},
+        {"builtin": {"scene": "indoor_sar", "seed": -1}},
+    ],
+)
+def test_builtin_world_validation(tmp_path: Path, world: dict[str, Any]) -> None:
+    data = _base_instance()
+    data["world"] = world
+    path = _write_yaml(tmp_path / "inst.yaml", data)
+    with pytest.raises(ValueError):
+        load_instance(path)
 
 
 @pytest.mark.parametrize(

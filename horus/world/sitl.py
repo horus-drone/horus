@@ -125,6 +125,7 @@ class SitlProcess:
         home: tuple[float, float, float, float] = (-35.363262, 149.165237, 584.0, 0.0),
         sitl_binary: Path | None = None,
         default_parm: Path | None = None,
+        new_session: bool = True,
     ) -> None:
         self.run_dir = Path(run_dir)
         self.sitl_dir = self.run_dir / "sitl"
@@ -137,6 +138,7 @@ class SitlProcess:
         self.home = home
         self._sitl_binary = sitl_binary
         self._default_parm = default_parm
+        self._new_session = bool(new_session)
         self._process: subprocess.Popen[bytes] | None = None
         self._log_handle: object | None = None
 
@@ -189,7 +191,7 @@ class SitlProcess:
         log_file = log_path.open("wb")
         self._log_handle = log_file
         popen_kwargs: dict[str, object] = {}
-        if os.name == "posix":
+        if os.name == "posix" and self._new_session:
             popen_kwargs["start_new_session"] = True
         self._process = subprocess.Popen(
             argv,

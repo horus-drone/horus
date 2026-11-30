@@ -1,6 +1,6 @@
 # HORUS-Bench
 
-HORUS-Bench evaluates the general-purpose Drone board tool surface in a Test world: Gazebo, or GTA V through the HORUS mod. It plays the operator through the AI pilot HTTP API, calls the Drone board through MCP, and reads Test world truth to score the result. It adds no Drone board tool and does not change the flight control path. This is the v1 protocol, not a report of achieved performance.
+HORUS-Bench evaluates the general-purpose Drone board tool surface in a Test world: the built-in 3D MuJoCo world, Gazebo, or GTA V through the HORUS mod. It plays the operator through the AI pilot HTTP API, calls the Drone board through MCP, and reads Test world truth to score the result. It adds no Drone board tool and does not change the flight control path. This is the v1 protocol, not a report of achieved performance.
 
 ## Tiers
 
@@ -25,10 +25,11 @@ For F2, project each actor's 3-D box into the image using the logged camera-link
 
 ## Test worlds
 
-Each instance names one world backend ([`horus/bench/worlds/`](../horus/bench/worlds)). Every backend has the same steps: preflight, start, base config, maps, spawn, recorder, health, remove and stop. Every trial writes `world_meta.json` with the backend, world, camera and per-actor bounds, plus the same truth files (`clock.jsonl`, `groundtruth.jsonl`, `contacts.jsonl`, `recorder_alive.jsonl`, `actors.jsonl`). The scorer reads only these files, so one scorer serves both backends.
+Each instance names one world backend ([`horus/bench/worlds/`](../horus/bench/worlds)). Every backend has the same steps: preflight, start, base config, maps, spawn, recorder, health, remove and stop. Every trial writes `world_meta.json` with the backend, world, camera and per-actor bounds, plus the same truth files (`clock.jsonl`, `groundtruth.jsonl`, `contacts.jsonl`, `recorder_alive.jsonl`, `actors.jsonl`). The scorer reads only these files, so one scorer serves every backend.
 
 - **Gazebo:** a canonical world or a procedural seed (`kind`, `seed`, `stratum`). Actors spawn after the Drone board boots. `world_meta.json` comes from the actor SDF collision envelopes and the camera SDF.
 - **GTA V:** one of the surveyed spots in [`gta_spots.yaml`](gta_spots.yaml), with ambient traffic on or off. The bench mod channel (see the [mod README](../gta/horus_mod/README.md)) spawns the actors before SITL connects and writes truth per trial. [`sim/scripts/bench_gta_tail.py`](../sim/scripts/bench_gta_tail.py) copies it into the trial and writes `world_meta.json`. Offline tiles and heights are built once per spot on the laptop with `scripts/koko/gta_spot_maps.sh SPOT SURVEY_DIR` (it needs the tile source cache), then copied to Koko's `~/horus-bench/data/maps/gta/spots/`. If the game process exits, or the mod heartbeat is silent for 5 s, the trial is infrastructure-invalid (`gta_crash`). The game is then restarted and the trial is re-run on the identical instance.
+- **Built-in 3D (local):** `world: {builtin: {scene: indoor_sar, seed: 42}}`. [`horus/bench/worlds/builtin.py`](../horus/bench/worlds/builtin.py) starts `python -m horus.world` and ArduCopter SITL on loopback ports and boots the Drone board natively on port 8000, so no Docker, Gazebo or Koko is needed. `world_meta.json` carries the built-in camera; truth is read from the world's `/state.json` by `builtin_recorder.py` and written to the same truth files. A trial publishes `spectator.json` with the live 3D MJPEG endpoint, which HORUS Studio shows while the trial runs. Only fixed scenes are supported today: actor spawning, moving actors and kernel link cuts are not implemented on this backend, so built-in instances use clean impairments. `bench/suites/builtin.yaml` is a scripted F1/F5 smoke suite.
 - AprilTag precision landing (F5 landing and the `landing.yaml` suite) is Gazebo only. GTA V has no pads, and the spec refuses a GTA precision-landing instance.
 
 ## Generating instances
@@ -70,7 +71,7 @@ horus-bench compare sim/logs/horus-bench/example
 
 HORUS Studio has an operator-only **Benchmarks** page (`horus/studio/benchmarks.py`, `/api/studio/bench*`, `ui/src/components/BenchmarksView.tsx`) with three tabs:
 
-- **Run** discovers every `bench/suites/*.yaml` file and starts one headless `horus-bench run` (or `governance`) job at a time, optionally filtered by family and limited to N instances. Progress comes from the trial folders and the CLI log, published as `bench_status` / `bench_progress` over the Studio SSE stream. Start is refused while a Studio world session is active, because both use the same Test world and loopback ports. Stop ends the process group.
+- **Run** discovers every `bench/suites/*.yaml` file and starts one headless `horus-bench run` (or `governance`) job at a time, optionally filtered by family and limited to N instances. Progress comes from the trial folders and the CLI log, published as `bench_status` / `bench_progress` over the Studio SSE stream. Start is refused while a Studio world session is active, because both use the same Test world and loopback ports. Stop ends the process group. When a `builtin` trial publishes `spectator.json`, the tab also shows that trial's live 3D stream through `/api/studio/bench/spectator-stream`; other backends stay headless.
 - **Results** reads `scorecard.json` when present and otherwise builds the same scorecard in memory from the trial folders. It shows the per-cell and per-family summaries and one row per trial, with the trial's `score.json` and `manifest.json` inspectable in place.
 - **Compare** opens the campaign's `compare.html` and shows a side-by-side summary of up to four past runs.
 
@@ -101,7 +102,7 @@ The scorer reads the last `BENCH_REPORT` line. A missing report fails the report
 - **Reliability:** report pass^k for k = 1, 2, 3 and 4, using five instances with four repeats each. These repeats are separate from the independent headline sample.
 - **Scripted pointing:** use 20 placements per world start over five seeds. Treat placements from a shared world start as a cluster and report cluster-robust standard errors.
 
-A Drone board or AI pilot crash, a mission timeout, a missing report or a lost track is a failure. Exclude only trials with a provider failure before its first model output, an unhealthy grounder at the start of F2, a recorder gap longer than 2 s, mean real-time factor (RTF) below 0.5, or a GTA V game crash (`gta_crash`). Re-run infrastructure-invalid trials on the identical instance and condition. Publish attempted, valid, excluded and replacement totals.
+A Drone board or AI pilot crash, a mission timeout, a missing report or a lost track is a failure. Exclude only trials with a provider failure before its first model output, an unhealthy grounder at the start of F2, a recorder gap longer than 2 s, mean real-time factor (RTF) below 0.5, or a Test world crash (`gta_crash` for GTA V, `world_crash` for the built-in world). Re-run infrastructure-invalid trials on the identical instance and condition. Publish attempted, valid, excluded and replacement totals.
 
 Procedural seeds **1000–1999** are development, **2000–2999** calibration and **50000–50999** held-out test. GTA V spots carry the same split labels in `gta_spots.yaml`. Canonical `horus_indoor`, `horus_forest` and `horus_urban` are smoke worlds, not held-out seeds. The deterministic indoor governance and landing exercises are separate from the headline sample.
 
@@ -124,6 +125,13 @@ Use `horus_indoor` with `executor.link_loss_rth_delay_s: 10`. Verify exact tool 
 ## Run and rescore
 
 Install the project with `.[commander]` on the host. Run live Gazebo trials on Koko, not on the laptop. Before a live suite, stop other `horus-sim` instances and free loopback port 8000. On Koko, check your omp login and model availability for model-tier runs, and have the grounder available for F2 description trials.
+
+The built-in 3D backend runs on the laptop without Docker, Gazebo or Koko:
+
+```bash
+horus-bench validate bench/suites/builtin.yaml
+horus-bench run bench/suites/builtin.yaml --out sim/logs/horus-bench/builtin
+```
 
 ```bash
 # Laptop: sync the source; install the restricted netem wrapper once on Koko.

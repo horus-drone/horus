@@ -15,6 +15,7 @@ import type {
 import { Button } from "./common/Button";
 import { Field, Input, PageHeader, Section, Select, StatusBadge } from "./common/Surface";
 import { useToast } from "./common/Toast";
+import { VisualStage } from "./VisualStage";
 
 type BenchTab = "run" | "results" | "compare";
 
@@ -456,6 +457,31 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
                   </div>
                 )}
                 {job.error && <p className="mt-3 text-[13px] text-danger">{job.error}</p>}
+                {job.spectator?.url && (
+                  <div className="mt-4">
+                    <div className="mb-1.5 flex items-center justify-between text-[12px] text-muted">
+                      <span>Live 3D world · {job.spectator.scene ?? "built-in scene"}</span>
+                      {job.spectator.trial && <span className="font-mono">{job.spectator.trial}</span>}
+                    </div>
+                    <div className="h-[300px] overflow-hidden rounded-[10px] border border-border bg-canvas">
+                      <VisualStage
+                        key={job.spectator.trial ?? job.spectator.url}
+                        token={token}
+                        mode="3d"
+                        studioStatus={studioStatus}
+                        frame={null}
+                        events={[]}
+                        controlsDisabled
+                        onManualMove={() => {}}
+                        streamUrlOverride={horusApi.getBenchSpectatorStreamUrl(25)}
+                        emptyLabel="Waiting for the built-in 3D spectator stream…"
+                      />
+                    </div>
+                  </div>
+                )}
+                {job.spectator_error && (
+                  <p className="mt-3 text-[12.5px] text-warning">Spectator stream: {job.spectator_error}</p>
+                )}
                 {job.log_tail.length > 0 && (
                   <pre className="mt-3 max-h-44 overflow-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[11.5px] leading-relaxed text-secondary">
                     {job.log_tail.join("\n")}

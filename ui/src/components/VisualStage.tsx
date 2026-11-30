@@ -14,6 +14,9 @@ interface Props {
   events: TimelineEvent[];
   controlsDisabled?: boolean;
   onManualMove: (action: string, params: Record<string, unknown>) => void;
+  /** Render a fixed MJPEG endpoint instead of the Studio world session (bench trials). */
+  streamUrlOverride?: string;
+  emptyLabel?: string;
 }
 
 export function VisualStage({
@@ -24,6 +27,8 @@ export function VisualStage({
   events,
   controlsDisabled = false,
   onManualMove,
+  streamUrlOverride,
+  emptyLabel,
 }: Props) {
   const [preset, setPreset] = useState<"follow" | "overhead" | "orbit">("follow");
   const [showTof, setShowTof] = useState(true);
@@ -50,15 +55,18 @@ export function VisualStage({
   useEffect(() => {
     setHasCanvasFrame(false);
     setStreamFps(null);
-    if (!token || !isRunning) return;
+    if (!token) return;
+    if (!streamUrlOverride && !isRunning) return;
 
-    let streamUrl = "";
-    if (mode === "3d" && has3d) {
-      streamUrl = `/api/studio/spectator-stream?preset=${encodeURIComponent(preset)}&tof=${showTof ? 1 : 0}&fps=25`;
-    } else if (mode === "camera") {
-      streamUrl = "/api/frame/stream?fps=30";
-    } else {
-      return;
+    let streamUrl = streamUrlOverride || "";
+    if (!streamUrl) {
+      if (mode === "3d" && has3d) {
+        streamUrl = `/api/studio/spectator-stream?preset=${encodeURIComponent(preset)}&tof=${showTof ? 1 : 0}&fps=25`;
+      } else if (mode === "camera") {
+        streamUrl = "/api/frame/stream?fps=30";
+      } else {
+        return;
+      }
     }
 
     let frameCounter = 0;
@@ -97,7 +105,7 @@ export function VisualStage({
     return () => {
       stopStream();
     };
-  }, [mode, isRunning, has3d, token, preset, showTof]);
+  }, [mode, isRunning, has3d, token, preset, showTof, streamUrlOverride]);
 
   useEffect(() => {
     setSelectedAiViewId(null);
@@ -158,7 +166,8 @@ export function VisualStage({
 
         {mode === "3d" && !hasCanvasFrame && (
           <span className="text-[14px] text-muted">
-            {has3d ? "Connecting 3D spectator stream…" : "3D spectator view is only available in Built-in 3D mode."}
+            {emptyLabel
+              ?? (has3d ? "Connecting 3D spectator stream…" : "3D spectator view is only available in Built-in 3D mode.")}
           </span>
         )}
 

@@ -328,6 +328,8 @@ export interface BenchJob {
   returncode: number | null;
   error: string | null;
   log_tail: string[];
+  spectator: { url: string; frame_url?: string; scene?: string; trial?: string } | null;
+  spectator_error: string | null;
 }
 
 export interface BenchSummary {

@@ -70,11 +70,12 @@ def _port_open(port: int) -> bool:
         return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
-def check_idle(*, model: bool = False) -> None:
-    containers = run_command("docker", "ps", "-a", "--format", "{{.Names}}", capture=True).stdout.splitlines()
-    occupied = [name for name in containers if name == CONTAINER or name.startswith("horus-board-")]
-    if occupied:
-        raise RuntimeError(f"{', '.join(occupied)} already exists; stop the previous benchmark world and board")
+def check_idle(*, model: bool = False, containers: bool = True) -> None:
+    if containers:
+        names = run_command("docker", "ps", "-a", "--format", "{{.Names}}", capture=True).stdout.splitlines()
+        occupied = [name for name in names if name == CONTAINER or name.startswith("horus-board-")]
+        if occupied:
+            raise RuntimeError(f"{', '.join(occupied)} already exists; stop the previous benchmark world and board")
     for port in (PORT, COMMAND_PORT) if model else (PORT,):
         if _port_open(port):
             raise RuntimeError(f"bench requires unused loopback port {port}")
@@ -152,7 +153,7 @@ def board_tokens(crew: str) -> tuple[dict[str, str], dict[str, str]]:
     return tokens, env
 
 
-def boot_board(trial: Path, tokens: dict[str, str], sut_tree: str | None = None) -> None:
+def boot_container_board(trial: Path, tokens: dict[str, str], sut_tree: str | None = None) -> None:
     (trial / "board").mkdir(exist_ok=True)
     stdin = "\n".join(tokens.get(role, "") for role in ("main", *(role.name for role in CREW_ROLES))) + "\n"
     run_command("scripts/koko/start_mcp.sh", CONTAINER, container_path(trial / "config.yaml"), "INFO",
@@ -174,6 +175,12 @@ def trial_schedule(instance: Instance, impairment: Impairment) -> tuple[Schedule
             schedule.extend((ScheduleItem(onset, "cut"), ScheduleItem(onset + duration, "restore")))
             onset += duration + 5
     return tuple(sorted(schedule, key=lambda item: item.at_sim_s))
+
+
+def needs_netem(impairment: Impairment) -> bool:
+    """True when a trial configures the kernel link shaper instead of a clean loopback."""
+    return bool(impairment.up_ms or impairment.down_ms or impairment.loss_pct is not None
+                or impairment.gemodel or impairment.cuts_s)
 
 
 def _config(backend: WorldBackend, arm: Arm, commander: dict) -> dict:
@@ -394,7 +401,7 @@ async def _ready_camera(token: str) -> None:
 
 async def _mission(trial: Path, instance: Instance, schedule: tuple[ScheduleItem, ...], clock: Clock,
                    recorder, execute: Callable[[], Awaitable[dict]], emergency: Callable[[str], Awaitable[Any]],
-                   manifest: dict, health: Callable[[], str | None], commander=None) -> None:
+                   manifest: dict, health: Callable[[], str | None], commander=None, *, netem: bool = True) -> None:
     log = JsonlEventLog(trial / "schedule.jsonl")
     start = clock.read()
     if start is None:
@@ -423,6 +430,8 @@ async def _mission(trial: Path, instance: Instance, schedule: tuple[ScheduleItem
                           "scheduled_offset_sim_s": item.at_sim_s}
                 log.append(record)
                 if item.action in {"cut", "restore"}:
+                    if not netem:
+                        raise RuntimeError("this Test world backend does not support kernel link cuts")
                     await asyncio.to_thread(run_command, *NETEM, "port-" + item.action, str(PORT))
                 else:
                     await emergency(item.action.removeprefix("emergency_"))
@@ -445,11 +454,13 @@ async def _mission(trial: Path, instance: Instance, schedule: tuple[ScheduleItem
                     return
             await asyncio.sleep(0.05)
     finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+        # Let the recorder write a final clock sample so the last board event is inside clock coverage.
+        await asyncio.sleep(0.35)
         manifest["end_sim_s"] = clock.read()
         manifest["mission_ended_at"] = utc_now()
         manifest["rtf_mean"] = clock.rtf(start, manifest["end_sim_s"] or start)
-        work.cancel()
-        await asyncio.gather(work, return_exceptions=True)
 
 
 def _redact(value: Any, tokens: tuple[str, ...]) -> Any:
@@ -500,12 +511,17 @@ async def _capture(trial: Path, instance: Instance, impairment: Impairment, tier
         except TimeoutError:
             manifest["recorder_gap"] = True
             raise
-        manifest["netem_before"] = _netem_show()
-        write_json(trial / "netem_before.json", manifest["netem_before"])
-        manifest["netem_up_attempted"] = True
-        await asyncio.to_thread(run_command, *NETEM, *netem_args(impairment, PORT))
-        shaped = _netem_show()
-        manifest["netem_seed_applied"] = seed_applied(shaped, impairment.seed)
+        manifest["netem_before"] = _netem_show() if backend.supports_netem else None
+        if backend.supports_netem:
+            write_json(trial / "netem_before.json", manifest["netem_before"])
+            manifest["netem_up_attempted"] = True
+            await asyncio.to_thread(run_command, *NETEM, *netem_args(impairment, PORT))
+            shaped = _netem_show()
+            manifest["netem_seed_applied"] = seed_applied(shaped, impairment.seed)
+        elif needs_netem(impairment):
+            raise RuntimeError("this Test world backend does not support kernel link shaping; use a clean impairment")
+        else:
+            manifest["netem_skipped"] = True
         schedule = trial_schedule(instance, impairment)
         probe = asyncio.create_task(_rtt(trial / "rtt.jsonl", tokens["main"]))
         try:
@@ -515,7 +531,8 @@ async def _capture(trial: Path, instance: Instance, impairment: Impairment, tier
                         return await call_json(session, "operator_emergency", {"action": action})
 
                 await _mission(trial, instance, schedule, clock, recorder,
-                               lambda: scripted_mission(trial, instance, tokens), emergency, manifest, health)
+                               lambda: scripted_mission(trial, instance, tokens), emergency, manifest, health,
+                               netem=backend.supports_netem)
                 return
 
             env = {**os.environ, **role_env, "HORUS_MCP_URL": DEFAULT_MCP_URL,
@@ -553,7 +570,7 @@ async def _capture(trial: Path, instance: Instance, impairment: Impairment, tier
                         return await asyncio.to_thread(_post, "/emergency", command_token, {"action": action})
 
                     await _mission(trial, instance, schedule, clock, recorder, execute, emergency, manifest,
-                                   health, commander)
+                                   health, commander, netem=backend.supports_netem)
                 finally:
                     stream.cancel()
                     await asyncio.gather(stream, return_exceptions=True)
@@ -562,10 +579,11 @@ async def _capture(trial: Path, instance: Instance, impairment: Impairment, tier
         finally:
             probe.cancel()
             await asyncio.gather(probe, return_exceptions=True)
-            manifest["netem_after"] = _netem_show()
-            write_json(trial / "netem_after.json", manifest["netem_after"])
-            await asyncio.to_thread(run_command, *NETEM, "port-down")
-            manifest["netem_up_attempted"] = False
+            if backend.supports_netem:
+                manifest["netem_after"] = _netem_show()
+                write_json(trial / "netem_after.json", manifest["netem_after"])
+                await asyncio.to_thread(run_command, *NETEM, "port-down")
+                manifest["netem_up_attempted"] = False
 
 
 def _trial(trial: Path, instance: Instance, arm: Arm, impairment: Impairment, tier: str,
@@ -578,7 +596,6 @@ def _trial(trial: Path, instance: Instance, arm: Arm, impairment: Impairment, ti
     command_token = secrets.token_urlsafe(32)
     credentials = (*tokens.values(), command_token)
     backend = backend_for(instance)
-    board = f"horus-board-{Path(sut_tree).name}" if sut_tree else None
     stage = {"started": False, "board": False, "spawned": False}
     header = {"world_backend": instance.backend, "sut_tree": sut_tree, **(extra or {})}
     manifest = {**build_manifest(instance=instance, arm=arm, impairment=impairment, tier=tier, source=source,
@@ -593,7 +610,7 @@ def _trial(trial: Path, instance: Instance, arm: Arm, impairment: Impairment, ti
             config["maps"] = maps
         (trial / "config.yaml").write_text(yaml.safe_dump(_redact(config, credentials)), encoding="utf-8")
         stage["board"] = True
-        boot_board(trial, tokens, sut_tree)
+        backend.boot_board(trial, tokens, env, sut_tree)
         roles = asyncio.run(_list_roles(tokens))
         manifest = {**build_manifest(instance=instance, arm=arm, impairment=impairment, tier=tier, source=source,
                                      config=config, omp_version=omp_version, roles=roles, tokens=credentials),
@@ -621,8 +638,8 @@ def _trial(trial: Path, instance: Instance, arm: Arm, impairment: Impairment, ti
             cleanup.append(lambda: run_command(*NETEM, "port-down", timeout=90))
         if stage["spawned"]:
             cleanup.append(backend.remove)
-        if board is not None and stage["board"]:
-            cleanup.append(lambda: run_command("docker", "rm", "--force", board, timeout=90))
+        if stage["board"]:
+            cleanup.append(backend.stop_board)
         if stage["started"]:
             cleanup.append(backend.stop)
         for step in cleanup:
@@ -660,8 +677,10 @@ def run_suite(suite_path: Path, out: Path, *, family: str | None = None, limit: 
     if not instances:
         raise ValueError("no instances match the selected family")
     out = output_dir(out)
-    check_idle(model=suite.tier == "model")
-    _netem_show()
+    containers = any(instance.backend != "builtin" for instance in instances)
+    check_idle(model=suite.tier == "model", containers=containers)
+    if containers or any(needs_netem(impairment) for impairment in suite.impairments):
+        _netem_show()
     omp_version = None
     if suite.tier == "model":
         commanders = [_config(backend_for(instances[0]), arm, {})["commander"] for arm in suite.arms]
@@ -737,8 +756,9 @@ def run_trial(row: TrialRow, out: Path) -> int:
         raise FileNotFoundError(f"{row.sut_tree}: sync the version first (sync_versions.sh)")
     arm = Arm(row.arm["id"], row.arm.get("config_overrides", {}), row.arm.get("crew", "full"))
     impairment = _row_impairment(row.impairment)
-    check_idle(model=suite.tier == "model")
-    _netem_show()
+    check_idle(model=suite.tier == "model", containers=instance.backend != "builtin")
+    if instance.backend != "builtin" or needs_netem(impairment):
+        _netem_show()
     omp_version = None
     if suite.tier == "model":
         commander = _config(backend_for(instance), arm, row.commander)["commander"]

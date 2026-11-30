@@ -206,6 +206,7 @@ class CommanderASGI:
             "/api/studio/bench/artifact",
             "/api/studio/bench/start",
             "/api/studio/bench/stop",
+            "/api/studio/bench/spectator-stream",
         })
         if studio is not None:
             self._routes.update({
@@ -237,6 +238,7 @@ class CommanderASGI:
                 "/api/studio/bench/artifact": ("GET", self._studio_bench_artifact),
                 "/api/studio/bench/start": ("POST", self._studio_bench_start),
                 "/api/studio/bench/stop": ("POST", self._studio_bench_stop),
+                "/api/studio/bench/spectator-stream": ("GET", self._studio_bench_spectator_stream),
             })
 
         previous_callback = commander.event_callback
@@ -994,6 +996,52 @@ class CommanderASGI:
 
     async def _studio_bench_stop(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         await _send_json(send, 200, self.studio.bench.stop())
+
+    async def _studio_bench_spectator_stream(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        try:
+            fps = max(1, min(30, int((query.get("fps") or ["25"])[0])))
+        except ValueError:
+            fps = 25
+        disconnect = asyncio.create_task(_wait_for_disconnect(receive))
+        stream = self.studio.bench.spectator_stream(fps=fps)
+        started = False
+        try:
+            first = None
+            try:
+                async with asyncio.timeout(8):
+                    first = await anext(stream, None)
+            except TimeoutError:
+                first = None
+            if first is None:
+                await _send_json(send, 503, {"error": "No built-in 3D bench spectator stream is active"})
+                return
+            await send({
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"multipart/x-mixed-replace; boundary=horusframe"),
+                    (b"cache-control", b"no-store"),
+                    (b"x-accel-buffering", b"no"),
+                ],
+            })
+            started = True
+            chunk = first
+            while chunk is not None:
+                if disconnect.done() or self.event_hub.closed:
+                    break
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+                async with asyncio.timeout(8):
+                    chunk = await anext(stream, None)
+            if not disconnect.done():
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        except (TimeoutError, StopAsyncIteration):
+            if started and not disconnect.done():
+                await send({"type": "http.response.body", "body": b"", "more_body": False})
+        finally:
+            await stream.aclose()
+            if not disconnect.done():
+                disconnect.cancel()
 
     async def _studio_capabilities(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))

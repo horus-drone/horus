@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import logging
 import math
 import os
@@ -216,6 +217,26 @@ class WorldCameraServer:
                                 break
                         return
                     if parsed.path != "/frame.jpg":
+                        if parsed.path == "/state.json":
+                            names = tuple(
+                                name.strip() for raw in qs.get("names", [])
+                                for name in raw.split(",") if name.strip()
+                            )
+                            try:
+                                body = json.dumps(cam_server.world.state_payload(names),
+                                                  separators=(",", ":"), allow_nan=False).encode("utf-8")
+                            except Exception as exc:
+                                self.send_response(500)
+                                self.end_headers()
+                                self.wfile.write(str(exc).encode("utf-8"))
+                                return
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/json")
+                            self.send_header("Content-Length", str(len(body)))
+                            self.send_header("Cache-Control", "no-store")
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
                         self.send_response(404)
                         self.end_headers()
                         return

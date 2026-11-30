@@ -76,6 +76,9 @@ class BenchJob:
     error: str | None = None
     process: BenchProcess | None = field(default=None, repr=False)
     task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    spectator: dict[str, Any] | None = field(default=None, repr=False)
+    spectator_task: asyncio.Task[Any] | None = field(default=None, repr=False)
+    spectator_error: str | None = field(default=None, repr=False)
 
     def public(self) -> dict[str, Any]:
         return {
@@ -91,6 +94,8 @@ class BenchJob:
             "returncode": self.returncode,
             "error": self.error,
             "log_tail": _tail(self.log_path),
+            "spectator": self.spectator,
+            "spectator_error": self.spectator_error,
         }
 
 
@@ -133,6 +138,26 @@ def _count_trials(out: Path) -> int:
     if not out.is_dir():
         return 0
     return sum(1 for _ in out.rglob("manifest.json"))
+
+
+def _trial_spectator(out: Path) -> dict[str, Any] | None:
+    """Read the newest trial's ``spectator.json``; built-in trials publish their MJPEG endpoint there."""
+    if not out.is_dir():
+        return None
+    newest: tuple[float, Path] | None = None
+    for path in out.rglob("spectator.json"):
+        try:
+            stamp = path.stat().st_mtime
+        except OSError:
+            continue
+        if newest is None or stamp > newest[0]:
+            newest = (stamp, path)
+    if newest is None:
+        return None
+    data = _read_json(newest[1])
+    if not isinstance(data, dict) or not isinstance(data.get("url"), str):
+        return None
+    return {"trial": newest[1].parent.name, **data}
 
 
 class BenchmarkStudio:
@@ -339,6 +364,7 @@ class BenchmarkStudio:
             loop = None
         if loop is not None:
             job.task = loop.create_task(self._monitor(job))
+            job.spectator_task = loop.create_task(self._watch_spectator(job))
         return job.public()
 
     def stop(self) -> dict[str, Any]:
@@ -346,22 +372,69 @@ class BenchmarkStudio:
         if job is None or job.status not in _ACTIVE:
             return {"status": "idle"}
         job.status = "stopping"
+        if job.spectator_task is not None:
+            job.spectator_task.cancel()
+            job.spectator_task = None
         self._publish({"kind": "bench_status", **job.public()})
         try:
             if job.process is not None:
                 job.process.stop()
         finally:
             job.status = "stopped"
+            job.spectator = None
             job.finished_at = _now()
             self._publish({"kind": "bench_status", **job.public()})
         return job.public()
 
     def close(self) -> None:
+        if self._job is not None:
+            for task in (self._job.spectator_task, self._job.task):
+                if task is not None:
+                    task.cancel()
+            self._job.spectator_task = self._job.task = None
         if self._job is not None and self._job.status in _ACTIVE:
             self.stop()
-        if self._job is not None and self._job.task is not None:
-            self._job.task.cancel()
-            self._job.task = None
+
+    async def _watch_spectator(self, job: BenchJob) -> None:
+        """Publish the current trial's built-in 3D MJPEG stream, when the backend has one."""
+        try:
+            while job.status in _ACTIVE:
+                await asyncio.sleep(self._poll_interval_s)
+                if job.status not in _ACTIVE:
+                    continue
+                found = _trial_spectator(job.out)
+                if found is None or found == job.spectator:
+                    continue
+                job.spectator = found
+                job.spectator_error = None
+                self._publish({"kind": "bench_status", **job.public()})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            job.spectator_error = str(exc) or type(exc).__name__
+            self._publish({"kind": "bench_status", **job.public()})
+
+    async def spectator_stream(self, *, fps: int = 25):
+        """Yield the active built-in bench spectator MJPEG chunks, if any; otherwise nothing."""
+        job = self._job
+        if job is None or job.spectator is None or job.status not in _ACTIVE:
+            return
+        url = str(job.spectator.get("url") or "")
+        if not url:
+            return
+        clamped = max(1, min(30, int(fps)))
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=None, trust_env=False) as client:
+                async with client.stream("GET", url, params={"fps": str(clamped), "tof": "0"}) as reply:
+                    if reply.status_code != 200:
+                        return
+                    async for chunk in reply.aiter_bytes(16384):
+                        if chunk:
+                            yield chunk
+        except (httpx.HTTPError, OSError):
+            return
 
     async def _monitor(self, job: BenchJob) -> None:
         while job.status in _ACTIVE:
@@ -381,6 +454,7 @@ class BenchmarkStudio:
         if code is not None and job.status == "running":
             job.returncode = code
             job.status = "done" if code == 0 else "failed"
+            job.spectator = None
             job.finished_at = _now()
             if code != 0 and job.error is None:
                 tail = _tail(job.log_path, lines=3)

@@ -81,10 +81,14 @@ def _sim_argv(script: str, *args: str) -> tuple[str, ...]:
 
 
 class GazeboWorld:
+    uses_docker = True
+    supports_netem = True
+
     def __init__(self, world: dict):
         self.spec = world
         self._actor_args: tuple[str, ...] | None = None
         self._started = False
+        self._board: str | None = None
         if 'canonical' in world:
             self.world = world['canonical']
             self._launch_args = (f'{self.world}.sdf',)
@@ -121,6 +125,18 @@ class GazeboWorld:
                 'heights_path': container_path(maps / 'heights'),
                 'origin_latitude_deg': flight.get('global_origin_latitude_deg', -35.363262),
                 'origin_longitude_deg': flight.get('global_origin_longitude_deg', 149.165237)}
+
+    def boot_board(self, trial: Path, tokens: dict[str, str], role_env: dict[str, str] | None = None,
+                   sut_tree: str | None = None) -> None:
+        from horus.bench.run import boot_container_board
+
+        self._board = f"horus-board-{Path(sut_tree).name}" if sut_tree else None
+        boot_container_board(trial, tokens, sut_tree)
+
+    def stop_board(self) -> None:
+        if self._board is not None:
+            run_command("docker", "rm", "--force", self._board, timeout=90)
+            self._board = None
 
     def spawn(self, instance: Instance, trial: Path, placement: int | None) -> None:
         # Spawn runs after the Drone board has attached to SITL, which the lockstep camera needs

@@ -224,6 +224,65 @@ def test_stop_terminates_the_job(tmp_path: Path) -> None:
     assert stopped["status"] == "stopped"
 
 
+def test_builtin_suites_report_their_backend_and_planned_trials(tmp_path: Path) -> None:
+    _, bench = _bench_tree(tmp_path)
+    shutil.copytree(REPO / "bench" / "instances" / "builtin", bench / "instances" / "builtin")
+    shutil.copy(REPO / "bench" / "suites" / "builtin.yaml", bench / "suites" / "builtin.yaml")
+    studio = BenchmarkStudio(bench_root=tmp_path / "runs", suites_root=bench / "suites")
+
+    builtin = next(suite for suite in studio.suites() if suite["id"] == "builtin")
+
+    assert builtin["backend"] == "builtin"
+    assert builtin["backends"] == ["builtin"]
+    assert builtin["tier"] == "scripted"
+    assert builtin["planned_trials"] == 2
+
+
+def test_spectator_endpoint_is_discovered_from_a_running_trial(tmp_path: Path) -> None:
+    root, bench = _bench_tree(tmp_path)
+    bench_root = root / "sim" / "logs" / "horus-bench"
+    events: list[dict] = []
+    holder: dict[str, object] = {}
+
+    def factory(name: str, argv, log_path: Path) -> _FakeProcess:
+        out = Path(argv[argv.index("--out") + 1])
+        holder["out"] = out
+        return _FakeProcess()
+
+    studio = BenchmarkStudio(
+        bench_root=bench_root,
+        suites_root=bench / "suites",
+        publish=events.append,
+        process_factory=factory,
+        poll_interval_s=0.01,
+    )
+    job = studio.start("smoke")
+    trial = holder["out"] / "0001-f1_smoke"  # type: ignore[index]
+    trial.mkdir(parents=True)
+    spectator = {
+        "url": "http://127.0.0.1:5555/stream.mjpg",
+        "frame_url": "http://127.0.0.1:5555/frame.jpg",
+        "scene": "indoor_sar",
+    }
+    (trial / "spectator.json").write_text(json.dumps(spectator), encoding="utf-8")
+
+    import asyncio
+
+    async def discover() -> None:
+        await asyncio.wait_for(studio._watch_spectator(studio._job), timeout=3)  # type: ignore[arg-type]
+
+    try:
+        asyncio.run(discover())
+    except TimeoutError:
+        pass  # the watcher loops while the fake process stays running
+
+    published = studio.job()  # type: ignore[index]
+    assert published["spectator"]["scene"] == "indoor_sar"
+    assert published["spectator"]["trial"] == "0001-f1_smoke"
+    assert any(event.get("kind") == "bench_status" and event.get("spectator") for event in events)
+    studio.close()
+
+
 class _FakeCommander:
     event_callback = None
 
@@ -320,5 +379,7 @@ def test_bench_routes_are_operator_only_and_read_a_scorecard(tmp_path: Path) -> 
                 await client.get("/api/studio/bench/compare-runs?ids=missing", headers=laptop)
             ).status_code == 400
             assert (await client.get("/api/studio/bench/compare-runs?ids=missing", headers=phone)).status_code == 403
+            assert (await client.get("/api/studio/bench/spectator-stream", headers=phone)).status_code == 403
+            assert (await client.get("/api/studio/bench/spectator-stream", headers=laptop)).status_code == 503
 
     asyncio.run(run())

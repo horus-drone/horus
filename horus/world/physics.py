@@ -11,7 +11,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Iterator, Sequence
+from typing import Any, Iterator, Sequence
 
 import mujoco
 import numpy as np
@@ -448,6 +448,65 @@ class MuJoCoQuadWorld:
             ),
             trail_enu=list(self._trail_enu),
         )
+
+    def state_payload(self, names: Sequence[str] = ()) -> dict[str, Any]:
+        """Snapshot simulation time, requested body poses and airframe contacts for the bench recorder.
+
+        Poses use the bench truth layout ``[east, north, up, qx, qy, qz, qw]``. ``horus_iris``
+        aliases the built-in ``quad`` body, and ``pitch_link`` is the forward/left/up camera link.
+        Contact names are ``<body>::<geom>`` so the scene-geometry scorer can classify ground,
+        pad and actor collisions without a Gazebo model tree.
+        """
+        with self.lock:
+            self._apply_camera_poses()
+            mujoco.mj_kinematics(self.model, self.data)
+            sim_s = float(self.data.time)
+            poses: dict[str, list[float]] = {}
+            wanted = set(names) if names else {"horus_iris", "pitch_link"}
+            for name in wanted:
+                if name == "horus_iris":
+                    body_id = self._quad_body_id
+                    xyz = self.data.xpos[body_id]
+                    w, x, y, z = self.data.xquat[body_id]
+                    poses[name] = [float(xyz[0]), float(xyz[1]), float(xyz[2]), float(x), float(y), float(z), float(w)]
+                elif name == "pitch_link":
+                    if self._drone_cam_id < 0:
+                        continue
+                    xyz = self.data.cam_xpos[self._drone_cam_id]
+                    axes = self.data.cam_xmat[self._drone_cam_id].reshape(3, 3)
+                    link = np.column_stack((-axes[:, 2], -axes[:, 0], axes[:, 1]))
+                    quat = np.zeros(4, dtype=np.float64)
+                    mujoco.mju_mat2Quat(quat, link.reshape(9))
+                    w, x, y, z = quat
+                    poses[name] = [float(xyz[0]), float(xyz[1]), float(xyz[2]), float(x), float(y), float(z), float(w)]
+                else:
+                    body_id = mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, name)
+                    if body_id < 0:
+                        continue
+                    xyz = self.data.xpos[body_id]
+                    w, x, y, z = self.data.xquat[body_id]
+                    poses[name] = [float(xyz[0]), float(xyz[1]), float(xyz[2]), float(x), float(y), float(z), float(w)]
+            contacts: list[dict[str, Any]] = []
+            for index in range(int(self.data.ncon)):
+                contact = self.data.contact[index]
+                first, second = int(contact.geom1), int(contact.geom2)
+                first_body, second_body = int(self.model.geom_bodyid[first]), int(self.model.geom_bodyid[second])
+                if first_body == self._quad_body_id and second_body == self._quad_body_id:
+                    continue
+                if first_body == self._quad_body_id:
+                    other, other_body = second, second_body
+                elif second_body == self._quad_body_id:
+                    other, other_body = first, first_body
+                else:
+                    continue
+                geom = mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_GEOM, other) or f"geom_{other}"
+                body = ("world" if other_body == 0 else
+                        mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, other_body) or f"body_{other_body}")
+                contacts.append({
+                    "other_collision": f"{body}::{geom}",
+                    "position": [float(v) for v in contact.pos],
+                })
+            return {"sim_s": sim_s, "poses": poses, "contacts": contacts}
 
     def read_rangefinders_m(self) -> dict[str, float]:
         """Return latest 7 rangefinder distances in metres (capped at 4.0 m when no hit)."""

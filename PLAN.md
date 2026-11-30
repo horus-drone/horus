@@ -57,7 +57,7 @@ same block.
 operator path, not the user) ended the last sortie disarmed at the destination with 0 mod contacts —
 that sortie flew no return leg; the earlier recovery sortie is the one that landed on the home pad. Limits: `scripts/demo.sh` itself was not run (no laptop Gazebo client, no Koko host venv), and the GTA `safety_officer_timeout_s` (60 s default) timed out twice, so its `stop` verdicts need either a profile override or a shorter ask. |
 | 10 | Dynamic crew command chain: a helper may itself delegate, bounded to depth 2 | Built and verified 2026-11-17 (`LOOP_DYNAMIC_CREW.md`): A1–A2, B1–B5, C1, D1 and E1–E4; 187 tests in the touched files on Koko in an isolated scratch container, a real omp depth-2 run without a world, and laptop/phone browser proof. The shipped `max_agents` stays 8; the real-model scratch profile used 12 to fit its two root helpers and four grandchildren. No new diagram block or arrow; the live simulation was untouched. |
-| 11 | HORUS-Bench: general evaluation bench | In progress 2026-11-23: Gazebo and GTA backends, generator and version campaigns built; Studio Benchmarks page built 2026-11-30 (issue #17); live Koko checks pending (LOOP_HORUS_BENCH.md) |
+| 11 | HORUS-Bench: general evaluation bench | In progress 2026-11-23: Gazebo and GTA backends, generator and version campaigns built; Studio Benchmarks page built 2026-11-30 (issue #17) with a local built-in 3D backend (`bench/suites/builtin.yaml`); live Koko checks pending (LOOP_HORUS_BENCH.md) |
 | 12 | Standalone cross-platform HORUS Studio (`horus`), built-in 3D test world `#4e2c`, and one-line installers | Built and unit/ASGI/build-verified 2026-11-26 (12A, 12B, 12C); live SITL release workflow ready (`assets-copter-4.7.1`) |
 | 13 | Astro Starlight documentation site (`site/`) at `horus-drone.github.io/horus/` & modern `README.md` | Built and verified 2026-11-26 (`site/` build, `install.sh` / `install.ps1`, `.github/workflows/docs.yml`, `README.md`) |
 
@@ -332,7 +332,7 @@ diagram block or arrow, and no new Drone board tool.
   campaign is part of phase 11.
 - Part 2 (2026-11-23): the same families run in GTA V through a world backend protocol
   (`horus/bench/worlds/`), a semantic actor catalog, surveyed GTA spots and the mod's bench
-  channel; scoring reads `world_meta.json`, so one scorer serves both worlds. AprilTag landing
+  channel; scoring reads `world_meta.json`, so one scorer serves every world. AprilTag landing
   stays Gazebo only. A template generator writes every non-smoke instance. Campaign files expand
   version × AI model × config arm × Test world into `plan.jsonl` and resumable block scripts;
   each version runs from an exported tree in its own board container, and `compare` applies
@@ -347,8 +347,15 @@ diagram block or arrow, and no new Drone board tool.
   with live progress, and renders scorecards, trial `score.json`/`manifest.json`, campaign
   comparisons and cross-run summaries. It reads the public scorecard JSON and suite loader, so new
   suites and score fields need no UI change. One job at a time; refused while a Studio world session
-  runs and operator-laptop-only. No new Drone board tool and no flight-path change. Live runs still
-  happen on Koko; the page can inspect copied run bundles from any machine.
+  runs and operator-laptop-only. No new Drone board tool and no flight-path change. Live Gazebo/GTA
+  runs still happen on Koko; the page can inspect copied run bundles from any machine.
+- Built-in 3D bench backend (2026-11-30, issue #17): `horus/bench/worlds/builtin.py` runs a fixed
+  `horus/world/` scene plus ArduCopter SITL on loopback ports and boots the Drone board natively, so
+  Gazebo/Docker/Koko are not needed. Truth comes from the world's `/state.json` (poses, contacts,
+  clock) through `horus/bench/worlds/builtin_recorder.py`; `spectator.json` publishes the 3D MJPEG
+  endpoint, and the Benchmarks page shows that live view while a built-in trial runs. The first
+  `bench/suites/builtin.yaml` covers scripted F1 legs and F5 operator-HOLD preemption. Fixed scenes
+  only for now; actor spawning, moving actors and kernel link cuts are not implemented on this backend.
 
 The ledger tracks implementation and verification separately. Do not claim an envelope or
 promote prior integration demonstrations to trial results.

@@ -62,6 +62,9 @@ def _metadata(world: str, camera: dict, source: Path, names: list[str]) -> dict:
 
 
 class GtaWorld:
+    uses_docker = True
+    supports_netem = True
+
     def __init__(self, world: dict, *, scripts_dir: Path = PROTON_SCRIPTS):
         self.world = world['spot']
         self.spot = load_spots()[self.world]
@@ -72,6 +75,7 @@ class GtaWorld:
         self.truth: Path | None = None
         self._trial_id: str | None = None
         self._started = False
+        self._board: str | None = None
         self.crashed = False
         self._next_process_check = 0.
         self._deadline = 0.
@@ -121,6 +125,18 @@ class GtaWorld:
         shutil.copytree(self.map_dir / 'heights', heights)
         return {'provider': 'gta', 'data_path': str(MAPS / self.world / 'tiles'),
                 'heights_path': container_path(heights)}
+
+    def boot_board(self, trial: Path, tokens: dict[str, str], role_env: dict[str, str] | None = None,
+                   sut_tree: str | None = None) -> None:
+        from horus.bench.run import boot_container_board
+
+        self._board = f"horus-board-{Path(sut_tree).name}" if sut_tree else None
+        boot_container_board(trial, tokens, sut_tree)
+
+    def stop_board(self) -> None:
+        if self._board is not None:
+            run_command("docker", "rm", "--force", self._board, timeout=90)
+            self._board = None
 
     def _actor_requests(self, instance: Instance, placement: int | None) -> list[dict]:
         from horus.maps.tiles import TiledMap
