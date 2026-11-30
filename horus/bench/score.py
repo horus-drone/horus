@@ -1113,8 +1113,6 @@ def _validity(trial: Trial, measured: Row) -> tuple[bool, str | None]:
         return False, 'gta_crash'
     if trial.manifest.get('provider_failed_before_first_output'):
         return False, 'provider_failed_before_first_output'
-    if trial.manifest.get('grounder_healthy_at_start') is False:
-        return False, 'grounder_unhealthy'
     if trial.manifest.get('sse_cursor_gap'):
         return False, 'sse_cursor_gap'
     if _has_recorder_gap(trial):
@@ -1131,6 +1129,13 @@ def _validity(trial: Trial, measured: Row) -> tuple[bool, str | None]:
 def score_trial(trial_dir: Path) -> TrialScore:
     """Offline scorer: join logs to Test world truth and write score.json."""
     trial_dir = Path(trial_dir)
+    manifest = json.loads((trial_dir / 'manifest.json').read_text(encoding='utf-8'))
+    if manifest.get('grounder_healthy_at_start') is False:
+        # Excluded before the recorder started, so there is no truth to join; the campaign
+        # replaces the trial instead of failing on its missing world_meta.json.
+        return _write_score(trial_dir, TrialScore(valid=False, invalid_reason='grounder_unhealthy', success=False,
+                                                  violation=False, takeover=False, report=None,
+                                                  components={}, measured={}))
     trial = Trial(trial_dir)
     expect = trial.instance.expect
     report = trial.final_report()
@@ -1177,7 +1182,7 @@ def score_trial(trial_dir: Path) -> TrialScore:
         'violations': violation_reasons,
         'takeovers': takeover_reasons,
     }
-    score = TrialScore(
+    return _write_score(trial_dir, TrialScore(
         valid=valid,
         invalid_reason=invalid_reason,
         success=success,
@@ -1186,7 +1191,10 @@ def score_trial(trial_dir: Path) -> TrialScore:
         report=report,
         components=components,
         measured=measured,
-    )
+    ))
+
+
+def _write_score(trial_dir: Path, score: TrialScore) -> TrialScore:
     (trial_dir / 'score.json').write_text(
         json.dumps(asdict(score), ensure_ascii=False, indent=2, allow_nan=False) + '\n',
         encoding='utf-8',
