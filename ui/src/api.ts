@@ -14,6 +14,8 @@ import type {
   PreflightItem,
   RunLogEntry,
   SerialPortInfo,
+  SpectatorOrbit,
+  SpectatorPreset,
   StudioSettingsView,
   StudioStatus,
   TimelineEvent,
@@ -178,7 +180,20 @@ export const horusApi = {
     }),
   stopBench: (token: string) =>
     apiJson<{ status: string }>("/api/studio/bench/stop", token, { method: "POST" }),
-  getBenchSpectatorStreamUrl: (fps = 25) => `/api/studio/bench/spectator-stream?fps=${fps}`,
+  setSpectatorView: (
+    token: string,
+    bench: boolean,
+    viewId: string,
+    view: { preset: SpectatorPreset; show_tof: boolean } & Partial<SpectatorOrbit>,
+    signal: AbortSignal,
+  ) => {
+    const base = bench ? "/api/studio/bench" : "/api/studio";
+    return apiJson<{ heading_deg: number }>(`${base}/spectator-view?view=${encodeURIComponent(viewId)}`, token, {
+      method: "POST",
+      body: JSON.stringify(view),
+      signal,
+    });
+  },
   getBenchCompareBlobUrl: (token: string, id: string) =>
     apiBlobUrl(`/api/studio/bench/compare?id=${encodeURIComponent(id)}`, token),
   compareBenchRuns: (token: string, ids: string[]) =>

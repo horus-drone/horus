@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
 import math
 import os
+import re
 import socket
 import sys
 import threading
@@ -20,12 +23,41 @@ import mujoco
 import numpy as np
 
 from horus.perception.gta_stream import HEADER, MAGIC, PIXEL_FORMAT_BGR8, REQUEST
-from horus.world.physics import MuJoCoQuadWorld
+from horus.world.physics import SPECTATOR_PRESETS, MuJoCoQuadWorld, SpectatorPose, SpectatorView
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_CAMERA_WIDTH = 640
 DEFAULT_CAMERA_HEIGHT = 480
+MAX_SPECTATOR_VIEWS = 32
+_VIEW_ID = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+
+
+def _spectator_view(payload: Any) -> SpectatorView:
+    if not isinstance(payload, dict):
+        raise ValueError("view update must be a JSON object")
+    preset = payload.get("preset", "follow")
+    if not isinstance(preset, str) or preset not in SPECTATOR_PRESETS:
+        raise ValueError("invalid spectator preset")
+    show_tof = payload.get("show_tof", True)
+    if not isinstance(show_tof, bool):
+        raise ValueError("show_tof must be a boolean")
+    if preset != "free":
+        return SpectatorView(preset, show_tof)
+
+    numbers = []
+    for key in ("azimuth_deg", "elevation_deg", "distance_m"):
+        value = payload.get(key)
+        try:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise ValueError(f"{key} must be a finite number")
+        except OverflowError:
+            raise ValueError(f"{key} must be a finite number") from None
+        numbers.append(float(value))
+    azimuth, elevation, distance = numbers
+    return SpectatorView(preset, show_tof, SpectatorPose(
+        azimuth % 360.0, max(5.0, min(89.0, elevation)), max(1.5, min(40.0, distance)),
+    ))
 
 
 def _draw_spectator_overlay(
@@ -106,6 +138,27 @@ class WorldCameraServer:
         self._client_threads: list[threading.Thread] = []
         self._http_server: ThreadingHTTPServer | None = None
         self._http_thread: threading.Thread | None = None
+        self._views: OrderedDict[str, SpectatorView] = OrderedDict()
+        self._views_lock = threading.Lock()
+
+    def update_spectator_view(self, view_id: str, payload: Any) -> SpectatorView:
+        if not _VIEW_ID.fullmatch(view_id):
+            raise ValueError("view must be a 1–64 character ID (letters, digits, _ or -)")
+        view = _spectator_view(payload)
+        with self._views_lock:
+            self._views[view_id] = view
+            self._views.move_to_end(view_id)
+            if len(self._views) > MAX_SPECTATOR_VIEWS:
+                self._views.popitem(last=False)
+        return view
+
+    def _get_spectator_view(self, view_id: str, fallback: SpectatorView) -> SpectatorView:
+        with self._views_lock:
+            view = self._views.get(view_id)
+            if view is None:
+                return fallback
+            self._views.move_to_end(view_id)
+            return view
 
     def _ensure_renderer(self) -> mujoco.Renderer | None:
         if self._renderer is not None:
@@ -151,21 +204,23 @@ class WorldCameraServer:
 
     def render_spectator_jpeg(self, *, preset: str = "follow", show_tof: bool = True) -> bytes:
         """Render the 3D spectator camera as JPEG bytes."""
-        self.world.set_spectator_view(preset=preset, show_tof=show_tof)
-        rgb: np.ndarray | None = None
-        try:
-            rgb = self._render_executor.submit(self._render_on_gl_thread, "spectator_cam").result()
-        except RuntimeError:
-            rgb = None
+        jpeg, _ = self._render_spectator_frame(SpectatorView(preset, show_tof))
+        return jpeg
+
+    def _render_spectator_on_gl_thread(self, view: SpectatorView) -> tuple[np.ndarray | None, SpectatorPose]:
+        return self.world.render_spectator_camera(self._ensure_renderer(), view)
+
+    def _render_spectator_frame(self, view: SpectatorView) -> tuple[bytes, SpectatorPose]:
+        rgb, pose = self._render_executor.submit(self._render_spectator_on_gl_thread, view).result()
         if rgb is not None:
             bgr = np.ascontiguousarray(rgb[:, :, ::-1])
         else:
             bgr = np.full((self.height, self.width, 3), 24, dtype=np.uint8)
-        bgr = _draw_spectator_overlay(bgr, self.world, show_tof=show_tof)
+        bgr = _draw_spectator_overlay(bgr, self.world, show_tof=view.show_tof)
         ok, encoded = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
         if not ok:
             raise RuntimeError("failed to encode spectator JPEG")
-        return encoded.tobytes()
+        return encoded.tobytes(), pose
 
     def start(self) -> None:
         self._stop.clear()
@@ -180,17 +235,45 @@ class WorldCameraServer:
             cam_server = self
 
             class _SpectatorHandler(BaseHTTPRequestHandler):
+                def do_POST(self) -> None:  # noqa: N802
+                    parsed = urlsplit(self.path)
+                    if parsed.path != "/view":
+                        self.send_error(404)
+                        return
+                    view_id = parse_qs(parsed.query).get("view", [""])[0]
+                    try:
+                        size = int(self.headers.get("Content-Length", "0"))
+                        if not 0 < size <= 1024:
+                            raise ValueError("view update body must be 1–1024 bytes")
+                        self.connection.settimeout(5.0)
+                        payload = json.loads(self.rfile.read(size))
+                        view = cam_server.update_spectator_view(view_id, payload)
+                    except (ValueError, OSError):
+                        self.send_error(400, "Invalid spectator view update")
+                        return
+                    pose = cam_server.world.spectator_pose(view)
+                    body = json.dumps({"heading_deg": pose.heading_deg}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+
                 def do_GET(self) -> None:  # noqa: N802
                     parsed = urlsplit(self.path)
                     qs = parse_qs(parsed.query)
                     preset = (qs.get("preset") or ["follow"])[0]
                     show_tof = (qs.get("tof") or ["1"])[0] not in {"0", "false", "no"}
+                    view_id = qs.get("view", [""])[0]
+                    fallback = SpectatorView(preset, show_tof)
                     if parsed.path == "/stream.mjpg":
                         try:
                             fps = max(1, min(30, int((qs.get("fps") or ["25"])[0])))
                         except ValueError:
                             fps = 25
                         period = 1.0 / fps
+                        self.connection.settimeout(5.0)
                         self.send_response(200)
                         self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=horusframe")
                         self.send_header("Cache-Control", "no-store")
@@ -198,11 +281,13 @@ class WorldCameraServer:
                         while not cam_server._stop.is_set():
                             started = time.monotonic()
                             try:
-                                jpeg = cam_server.render_spectator_jpeg(preset=preset, show_tof=show_tof)
+                                view = cam_server._get_spectator_view(view_id, fallback)
+                                jpeg, pose = cam_server._render_spectator_frame(view)
+                                meta = json.dumps({"spectator": {**asdict(pose), "heading_deg": pose.heading_deg}})
                                 part = (
                                     b"--horusframe\r\n"
                                     b"Content-Type: image/jpeg\r\n"
-                                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                                    + f"X-Horus-Meta: {meta}\r\nContent-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
                                     + jpeg
                                     + b"\r\n"
                                 )
@@ -241,7 +326,8 @@ class WorldCameraServer:
                         self.end_headers()
                         return
                     try:
-                        jpeg = cam_server.render_spectator_jpeg(preset=preset, show_tof=show_tof)
+                        view = cam_server._get_spectator_view(view_id, fallback)
+                        jpeg, _ = cam_server._render_spectator_frame(view)
                     except Exception as exc:
                         self.send_response(500)
                         self.end_headers()

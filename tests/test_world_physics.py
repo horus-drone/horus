@@ -14,11 +14,38 @@ from horus.world.physics import (
     MAGIC_32,
     Airframe,
     MuJoCoQuadWorld,
+    SpectatorPose,
+    SpectatorView,
     decode_servo_frame,
     encode_sitl_state,
 )
 from horus.world.scenes import build_scene_bundle
 from horus.world.sensors import rangefinders_to_distance_readings
+
+
+def test_spectator_camera_pose_and_heading(tmp_path: Path) -> None:
+    world = MuJoCoQuadWorld(build_scene_bundle("indoor_sar", tmp_path / "assets"))
+    world.set_pose([2.0, 3.0, 1.0])
+    camera_id = world._spectator_cam_id
+    cases = [
+        (SpectatorView("follow"), 0.0, [-2.6, -3.0, 1.8], math.degrees(math.atan2(2.6, 3.0))),
+        (SpectatorView("overhead"), 0.0, [0.0, -0.5, 10.0], 0.0),
+        (SpectatorView("orbit"), 0.0, [4.2, 0.0, 2.4], 270.0),
+        (SpectatorView("orbit"), 2 * math.pi, [0.0, 4.2, 2.4], 180.0),
+        (SpectatorView("free", free_pose=SpectatorPose(90.0, 30.0, 6.0)),
+         0.0, [3 * math.sqrt(3), 0.0, 3.0], 270.0),
+    ]
+    for view, sim_time, offset, heading in cases:
+        world.data.time = sim_time
+        _, pose = world.render_spectator_camera(None, view)
+        np.testing.assert_allclose(world.data.cam_xpos[camera_id], offset + np.array([2, 3, 1]), atol=1e-9)
+        axes = world.data.cam_xmat[camera_id].reshape(3, 3)
+        np.testing.assert_allclose(-axes[:, 2], -np.array(offset) / np.linalg.norm(offset), atol=1e-9)
+        assert math.isclose(pose.heading_deg, heading, abs_tol=1e-9)
+
+    world.set_pose([-2.0, 5.0, 2.0])
+    world.render_spectator_camera(None, cases[-1][0])
+    np.testing.assert_allclose(world.data.cam_xpos[camera_id], [3 * math.sqrt(3) - 2, 5, 5], atol=1e-9)
 
 
 def test_servo_frame_decode_and_sitl_state_encode(tmp_path: Path) -> None:

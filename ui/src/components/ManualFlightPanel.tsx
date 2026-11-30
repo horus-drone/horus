@@ -1,25 +1,53 @@
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, RotateCcw, RotateCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { horusApi } from "../api";
+import { cameraAlignedMove, type ScreenDirection } from "../lib/cameraAlignedMove";
 import type { GrounderStatus, SettingsTab } from "../types";
 import { Button } from "./common/Button";
 import { Input, StatusBadge } from "./common/Surface";
 import { useToast } from "./common/Toast";
 
+const bodyMoves: Record<ScreenDirection, Record<string, number>> = {
+  forward: { forward_m: 1.5 },
+  back: { forward_m: -1.5 },
+  left: { right_m: -1.5 },
+  right: { right_m: 1.5 },
+};
+
 interface Props {
   token: string;
   running: boolean;
+  spectatorActive: boolean;
+  spectatorHeadingReady: boolean;
+  getSpectatorHeading: () => number | null;
+  droneHeading?: number;
   onManualMove: (action: string, params: Record<string, unknown>) => Promise<boolean> | void;
   onHold: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
 }
 
-export function ManualFlightPanel({ token, running, onManualMove, onHold, onOpenSettings }: Props) {
+export function ManualFlightPanel({
+  token, running, spectatorActive, spectatorHeadingReady, getSpectatorHeading, droneHeading,
+  onManualMove, onHold, onOpenSettings,
+}: Props) {
   const [vocab, setVocab] = useState("red backpack, injured person");
   const [vocabBusy, setVocabBusy] = useState(false);
   const [grounder, setGrounder] = useState<GrounderStatus | null>(null);
   const [grounderBusy, setGrounderBusy] = useState<"start" | "stop" | null>(null);
+  const [alignWithCamera, setAlignWithCamera] = useState(true);
   const toast = useToast();
+  const cameraAligned = spectatorActive && alignWithCamera;
+  const canMoveHorizontally = running && (!cameraAligned || (spectatorHeadingReady && Number.isFinite(droneHeading)));
+
+  const moveHorizontally = (direction: ScreenDirection) => {
+    if (!cameraAligned) {
+      void onManualMove("move", bodyMoves[direction]);
+      return;
+    }
+    const cameraHeading = getSpectatorHeading();
+    if (cameraHeading === null || droneHeading === undefined || !Number.isFinite(droneHeading)) return;
+    void onManualMove("move", cameraAlignedMove(direction, 1.5, cameraHeading, droneHeading));
+  };
 
   useEffect(() => {
     horusApi.getGrounder(token).then(setGrounder).catch(() => {});
@@ -88,20 +116,29 @@ export function ManualFlightPanel({ token, running, onManualMove, onHold, onOpen
       {/* Horizontal 3x3 D-pad */}
       <div className="flex flex-col items-center gap-2 rounded-[10px] border border-border bg-canvas p-4">
         <span className="text-[12.5px] font-medium text-secondary">Horizontal Move (1.5 m step)</span>
+        <label className="flex items-center gap-1.5 text-[12.5px] text-secondary">
+          <input
+            type="checkbox"
+            checked={cameraAligned}
+            disabled={!spectatorActive}
+            onChange={(event) => setAlignWithCamera(event.target.checked)}
+          />
+          Camera-aligned
+        </label>
         <div className="grid grid-cols-3 gap-2">
           <div />
           <Button
             size="sm"
-            disabled={!running}
-            onClick={() => void onManualMove("move", { forward_m: 1.5 })}
+            disabled={!canMoveHorizontally}
+            onClick={() => moveHorizontally("forward")}
           >
             <ArrowUp size={14} /> Fwd
           </Button>
           <div />
           <Button
             size="sm"
-            disabled={!running}
-            onClick={() => void onManualMove("move", { right_m: -1.5 })}
+            disabled={!canMoveHorizontally}
+            onClick={() => moveHorizontally("left")}
           >
             <ArrowLeft size={14} /> Left
           </Button>
@@ -115,16 +152,16 @@ export function ManualFlightPanel({ token, running, onManualMove, onHold, onOpen
           </Button>
           <Button
             size="sm"
-            disabled={!running}
-            onClick={() => void onManualMove("move", { right_m: 1.5 })}
+            disabled={!canMoveHorizontally}
+            onClick={() => moveHorizontally("right")}
           >
             Right <ArrowRight size={14} />
           </Button>
           <div />
           <Button
             size="sm"
-            disabled={!running}
-            onClick={() => void onManualMove("move", { forward_m: -1.5 })}
+            disabled={!canMoveHorizontally}
+            onClick={() => moveHorizontally("back")}
           >
             <ArrowDown size={14} /> Back
           </Button>
