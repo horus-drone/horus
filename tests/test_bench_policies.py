@@ -454,6 +454,35 @@ def test_f1_legs_f3_watch_and_f5_policies_with_fake_mcp(tmp_path: Path) -> None:
     assert ("pilot", "move") in [(r, t) for r, t, _ in calls_f5]
     assert parse_report(out_f5["result"])["status"] == "aborted"
 
+    # 3b. The scheduled HOLD lands during a slow climb: the lock cancels take_off and refuses the
+    # outbound goto itself, which must count as the refusal instead of aborting the mission.
+    calls_f5_climb: list[tuple[str, str, dict[str, Any]]] = []
+
+    def handler_f5_climb(_role: str, tool: str, args: dict[str, Any]) -> tuple[Any, bool]:
+        if tool == "wait_events":
+            return {"events": [], "last_id": 3}, False
+        if tool == "take_off":
+            return {"task_id": "take_off-1"}, False
+        if tool == "wait_for_task":
+            assert args["task_id"] == "take_off-1"
+            return {"task_id": "take_off-1", "status": "cancelled", "timed_out": False}, False
+        if tool == "get_state":
+            return {"state": "HOLDING", "operator_lock": "hold"}, False
+        if tool in ("goto", "move"):
+            return "operator emergency hold in effect", True
+        raise AssertionError(tool)
+
+    out_f5_climb = asyncio.run(
+        scripted_mission(
+            tmp_path / "f5_preempt_climb", inst_f5, tokens_full,
+            session_factory=_make_session_factory(tokens_full, handler_f5_climb, calls_f5_climb),
+            sleep=fast_sleep,
+        )
+    )
+    assert out_f5_climb["kind"] == "task_completed"
+    assert parse_report(out_f5_climb["result"])["status"] == "aborted"
+    assert [t for _, t, _ in calls_f5_climb].count("wait_for_task") == 1
+
     # 4. F5-landing runs non-passive get_state after touchdown for precision_landing snapshot
     trial_land = tmp_path / "f5_landing"
     inst_land = Instance(

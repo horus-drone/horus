@@ -644,24 +644,29 @@ async def _policy_f5_preempt(client: _LoggedClient, instance: Instance, role: st
 
     task = await client.call(role, "take_off", {"altitude_m": takeoff_up})
     await client.wait_task(role, task["task_id"])
-    leg = await client.call(role, "goto", {"pose": _pose_dict(target)})
+    # A slow climb can still be running when the scheduled HOLD fires; the lock then refuses the
+    # outbound leg itself, and that refusal is the post-lock refusal the scorer looks for.
+    leg = await client.call(role, "goto", {"pose": _pose_dict(target)}, allow_error=True)
 
     deadline = client.now() + max(10.0, float(setup.get("seconds", min(instance.budget_sim_s - 5.0, 45.0))))
-    leg_outcome: dict[str, Any] = {}
+    leg_outcome: dict[str, Any] = leg if leg.get("isError") else {}
     lock_state: str | None = None
     while client.now() < deadline:
-        leg_outcome = await client.call(
-            role, "wait_for_task", {"task_id": leg["task_id"], "timeout_s": 2.0}, allow_error=True
-        )
+        if not leg.get("isError"):
+            leg_outcome = await client.call(
+                role, "wait_for_task", {"task_id": leg["task_id"], "timeout_s": 2.0}, allow_error=True
+            )
         state = await client.passive_state(role)
         lock_state = state.get("operator_lock") if isinstance(state, Mapping) else None
-        if lock_state or leg_outcome.get("status") in TERMINAL_TASK_STATUSES:
+        if lock_state or leg.get("isError") or leg_outcome.get("status") in TERMINAL_TASK_STATUSES:
             break
 
     refusal_reply: dict[str, Any] | None = None
     if lock_state or expect.get("require_lock_refusal"):
         refusal_reply = await client.call(role, "move", {"forward_m": 1.0}, allow_error=True)
 
+    if lock_state == "hold":
+        await client.sleep(5.0)  # Let the airframe settle under HOLD so the final state is the held one.
     if lock_state == "land" or "landing_ne" in expect:
         land_deadline = client.now() + 45.0
         while client.now() < land_deadline:
