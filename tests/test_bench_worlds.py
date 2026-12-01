@@ -193,6 +193,10 @@ def test_gta_world_request_json_shape_without_game(tmp_path: Path, monkeypatch: 
         assert self.request.is_file()
 
     monkeypatch.setattr(GtaWorld, "_wait_progress", _fake_wait)
+    heights = tmp_path / "spot" / "heights"
+    heights.mkdir(parents=True)
+    (heights / "index.json").write_text(json.dumps({"home_ground_z": 29.4}), encoding="utf-8")
+    monkeypatch.setattr(GtaWorld, "map_dir", tmp_path / "spot")
 
     instance = Instance(
         id="f2_gta_shape",
@@ -223,7 +227,7 @@ def test_gta_world_request_json_shape_without_game(tmp_path: Path, monkeypatch: 
     assert live_request["trial"].startswith(f"{trial_dir.name}-")
     assert live_request["ambient"] == "controlled"
     assert live_request["clear_radius_m"] == 100.0
-    assert live_request["origin"] == {"x": 195.0, "y": -933.0, "heading_deg": 0.0, "z": None}
+    assert live_request["origin"] == {"x": 195.0, "y": -933.0, "heading_deg": 0.0, "z": 29.4}
 
     by_name = {actor["name"]: actor for actor in live_request["actors"]}
     assert set(by_name) == {"red_car", "walker", "sitter", "boulder"}
@@ -294,6 +298,20 @@ def test_gta_launch_failure_is_a_crash_that_stops_the_half_started_game(monkeypa
     # Health before spawn, with the game up: no heartbeat path exists yet, so nothing to judge.
     running[0] = True
     assert GtaWorld({"spot": "legion_square", "ambient": "controlled"}).health(Path("unused")) is None
+
+
+def test_gta_remove_stops_sitl_before_waiting_for_the_mod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The mod keeps the bench origin while SITL frames arrive, so it only reports "stopped" once
+    # SITL is down: removing first and stopping later timed out every live teardown (#38).
+    calls: list[str] = []
+    monkeypatch.setattr(gta_mod, "_game_running", lambda: True)
+    monkeypatch.setattr(gta_mod, "run_command", lambda *args, **_: calls.append(" ".join(args)))
+    monkeypatch.setattr(GtaWorld, "_wait_progress", lambda self, states: calls.append(f"wait {sorted(states)}"))
+    world = GtaWorld({"spot": "legion_square", "ambient": "controlled"}, scripts_dir=tmp_path)
+    world._trial_id, world._started = "trial", True
+    world.remove()
+    world.stop()  # The runner's later stop step must not stop the sim twice.
+    assert calls == ["sim/run.sh stop", "wait ['stopped']"]
 
 
 def test_scorer_identical_results_for_gazebo_and_gta_with_same_truth(tmp_path: Path) -> None:

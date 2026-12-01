@@ -115,6 +115,7 @@ class GtaWorld:
 
     def stop(self) -> None:
         if self._started:
+            self._started = False
             run_command('sim/run.sh', 'stop', timeout=90)
 
     def base_config(self) -> dict:
@@ -183,9 +184,14 @@ class GtaWorld:
             return
         actors = self._actor_requests(instance, placement)
         trial_id = f'{trial.name}-{secrets.token_hex(8)}'
+        origin = {name: getattr(self.spot, name) for name in ('x', 'y', 'heading_deg', 'z')}
+        if origin['z'] is None:
+            # The mod's own probe requests collision at z=0 and times out on high ground (the
+            # observatory is at 350 m); the spot's height map already holds the surveyed home ground.
+            index = json.loads((self.map_dir / 'heights' / 'index.json').read_text(encoding='utf-8'))
+            origin['z'] = index['home_ground_z']
         request = {'trial': trial_id, 'ambient': self.ambient, 'clear_radius_m': self.spot.radius_m,
-                   'origin': {name: getattr(self.spot, name) for name in ('x', 'y', 'heading_deg', 'z')},
-                   'actors': actors}
+                   'origin': origin, 'actors': actors}
         (trial / 'gta_request.json').write_text(json.dumps(request, indent=2) + '\n', encoding='utf-8')
         self.truth = self.scripts_dir / 'HorusGtaBench' / trial_id
         _write_request(self.request, request)
@@ -219,6 +225,8 @@ class GtaWorld:
             if _game_running():
                 _game('stop')  # A hung game must be restarted as well as an already-exited game.
         elif _game_running():
+            # The mod keeps the bench origin while SITL frames arrive, so SITL must stop first.
+            self.stop()
             self._wait_progress({'stopped'})
 
     def _camera(self, config: dict) -> dict:
