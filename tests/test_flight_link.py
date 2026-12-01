@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from pymavlink import mavutil
+from pymavlink.dialects.v20 import ardupilotmega
 from pymavlink.dialects.v20 import common as mavlink2
 
 from horus.config import FlightSettings
@@ -150,6 +151,7 @@ def test_control_messages_are_requested_fast_enough_for_low_real_time_factors() 
         if call[2] == mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
     }
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_SYSTEM_TIME] == 50_000
+    assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT] == 200_000
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE] == 50_000
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED] == 50_000
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT] == 50_000
@@ -168,6 +170,57 @@ def test_system_time_exposes_sitl_boot_clock():
 
     assert link.telemetry().time_boot_ms == 12345
     assert link.telemetry().as_dict()["time_boot_ms"] == 12345
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (ardupilotmega.EKF_POS_VERT_ABS, False),
+        (ardupilotmega.EKF_POS_HORIZ_ABS, True),
+        (ardupilotmega.EKF_PRED_POS_HORIZ_ABS, True),
+        (ardupilotmega.EKF_PRED_POS_HORIZ_REL, True),
+    ],
+)
+def test_ekf_position_readiness(flags, expected):
+    link = MavlinkFlightLink(FlightSettings(), connection=FakeConnection())
+    link._consume(SimpleNamespace(get_type=lambda: "EKF_STATUS_REPORT", flags=flags))
+    assert link.telemetry().as_dict()["ekf_position_ok"] is expected
+
+
+def test_prearm_readiness_and_independent_sample_ages(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    link = MavlinkFlightLink(FlightSettings(), connection=FakeConnection())
+    initial = link.telemetry().as_dict()
+    assert initial["ekf_position_ok"] is initial["prearm_ok"] is None
+    assert initial["ekf_position_age_s"] is initial["prearm_age_s"] is None
+
+    bit = ardupilotmega.MAV_SYS_STATUS_PREARM_CHECK
+    status = SimpleNamespace(
+        get_type=lambda: "SYS_STATUS", battery_remaining=93, voltage_battery=12_000,
+        onboard_control_sensors_present=0, onboard_control_sensors_health=bit,
+    )
+    link._consume(status)
+    assert link.telemetry().prearm_ok is None
+    status.onboard_control_sensors_present = bit
+    status.onboard_control_sensors_health = 0
+    link._consume(status)
+    link._consume(SimpleNamespace(get_type=lambda: "STATUSTEXT", text=b"Arm: Need Position Estimate\x00"))
+    assert link.telemetry().prearm_ok is False
+
+    clock[0] += 1.0
+    link._consume(SimpleNamespace(get_type=lambda: "EKF_STATUS_REPORT", flags=0))
+    assert link.telemetry().as_dict()["prearm_age_s"] == 1.0
+    status.onboard_control_sensors_health = bit
+    clock[0] += 2.0
+    link._consume(status)
+    snapshot = link.telemetry().as_dict()
+    assert snapshot["prearm_ok"] is True
+    assert snapshot["prearm_age_s"] == 0.0
+    assert snapshot["ekf_position_age_s"] == 2.0
+    assert snapshot["statustext"] == ["Arm: Need Position Estimate"]
+    assert snapshot["statustext_age_s"] == [3.0]
+    assert snapshot["battery_remaining_pct"] == 93
 
 
 def test_downward_rangefinder_is_exposed_as_ground_distance():

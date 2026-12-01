@@ -92,7 +92,7 @@ export function ManualFlightPanel({
             size="sm"
             variant="primary"
             disabled={!running}
-            onClick={() => void onManualMove("take_off", { altitude_m: 2.0 })}
+            onClick={() => void onManualMove("take_off", { altitude_m: 2.0, ttl_s: 90 })}
           >
             Take Off (2m)
           </Button>

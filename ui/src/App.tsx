@@ -798,7 +798,7 @@ export function App() {
                   label: releasingLock ? "Releasing…" : "Release Lock",
                   onClick: () => {
                     setReleasingLock(true);
-                    void manualMove("take_off", { altitude_m: 2.0 }).finally(() => setReleasingLock(false));
+                    void manualMove("take_off", { altitude_m: 2.0, ttl_s: 90 }).finally(() => setReleasingLock(false));
                   },
                 }}
               />

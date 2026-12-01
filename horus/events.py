@@ -15,7 +15,7 @@ TERMINAL_TASK_STATUSES = frozenset({"succeeded", "failed", "cancelled", "expired
 # EventBus kinds by publisher. The commander mirrors every EVENT_KINDS event to its log and the
 # GUI; other kinds (vocabulary_changed) stay on the MCP wait_events stream only.
 EXECUTOR_EVENT_KINDS = frozenset({
-    "task_finished", "link_lost", "link_restored", "auto_rth", "emergency", "landed",
+    "task_finished", "task_waiting", "link_lost", "link_restored", "auto_rth", "emergency", "landed",
     "precision_landing_stalled", "pilot_override", "pilot_released",
 })
 # watch_region occupancy transitions, then watch lifecycle changes.

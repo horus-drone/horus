@@ -27,6 +27,7 @@ from horus.executor.skills import (
 )
 from horus.events import TERMINAL_TASK_STATUSES, EventBus
 from horus.flight import FlightLink, Pose, Telemetry
+from horus.flight.readiness import latest_takeoff_diagnostic, position_wait_reason
 from horus.gimbal import Gimbal
 
 
@@ -75,10 +76,12 @@ class SkillTask:
     error: str | None = None
     # Short outcome code once terminal (skills.outcome_reason), reported as the task's ``reason``.
     reason: str | None = None
+    wait_reason: str | None = None
     cancel_requested: bool = False
     _phase: str = "start"
     _target_pose: Pose | None = None
     _arm_requested_monotonic: float = 0.0
+    _takeoff_phase_started: float = 0.0
     # Turn: the heading at the start, the signed sweep to turn through (deg, + = clockwise), how
     # much of it the yaw setpoint has covered, and the (monotonic, autopilot) clock of the last tick.
     _turn_from_deg: float = 0.0
@@ -91,6 +94,7 @@ class SkillTask:
         """Enter a terminal status and freeze the caller-visible result."""
         self.status = status
         self.error = error
+        self.wait_reason = None
         self.reason = outcome_reason(status, self.clamp_reason is not None)
         self.result = {
             "success": status == "succeeded",
@@ -372,7 +376,15 @@ class HorusExecutor:
                 pending is not None and now - pending[1] > self.MODE_CHANGE_CONFIRM_S
             ):
                 self._pending_mode = None
-            if previous is None or mode == previous or commanded or not armed:
+            if previous is None or mode == previous or commanded:
+                return
+            if not armed:
+                task = None if self._active_id is None else self._tasks[self._active_id]
+                if mode != "GUIDED" and task and task._phase in ("guiding", "arming"):
+                    # A disarmed mode switch does not latch PILOT, but it ends this take-off
+                    # so a retry cannot reverse the switch or arm in the new mode.
+                    self._pending_mode = None
+                    self._finish(task, "cancelled", f"vehicle switched {previous} -> {mode} outside HORUS")
                 return
             overridden = self._pilot_override is not None
             if overridden and mode != "GUIDED":
@@ -509,12 +521,22 @@ class HorusExecutor:
                     self._command_zero_velocity()
                 return
             if task.cancel_requested:
-                self._safe_hold()
+                if task._phase != "guiding" or self._mode_confirmed("GUIDED"):
+                    self._safe_hold()
                 self._finish_running(task, "cancelled", "task cancelled")
                 return
             if time.monotonic() >= task.expires_monotonic:
-                self._safe_hold()
-                self._finish_running(task, "expired", "command TTL expired; executor entered GUIDED hold")
+                if task._phase in ("guiding", "arming"):
+                    telemetry = self._telemetry()
+                    reason = self._takeoff_wait_reason(task, telemetry, report_confirmation=False)
+                    reason = reason or task.wait_reason or self._takeoff_confirmation_wait(task)
+                    if self._mode_confirmed("GUIDED"):
+                        self._safe_hold()
+                    error = f"take-off expired {reason}"
+                else:
+                    self._safe_hold()
+                    error = "command TTL expired; executor entered GUIDED hold"
+                self._finish_running(task, "expired", error)
                 return
             try:
                 completed = self._step(task)
@@ -551,6 +573,58 @@ class HorusExecutor:
             if task.status == "running":
                 self._finish(task, status, error)
 
+    def _retry_takeoff_guided(self) -> None:
+        """Retry a timed-out GUIDED request only from the same observed disarmed mode."""
+        telemetry = self._telemetry()
+        mode = telemetry.mode.strip().upper()
+        with self._lock:
+            if (
+                telemetry.armed
+                or mode in ("", "UNKNOWN", "GUIDED")
+                or mode != self._observed_mode
+                or self._pending_mode is not None
+                or not self.flight.heartbeat_ok(max_age_s=self.MODE_CHANGE_CONFIRM_S)
+            ):
+                return
+        self._send_mode("GUIDED")
+
+    @staticmethod
+    def _takeoff_confirmation_wait(task: SkillTask) -> str:
+        return "waiting for GUIDED mode" if task._phase == "guiding" else "waiting for ArduPilot to arm"
+
+    @staticmethod
+    def _takeoff_wait_reason(
+        task: SkillTask, telemetry: Telemetry, *, report_confirmation: bool
+    ) -> str | None:
+        guiding = task._phase == "guiding"
+        vehicle = telemetry.as_dict()
+        diagnostic = latest_takeoff_diagnostic(vehicle, guiding=guiding)
+        reason = position_wait_reason(vehicle, diagnostic)
+        if reason is None:
+            if diagnostic is None and not report_confirmation:
+                return None
+            reason = HorusExecutor._takeoff_confirmation_wait(task)
+        if diagnostic is not None:
+            reason += f": {diagnostic[0]}"
+        return reason
+
+    def _record_takeoff_wait(self, task: SkillTask, telemetry: Telemetry) -> None:
+        reason = self._takeoff_wait_reason(
+            task, telemetry,
+            report_confirmation=time.monotonic() - task._takeoff_phase_started >= self.ARM_RETRY_INTERVAL_S,
+        )
+        if reason is None:
+            return
+        with self._lock:
+            self._require_current_tick()
+            first_wait = task.wait_reason is None
+            task.wait_reason = reason
+            if first_wait:
+                self._publish_event(
+                    "task_waiting", f"Take-off {reason}", task_id=task.task_id,
+                    skill=task.skill, wait_reason=reason,
+                )
+
     def _step(self, task: SkillTask) -> bool:
         if task._phase == "start":
             self._command_mode("GUIDED")
@@ -565,6 +639,9 @@ class HorusExecutor:
                     altitude,
                 )
                 task._phase = "guiding"
+                task._takeoff_phase_started = time.monotonic()
+                if not self._mode_confirmed("GUIDED"):
+                    self._record_takeoff_wait(task, self._telemetry())
                 return False
             elif task.skill == "goto":
                 task._target_pose = parse_pose(task.executed_target)
@@ -574,14 +651,24 @@ class HorusExecutor:
                 self._start_turn(task)
             task._phase = "control"
         if task.skill == "take_off" and task._phase == "guiding":
-            if self._telemetry().mode.upper() != "GUIDED":
+            telemetry = self._telemetry()
+            if not self._mode_confirmed("GUIDED") or telemetry.mode.strip().upper() != "GUIDED":
+                self._record_takeoff_wait(task, telemetry)
+                self._command(self._retry_takeoff_guided)
                 return False
             self._command(self.flight.arm)
             task._arm_requested_monotonic = time.monotonic()
+            task._takeoff_phase_started = task._arm_requested_monotonic
             task._phase = "arming"
+            if not telemetry.armed:
+                self._record_takeoff_wait(task, telemetry)
             return False
         if task.skill == "take_off" and task._phase == "arming":
-            if not self._telemetry().armed:
+            telemetry = self._telemetry()
+            if not self._mode_confirmed("GUIDED") or telemetry.mode.strip().upper() != "GUIDED":
+                return False
+            if not telemetry.armed:
+                self._record_takeoff_wait(task, telemetry)
                 # ArduPilot rejects arming while pre-arm checks settle (e.g. "Accels inconsistent"
                 # after a cold start); keep asking until armed or the task TTL expires.
                 now = time.monotonic()
@@ -590,7 +677,10 @@ class HorusExecutor:
                     task._arm_requested_monotonic = now
                 return False
             self._command(self.flight.takeoff, float(task.executed_target["altitude_m"]))
-            task._phase = "takeoff"
+            with self._lock:
+                self._require_current_tick()
+                task.wait_reason = None
+                task._phase = "takeoff"
             return False
         if task.skill == "take_off" and task._phase == "takeoff":
             current = self._current_pose()
@@ -836,9 +926,15 @@ class HorusExecutor:
         if task._finished_event_published:
             return
         task._finished_event_published = True
+        summary = f"{task.skill} task {task.status}"
+        if task.skill == "take_off" and task.status in ("failed", "expired") and task.error:
+            summary = (
+                task.error if task.error.startswith("take-off expired")
+                else f"Take-off {task.status}: {task.error}"
+            )
         self._publish_event(
             "task_finished",
-            f"{task.skill} task {task.status}",
+            summary,
             task_id=task.task_id,
             skill=task.skill,
             status=task.status,
@@ -869,6 +965,7 @@ class HorusExecutor:
             "result": task.result,
             "error": task.error,
             "reason": task.reason,
+            "wait_reason": task.wait_reason,
         }
         return result
 
