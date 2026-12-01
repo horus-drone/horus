@@ -178,6 +178,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    # The bench drives a HORUS checkout (sim/run.sh, sim/scripts, sim/worldgen). `sim` is not an
+    # installed package, and the installed `horus-bench` script does not see the working directory,
+    # so the checkout this package lives in goes on the import path.
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
     command = argv[0] if argv else None
     try:
         if command == "generate":
