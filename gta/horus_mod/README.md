@@ -148,7 +148,9 @@ flies, possibly far away. The physics link works this way:
 - **Player**: not frozen, not invincible, wanted level and maximum wanted level untouched. World
   rays still ignore his ped.
 - **Streaming**: the focus stays on the player. The origin ground probe borrows it
-  (`SET_FOCUS_POS_AND_VEL`) and gives it back (`CLEAR_FOCUS`) once the height is known. Every
+  (`SET_FOCUS_POS_AND_VEL`) and gives it back (`CLEAR_FOCUS`) once the height is known. Until then
+  it focuses at `GET_APPROX_HEIGHT_FOR_POINT` (the game's static coarse heightmap): focused at z=0,
+  collision on hills never streamed in (the observatory, 350 m, timed out for 200 s). Every
   tick the mod calls `REQUEST_COLLISION_AT_COORD` at the drone, since collision is what the
   physics rays and range sensors hit. A stream volume keeps the map models around the drone loaded:
   `STREAMVOL_CREATE_SPHERE(x, y, z, 150, 1, 127)`, re-created (`STREAMVOL_DELETE` first) when the
