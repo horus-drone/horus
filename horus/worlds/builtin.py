@@ -19,7 +19,7 @@ from horus.bootstrap import (
 )
 from horus.studio.settings import StudioSettings
 from horus.world.scenes import SCENE_NAMES, SCENE_SPECS
-from horus.world.sitl import compose_sitl_parms, resolve_default_parm
+from horus.world.sitl import compose_sitl_parms, probe_tcp_listener, resolve_default_parm
 from horus.worlds.base import (
     WorldAdapter,
     WorldCapabilities,
@@ -210,6 +210,7 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
             25.0,
             sitl_log,
             "ArduCopter SITL",
+            probe=probe_tcp_listener,
         )
 
         st = ctx.settings_store.load_settings()

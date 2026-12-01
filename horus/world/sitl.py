@@ -9,7 +9,7 @@ import shutil
 import socket
 import subprocess
 import time
-from typing import Sequence
+from typing import Callable, Sequence
 
 from horus.bootstrap import resolve_sitl_binary
 
@@ -98,11 +98,45 @@ def probe_tcp_port(host: str, port: int, timeout_s: float = 0.5) -> tuple[bool, 
         return False, f"{type(exc).__name__}: {exc}"
 
 
-def wait_for_tcp_port(host: str, port: int, timeout_s: float = 30.0) -> bool:
-    """Poll until ``host:port`` accepts a TCP connection or ``timeout_s`` expires."""
+# Windows socket errors that mean another socket already holds the port.
+_WSAEACCES = 10013
+_WSAEADDRINUSE = 10048
+
+
+def probe_tcp_listener(host: str, port: int, timeout_s: float = 0.5) -> tuple[bool, str | None]:
+    """Report whether something listens on ``port`` without connecting to it (Windows).
+
+    The Cygwin ``ArduCopter.exe`` serves ``--serial0 tcp:<port>:wait`` to its first client only
+    and exits as soon as that client disconnects (issue #48), so a connect-and-close probe kills
+    it before the Drone board can connect. On Windows this tries an exclusive bind of the port
+    instead, which fails while SITL listens on it. Elsewhere it is :func:`probe_tcp_port`.
+    """
+    if os.name != "nt":
+        return probe_tcp_port(host, port, timeout_s=timeout_s)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR), 1)
+        sock.bind(("0.0.0.0", int(port)))
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in (_WSAEACCES, _WSAEADDRINUSE):
+            return True, None
+        return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        sock.close()
+    return False, f"nothing listens on port {port}"
+
+
+def wait_for_tcp_port(
+    host: str,
+    port: int,
+    timeout_s: float = 30.0,
+    *,
+    probe: Callable[..., tuple[bool, str | None]] = probe_tcp_port,
+) -> bool:
+    """Poll until ``probe`` finds ``host:port`` open or ``timeout_s`` expires."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        ok, _ = probe_tcp_port(host, port, timeout_s=0.25)
+        ok, _ = probe(host, port, timeout_s=0.25)
         if ok:
             return True
         time.sleep(0.1)
@@ -201,7 +235,7 @@ class SitlProcess:
             **popen_kwargs,  # type: ignore[arg-type]
         )
         if wait_ready:
-            if not wait_for_tcp_port("127.0.0.1", self.mavlink_port, timeout_s=timeout_s):
+            if not wait_for_tcp_port("127.0.0.1", self.mavlink_port, timeout_s=timeout_s, probe=probe_tcp_listener):
                 self.stop()
                 raise RuntimeError(
                     f"SITL did not open MAVLink tcp:127.0.0.1:{self.mavlink_port} within {timeout_s:g}s"
