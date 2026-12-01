@@ -25,6 +25,7 @@ _FLIGHT = {
 _WRITES = {
     **_FLIGHT, "cancel": {"task_id": "forbidden"},
     "operator_emergency": {"action": "hold"}, "operator_release": {},
+    "operator_command": {"action": "move", "arguments": {"forward_m": 1}},
     "set_camera_owner": {"owner": "spotter"}, "point": {"frame_id": 1, "box": [1, 1, 2, 2]},
     "set_vocabulary": {"terms": ["person"]}, "set_mode": {"mode": "detect"},
     "watch_region": {"name": "forbidden", "box": [0, 0, 1, 1]},

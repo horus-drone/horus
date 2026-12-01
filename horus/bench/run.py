@@ -29,6 +29,7 @@ from horus.bench.link import netem_args, record_rtt
 from horus.bench.spec import BENCH_REPORT_SUFFIX, Arm, Impairment, Instance, ScheduleItem, load_instance, load_suite
 from horus.bench.worlds import backend_for
 from horus.bench.worlds.base import CONTAINER, ROOT, WorldBackend, container_path, run_command
+from horus.config import load_config
 from horus.event_log import JsonlEventLog
 from horus.mcp_client import DEFAULT_MCP_URL, call_json, open_session
 from horus.mcp_server.roles import CREW_ROLES
@@ -189,6 +190,19 @@ def _config(backend: WorldBackend, arm: Arm, commander: dict) -> dict:
     evidence = {"server": {"evidence_log": True, "port": PORT, "host": "127.0.0.1",
                            "auth_token_env": "HORUS_MCP_TOKEN"}, "commander": {"evidence_log": True}}
     return deep_merge(config, evidence)
+
+
+def _write_trial_config(backend: WorldBackend, arm: Arm, commander: dict, instance: Instance, trial: Path,
+                        credentials: tuple[str, ...]) -> dict:
+    """Write the trial's HORUS config, with the world's map, and load it as the drone board will."""
+    config = _config(backend, arm, commander)
+    if maps := backend.build_maps(instance, trial, config):
+        config["map"] = maps
+    path = trial / "config.yaml"
+    path.write_text(yaml.safe_dump(_redact(config, credentials)), encoding="utf-8")
+    # The board rejects a bad config only by never listening; fail here with the loader's own message.
+    load_config(path)
+    return config
 
 
 def read_rows(path: Path) -> Iterator[dict]:
@@ -604,11 +618,7 @@ def _trial(trial: Path, instance: Instance, arm: Arm, impairment: Impairment, ti
         backend.preflight()
         stage["started"] = stage["spawned"] = True  # GTA spawns before SITL; both need teardown on failure.
         backend.start(instance, trial, placement)
-        config = _config(backend, arm, commander or {})
-        maps = backend.build_maps(instance, trial, config)
-        if maps:
-            config["maps"] = maps
-        (trial / "config.yaml").write_text(yaml.safe_dump(_redact(config, credentials)), encoding="utf-8")
+        config = _write_trial_config(backend, arm, commander or {}, instance, trial, credentials)
         stage["board"] = True
         backend.boot_board(trial, tokens, env, sut_tree)
         roles = asyncio.run(_list_roles(tokens))

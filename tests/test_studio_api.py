@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+import json
 from pathlib import Path
 import sys
 import time
@@ -10,6 +11,7 @@ import httpx
 import pytest
 
 from horus.commander.server import create_app
+from horus.studio.benchmarks import BenchJob
 from horus.studio.link_shaper import LinkShaper
 from horus.studio.proc import ProcessGroup
 from horus.studio.settings import StudioSettingsStore
@@ -78,9 +80,109 @@ class _FakeOpener:
         class _Sess:
             async def call_tool(self, name: str, args=None):
                 opener.calls.append((name, dict(args or {})))
+                if name == "operator_command":
+                    return _FakeMcpResult('{"task_id": "manual-task", "status": "queued"}')
                 return _FakeMcpResult('{"ok": true}')
 
         yield _Sess()
+
+
+def test_studio_spectator_view_proxies_for_live_session_and_bench(tmp_path: Path) -> None:
+    async def run() -> None:
+        seen = []
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, content=b"--horusframe\r\n")
+            if request.url.params["view"] == "bad id":
+                return httpx.Response(400)
+            return httpx.Response(200, json={"heading_deg": 225.0})
+
+        commander = _FakeCommander()
+        studio = StudioSupervisor(settings_store=StudioSettingsStore(tmp_path), runs_root=tmp_path)
+        studio._state.spectator_url = "http://world:1234/frame.jpg"
+        studio.bench._job = BenchJob(
+            "job", "builtin", "scripted", tmp_path, 1, tmp_path / "job.log",
+            spectator={"url": "http://bench-world:3456/stream.mjpg"},
+        )
+        await studio._http_client.aclose()
+        studio._http_client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        app = create_app(commander, "laptop", phone_token="phone", studio=studio)
+        live = "/api/studio/spectator-view"
+        bench = "/api/studio/bench/spectator-view"
+        phone = {"Authorization": "Bearer phone"}
+        laptop = {"Authorization": "Bearer laptop"}
+        payload = {"preset": "free", "azimuth_deg": 45, "elevation_deg": 30, "distance_m": 6, "show_tof": False}
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+                assert (await client.post(live + "?view=v1", json=payload)).status_code == 401
+                assert (await client.post(bench + "?view=v1", json=payload, headers=phone)).status_code == 403
+                assert (await client.post(live, json=payload, headers=phone)).status_code == 400
+                assert not seen
+                for path, view, headers in ((live, "v1", phone), (bench, "v2", laptop)):
+                    response = await client.post(path + f"?view={view}", json=payload, headers=headers)
+                    assert response.status_code == 200
+                    assert response.json() == {"heading_deg": 225.0}
+                assert (await client.post(live + "?view=bad+id", json=payload, headers=phone)).status_code == 400
+                response = await client.get("/api/studio/spectator-stream?view=v1&fps=20", headers=phone)
+                assert response.content == b"--horusframe\r\n"
+                assert [(request.url.host, request.url.path, request.url.params["view"]) for request in seen] == [
+                    ("world", "/view", "v1"),
+                    ("bench-world", "/view", "v2"),
+                    ("world", "/view", "bad id"),
+                    ("world", "/stream.mjpg", "v1"),
+                ]
+                assert all(json.loads(request.content) == payload for request in seen[:3])
+                assert seen[-1].url.params["fps"] == "20"
+                studio.bench._job.status = "done"
+                assert (await client.post(bench + "?view=v2", json=payload, headers=laptop)).status_code == 503
+        finally:
+            await studio.close()
+
+    asyncio.run(run())
+
+
+def test_studio_spectator_disconnect_cancels_blocked_upstream_read(tmp_path: Path) -> None:
+    async def run() -> None:
+        reading = asyncio.Event()
+        closed = asyncio.Event()
+
+        class StalledStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                reading.set()
+                await asyncio.Future()
+                yield b"unexpected chunk"
+
+            async def aclose(self):
+                closed.set()
+
+        studio = StudioSupervisor(settings_store=StudioSettingsStore(tmp_path), runs_root=tmp_path)
+        studio._state.spectator_url = "http://world:1234/frame.jpg"
+        await studio._http_client.aclose()
+        studio._http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=StalledStream())),
+        )
+        app = create_app(_FakeCommander(), "laptop", studio=studio)
+        scope = {
+            "type": "http", "method": "GET", "path": "/api/studio/spectator-stream",
+            "headers": [(b"authorization", b"Bearer laptop")],
+        }
+
+        async def receive():
+            await reading.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            assert message["type"] == "http.response.start"
+
+        try:
+            await asyncio.wait_for(app(scope, receive, send), timeout=1)
+            assert closed.is_set()
+        finally:
+            await studio.close()
+
+    asyncio.run(run())
 
 
 def test_studio_api_auth_token_scoping_settings_shaper_preflight_and_manual_move(tmp_path: Path, monkeypatch) -> None:
@@ -160,7 +262,11 @@ def test_studio_api_auth_token_scoping_settings_shaper_preflight_and_manual_move
                 json={"action": "take_off", "params": {"altitude_m": 2.0}},
             )
             assert move_res.status_code == 200
-            assert [c[0] for c in opener.calls] == ["operator_release", "take_off"]
+            assert move_res.json() == {"action": "take_off", "result": {"task_id": "manual-task", "status": "queued"}}
+            assert opener.calls == [
+                ("operator_release", {}),
+                ("operator_command", {"action": "take_off", "arguments": {"altitude_m": 2.0}, "ttl_s": None}),
+            ]
 
             preflight_res = await client.get("/api/studio/preflight", headers=laptop_headers)
             assert preflight_res.status_code == 200

@@ -77,9 +77,8 @@ class ShapedMCPSession:
         self._shaper = shaper
 
     async def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> Any:
-        # Operator safety tools (`operator_emergency`, `operator_release`) are never blocked by the
-        # AI link fault lab; only AI pilot traffic passes through the simulated AI radio link.
-        if name not in {"operator_emergency", "operator_release"}:
+        # Control app operator tools bypass the simulated AI radio link.
+        if name not in {"operator_emergency", "operator_release", "operator_command"}:
             await self._shaper.apply()
         return await self._inner.call_tool(name, dict(arguments or {}))
 

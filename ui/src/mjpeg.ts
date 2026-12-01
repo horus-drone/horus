@@ -3,6 +3,8 @@
  * Decodes frames off the main thread for smooth hardware-accelerated <canvas> playback.
  */
 
+import type { SpectatorPose } from "./types";
+
 export interface MjpegMeta {
   frame_id?: number;
   candidates?: Array<{
@@ -15,11 +17,13 @@ export interface MjpegMeta {
   }>;
   width?: number;
   height?: number;
+  spectator?: SpectatorPose;
 }
 
 export interface StreamMjpegOptions {
   onFrame: (bitmap: ImageBitmap, meta: MjpegMeta | null) => void;
   onError?: (err: unknown) => void;
+  onEnd?: () => void;
   retryDelayMs?: number;
 }
 
@@ -170,6 +174,7 @@ export function streamMjpeg(url: string, token: string, options: StreamMjpegOpti
             }
           }
         }
+        if (!stopped) options.onEnd?.();
       } catch (err) {
         if (stopped) return;
         options.onError?.(err);

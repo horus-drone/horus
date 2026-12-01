@@ -1303,7 +1303,7 @@ def test_mjpeg_frame_and_spectator_streams_require_auth_and_stream_jpegs():
         def status(self):
             return {"spectator_url": "http://127.0.0.1:5615/frame.jpg"}
 
-        async def stream_spectator_mjpeg(self, *, preset="follow", show_tof=True, fps=25):
+        async def stream_spectator_mjpeg(self, *, preset="follow", show_tof=True, fps=25, view=""):
             yield b"--horusframe\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9\r\n"
             await asyncio.sleep(0.05)
 

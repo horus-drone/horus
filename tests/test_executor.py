@@ -385,6 +385,7 @@ def test_uncommanded_mode_change_cancels_work_and_horus_never_retakes_the_vehicl
         executor.tick()
     for refused in (
         lambda: executor.submit_skill("goto", {"pose": {"north_m": 1, "east_m": 0, "up_m": 2}}),
+        lambda: executor.submit_skill("move", {"forward_m": 1}, replace=True),
         executor.hold,
         executor.rth,
         executor.land,
@@ -790,6 +791,77 @@ _EMERGENCY_STATE = {"hold": ExecutorState.HOLDING, "rth": ExecutorState.RTH, "la
 def _finished_events(event_bus, task_id):
     events = asyncio.run(event_bus.wait(after_id=0, timeout_s=0.0))
     return [e for e in events if e["kind"] == "task_finished" and e["data"]["task_id"] == task_id]
+
+
+def test_operator_replacement_cancels_running_and_queued_tasks_and_supersedes_the_old_tick(monkeypatch):
+    flight = FakeFlight(armed=True, mode="GUIDED")
+    event_bus = EventBus()
+    executor = HorusExecutor(flight, _settings(), event_bus=event_bus, autostart=False)
+    running = executor.submit_skill("move", {"forward_m": 2}, replace=True)["task_id"]
+    queued = executor.submit_skill("move", {"right_m": 2})["task_id"]
+    entered, release = threading.Event(), threading.Event()
+    goto_step = executor._goto_step
+
+    def pause_before_setpoint(target):
+        entered.set()
+        assert release.wait(5.0)
+        return goto_step(target)
+
+    monkeypatch.setattr(executor, "_goto_step", pause_before_setpoint)
+    tick = threading.Thread(target=executor.tick)
+    tick.start()
+    try:
+        assert entered.wait(2.0)
+        assert executor.get_task_status(running)["status"] == "running"
+        assert executor.get_task_status(queued)["status"] == "queued"
+        with pytest.raises(ValueError, match="finite"):
+            executor.submit_skill("move", {"right_m": float("nan")}, replace=True)
+        assert executor.get_task_status(running)["status"] == "running"
+
+        replacement = executor.submit_skill("move", {"forward_m": -2}, replace=True)
+        assert replacement["status"] == "queued"
+    finally:
+        release.set()
+        tick.join(2.0)
+    assert not tick.is_alive()
+    assert flight.commands == []
+
+    for task_id in (running, queued):
+        result = executor.get_task_status(task_id)
+        assert result["status"] == "cancelled"
+        assert result["error"] == "replaced by operator command"
+        finished = _finished_events(event_bus, task_id)
+        assert [e["data"]["status"] for e in finished] == ["cancelled"]
+        assert finished[0]["data"]["error"] == result["error"]
+
+    monkeypatch.setattr(executor, "_goto_step", goto_step)
+    executor.tick()
+    assert executor.get_task_status(replacement["task_id"])["status"] == "running"
+    assert _last_velocity(flight)[0] < 0
+    executor.close()
+
+
+def test_ai_submissions_keep_running_work_and_execute_in_fifo_order():
+    flight = FakeFlight(armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(), autostart=False)
+    first = executor.submit_skill("move", {"forward_m": 2})["task_id"]
+    executor.tick()
+    second = executor.submit_skill("move", {"right_m": 2})["task_id"]
+    third = executor.submit_skill("move", {"forward_m": -2})["task_id"]
+    executor.tick()
+    assert [executor.get_task_status(t)["status"] for t in (first, second, third)] == [
+        "running", "queued", "queued",
+    ]
+
+    flight._telemetry.pose = Pose(2.0, 0.0, 2.0)
+    flight._telemetry.pose_updated_monotonic = time.monotonic()
+    executor.tick()
+    assert executor.get_task_status(first)["status"] == "succeeded"
+    executor.tick()
+    assert executor.get_task_status(second)["status"] == "running"
+    assert executor.get_task_status(third)["status"] == "queued"
+    assert _last_velocity(flight)[1] > 0
+    executor.close()
 
 
 def _assert_emergency_stays_in_control(executor, flight, action):

@@ -100,6 +100,13 @@ export function App() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
   const [settingsFocusNonce, setSettingsFocusNonce] = useState(0);
   const [stageTab, setStageTab] = useState<StageTab>("camera");
+  const spectatorHeading = useRef<number | null>(null);
+  const [spectatorHeadingReady, setSpectatorHeadingReady] = useState(false);
+  const onSpectatorHeading = useCallback((heading: number | null) => {
+    const wasReady = spectatorHeading.current !== null;
+    spectatorHeading.current = heading;
+    if (wasReady !== (heading !== null)) setSpectatorHeadingReady(heading !== null);
+  }, []);
   const [flightPanelTab, setFlightPanelTab] = useState<FlightPanelTab>("mission");
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const [loadingPreflight, setLoadingPreflight] = useState(false);
@@ -371,8 +378,12 @@ export function App() {
       return false;
     }
     try {
-      await horusApi.manualMove(token, action, params);
-      toast.info(`Command sent: ${action}`);
+      const { result } = await horusApi.manualMove(token, action, params);
+      if (result && typeof result === "object" && "task_id" in result && typeof result.task_id === "string") {
+        toast.info(`Command queued: ${action}`, `Task ${result.task_id}`);
+      } else {
+        toast.info(`Command sent: ${action}`);
+      }
       return true;
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -925,6 +936,7 @@ export function App() {
                       events={events}
                       controlsDisabled={!running}
                       onManualMove={manualMove}
+                      onSpectatorHeading={onSpectatorHeading}
                     />
                   )}
                 </div>
@@ -1027,7 +1039,12 @@ export function App() {
                     <ManualFlightPanel
                       token={token}
                       running={running}
+                      spectatorActive={running && stageTab === "3d" && Boolean(studioStatus?.spectator_url)}
+                      spectatorHeadingReady={spectatorHeadingReady}
+                      getSpectatorHeading={() => spectatorHeading.current}
+                      droneHeading={droneState?.vehicle?.pose?.yaw_deg ?? liveMap?.heading_deg}
                       onManualMove={manualMove}
+                      onHold={() => void sendEmergency("hold")}
                       onOpenSettings={openSettings}
                     />
                   )}

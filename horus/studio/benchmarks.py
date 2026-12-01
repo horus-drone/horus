@@ -414,23 +414,29 @@ class BenchmarkStudio:
             job.spectator_error = str(exc) or type(exc).__name__
             self._publish({"kind": "bench_status", **job.public()})
 
-    async def spectator_stream(self, *, fps: int = 25):
-        """Yield the active built-in bench spectator MJPEG chunks, if any; otherwise nothing."""
+    def spectator_url(self) -> str:
         job = self._job
         if job is None or job.spectator is None or job.status not in _ACTIVE:
-            return
-        url = str(job.spectator.get("url") or "")
+            return ""
+        return str(job.spectator.get("url") or "")
+
+    async def spectator_stream(self, *, fps: int = 25, view: str = ""):
+        """Yield the active built-in bench spectator MJPEG chunks, if any; otherwise nothing."""
+        url = self.spectator_url()
         if not url:
             return
         clamped = max(1, min(30, int(fps)))
+        params = {"fps": str(clamped), "tof": "0"}
+        if view:
+            params["view"] = view
         import httpx
 
         try:
             async with httpx.AsyncClient(timeout=None, trust_env=False) as client:
-                async with client.stream("GET", url, params={"fps": str(clamped), "tof": "0"}) as reply:
+                async with client.stream("GET", url, params=params) as reply:
                     if reply.status_code != 200:
                         return
-                    async for chunk in reply.aiter_bytes(16384):
+                    async for chunk in reply.aiter_bytes():
                         if chunk:
                             yield chunk
         except (httpx.HTTPError, OSError):
