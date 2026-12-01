@@ -19,7 +19,7 @@ import yaml
 
 from horus.bench.catalog import load_catalog, load_spots
 from horus.bench.spec import Instance
-from horus.bench.worlds.base import ROOT, container_path, run_command, start_sim
+from horus.bench.worlds.base import ROOT, container_path, run_command, start_sim, wait_vehicle_ready
 
 STEAM = Path.home() / '.steam/steam/steamapps'
 PROTON_SCRIPTS = STEAM / 'common/Grand Theft Auto V Enhanced/scripts'
@@ -133,6 +133,7 @@ class GtaWorld:
 
         self._board = f"horus-board-{Path(sut_tree).name}" if sut_tree else None
         boot_container_board(trial, tokens, sut_tree)
+        wait_vehicle_ready(tokens['main'], 'GTA SITL')
 
     def stop_board(self) -> None:
         if self._board is not None:
@@ -184,14 +185,9 @@ class GtaWorld:
             return
         actors = self._actor_requests(instance, placement)
         trial_id = f'{trial.name}-{secrets.token_hex(8)}'
-        origin = {name: getattr(self.spot, name) for name in ('x', 'y', 'heading_deg', 'z')}
-        if origin['z'] is None:
-            # The mod's own probe requests collision at z=0 and times out on high ground (the
-            # observatory is at 350 m); the spot's height map already holds the surveyed home ground.
-            index = json.loads((self.map_dir / 'heights' / 'index.json').read_text(encoding='utf-8'))
-            origin['z'] = index['home_ground_z']
         request = {'trial': trial_id, 'ambient': self.ambient, 'clear_radius_m': self.spot.radius_m,
-                   'origin': origin, 'actors': actors}
+                   'origin': {name: getattr(self.spot, name) for name in ('x', 'y', 'heading_deg', 'z')},
+                   'actors': actors}
         (trial / 'gta_request.json').write_text(json.dumps(request, indent=2) + '\n', encoding='utf-8')
         self.truth = self.scripts_dir / 'HorusGtaBench' / trial_id
         _write_request(self.request, request)

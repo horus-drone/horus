@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -34,6 +35,41 @@ class WorldBackend(Protocol):
     def start_recorder(self, instance: Instance, trial: Path, config: dict) -> tuple[str, ...]: ...
     def health(self, trial: Path) -> str | None: ...
     def world_meta(self, instance: Instance, trial: Path, config: dict) -> dict: ...
+
+
+def wait_vehicle_ready(token: str, what: str, tail: Callable[[], str] = lambda: "", timeout_s: float = 150.0) -> None:
+    """Wait for SITL's EKF position estimate before the mission clock starts.
+
+    The board is ready in seconds, while ArduPilot still needs its simulated GPS lock (about 40 s
+    of sim time in GTA, whose SITL only steps once the board connects). Waiting here keeps the trial
+    budget focused on the mission instead of a failed arm.
+    """
+    import asyncio
+    import time
+
+    from horus.mcp_client import DEFAULT_MCP_URL, call_json, open_session
+
+    async def wait() -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                async with open_session(DEFAULT_MCP_URL, token) as session:
+                    state = await call_json(session, "get_state", {"passive": True})
+            except Exception:
+                await asyncio.sleep(1.0)
+                continue
+            vehicle = state.get("vehicle") if isinstance(state, dict) else None
+            text_items = (vehicle or {}).get("untrusted_statustext") or (vehicle or {}).get("statustext") or []
+            texts = " ".join(str(item) for item in text_items)
+            if (isinstance(vehicle, dict) and vehicle.get("pose") is not None
+                    and "EKF3 IMU0 is using GPS" in texts
+                    and "Need Position Estimate" not in texts):
+                return
+            await asyncio.sleep(1.0)
+        log = tail()
+        raise TimeoutError(f"{what} never reached a position estimate" + (f":\n{log}" if log else ""))
+
+    asyncio.run(wait())
 
 
 def container_path(path: Path) -> str:

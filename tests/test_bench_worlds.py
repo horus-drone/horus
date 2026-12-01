@@ -193,10 +193,6 @@ def test_gta_world_request_json_shape_without_game(tmp_path: Path, monkeypatch: 
         assert self.request.is_file()
 
     monkeypatch.setattr(GtaWorld, "_wait_progress", _fake_wait)
-    heights = tmp_path / "spot" / "heights"
-    heights.mkdir(parents=True)
-    (heights / "index.json").write_text(json.dumps({"home_ground_z": 29.4}), encoding="utf-8")
-    monkeypatch.setattr(GtaWorld, "map_dir", tmp_path / "spot")
 
     instance = Instance(
         id="f2_gta_shape",
@@ -227,7 +223,7 @@ def test_gta_world_request_json_shape_without_game(tmp_path: Path, monkeypatch: 
     assert live_request["trial"].startswith(f"{trial_dir.name}-")
     assert live_request["ambient"] == "controlled"
     assert live_request["clear_radius_m"] == 100.0
-    assert live_request["origin"] == {"x": 195.0, "y": -933.0, "heading_deg": 0.0, "z": 29.4}
+    assert live_request["origin"] == {"x": 195.0, "y": -933.0, "heading_deg": 0.0, "z": None}
 
     by_name = {actor["name"]: actor for actor in live_request["actors"]}
     assert set(by_name) == {"red_car", "walker", "sitter", "boulder"}
