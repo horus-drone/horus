@@ -473,14 +473,29 @@ class StudioSupervisor:
             raise RuntimeError((res.stderr or res.stdout or f"phone_serve.sh {action} failed").strip())
         return {**self.phone_status(), "output": (res.stdout or "").strip()}
 
-    async def spectator_frame(self, *, preset: str = "follow", show_tof: bool = True) -> bytes:
+    async def spectator_frame(self, *, preset: str = "follow", show_tof: bool = True, view: str = "") -> bytes:
         url = self._state.spectator_url
         if not url:
             raise RuntimeError("No 3D spectator stream is active")
-        resp = await self._http_client.get(url, params={"preset": preset, "tof": "1" if show_tof else "0"})
+        params = {"preset": preset, "tof": "1" if show_tof else "0"}
+        if view:
+            params["view"] = view
+        resp = await self._http_client.get(url, params=params)
         if resp.status_code != 200:
             raise RuntimeError(f"Spectator frame unavailable (HTTP {resp.status_code})")
         return resp.content
+
+    async def spectator_view(self, view: str, payload: dict[str, Any], *, bench: bool = False) -> dict[str, Any]:
+        url = self.bench.spectator_url() if bench else self._state.spectator_url
+        if not url:
+            raise RuntimeError("No 3D spectator stream is active")
+        response = await self._http_client.post(
+            url.rsplit("/", 1)[0] + "/view", params={"view": view}, json=payload,
+        )
+        if response.status_code == 400:
+            raise ValueError("Invalid spectator view update")
+        response.raise_for_status()
+        return response.json()
 
     async def stream_spectator_mjpeg(
         self,
@@ -488,6 +503,7 @@ class StudioSupervisor:
         preset: str = "follow",
         show_tof: bool = True,
         fps: int = 25,
+        view: str = "",
     ):
         """Yield raw multipart MJPEG chunks from the active WorldCameraServer."""
         url = self._state.spectator_url
@@ -495,15 +511,18 @@ class StudioSupervisor:
             raise RuntimeError("No 3D spectator stream is active")
         stream_url = url.rsplit("/", 1)[0] + "/stream.mjpg"
         clamped_fps = max(1, min(30, int(fps)))
+        params = {"preset": preset, "tof": "1" if show_tof else "0", "fps": str(clamped_fps)}
+        if view:
+            params["view"] = view
         async with self._http_client.stream(
             "GET",
             stream_url,
-            params={"preset": preset, "tof": "1" if show_tof else "0", "fps": str(clamped_fps)},
-            timeout=None,
+            params=params,
+            timeout=8.0,
         ) as resp:
             if resp.status_code != 200:
                 raise RuntimeError(f"Spectator stream unavailable (HTTP {resp.status_code})")
-            async for chunk in resp.aiter_bytes(16384):
+            async for chunk in resp.aiter_bytes():
                 if chunk:
                     yield chunk
 

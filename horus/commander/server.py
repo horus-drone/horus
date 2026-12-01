@@ -207,6 +207,7 @@ class CommanderASGI:
             "/api/studio/bench/start",
             "/api/studio/bench/stop",
             "/api/studio/bench/spectator-stream",
+            "/api/studio/bench/spectator-view",
         })
         if studio is not None:
             self._routes.update({
@@ -218,6 +219,7 @@ class CommanderASGI:
                 "/api/studio/session/restart": ("POST", self._studio_session_restart),
                 "/api/studio/spectator-frame": ("GET", self._studio_spectator_frame),
                 "/api/studio/spectator-stream": ("GET", self._studio_spectator_stream),
+                "/api/studio/spectator-view": ("POST", self._studio_spectator_view),
                 "/api/studio/settings": ("GET|PUT", self._studio_settings),
                 "/api/studio/ai/test": ("POST", self._studio_ai_test),
                 "/api/studio/link-shaper": ("POST", self._studio_link_shaper),
@@ -239,6 +241,7 @@ class CommanderASGI:
                 "/api/studio/bench/start": ("POST", self._studio_bench_start),
                 "/api/studio/bench/stop": ("POST", self._studio_bench_stop),
                 "/api/studio/bench/spectator-stream": ("GET", self._studio_bench_spectator_stream),
+                "/api/studio/bench/spectator-view": ("POST", self._studio_spectator_view),
             })
 
         previous_callback = commander.event_callback
@@ -764,7 +767,7 @@ class CommanderASGI:
         preset = (query.get("preset") or ["follow"])[0]
         show_tof = (query.get("tof") or ["1"])[0] not in {"0", "false", "no"}
         try:
-            jpeg = await self.studio.spectator_frame(preset=preset, show_tof=show_tof)
+            jpeg = await self.studio.spectator_frame(preset=preset, show_tof=show_tof, view=query.get("view", [""])[0])
         except Exception as exc:
             await _send_json(send, 503, {"error": str(exc)})
             return
@@ -780,6 +783,27 @@ class CommanderASGI:
         })
         await send({"type": "http.response.body", "body": jpeg})
 
+    async def _studio_spectator_view(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        view = query.get("view", [""])[0]
+        if not view:
+            await _send_json(send, 400, {"error": "view ID is required"})
+            return
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        try:
+            result = await self.studio.spectator_view(
+                view, payload, bench=scope["path"] == "/api/studio/bench/spectator-view",
+            )
+        except ValueError:
+            await _send_json(send, 400, {"error": "Invalid spectator view update"})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, result)
+
     async def _studio_spectator_stream(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
         preset = (query.get("preset") or ["follow"])[0]
@@ -793,7 +817,9 @@ class CommanderASGI:
             return
 
         disconnect = asyncio.create_task(_wait_for_disconnect(receive))
-        stream_gen = self.studio.stream_spectator_mjpeg(preset=preset, show_tof=show_tof, fps=fps)
+        stream_gen = self.studio.stream_spectator_mjpeg(
+            preset=preset, show_tof=show_tof, fps=fps, view=query.get("view", [""])[0],
+        )
         try:
             await send({
                 "type": "http.response.start",
@@ -804,8 +830,9 @@ class CommanderASGI:
                     (b"x-accel-buffering", b"no"),
                 ],
             })
-            async for chunk in stream_gen:
-                if disconnect.done() or self.event_hub.closed:
+            while not self.event_hub.closed:
+                chunk = await _next_spectator_chunk(stream_gen, disconnect)
+                if chunk is None:
                     break
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
             if not disconnect.done():
@@ -1004,17 +1031,18 @@ class CommanderASGI:
         except ValueError:
             fps = 25
         disconnect = asyncio.create_task(_wait_for_disconnect(receive))
-        stream = self.studio.bench.spectator_stream(fps=fps)
+        stream = self.studio.bench.spectator_stream(fps=fps, view=query.get("view", [""])[0])
         started = False
         try:
             first = None
             try:
                 async with asyncio.timeout(8):
-                    first = await anext(stream, None)
+                    first = await _next_spectator_chunk(stream, disconnect)
             except TimeoutError:
                 first = None
             if first is None:
-                await _send_json(send, 503, {"error": "No built-in 3D bench spectator stream is active"})
+                if not disconnect.done():
+                    await _send_json(send, 503, {"error": "No built-in 3D bench spectator stream is active"})
                 return
             await send({
                 "type": "http.response.start",
@@ -1032,7 +1060,7 @@ class CommanderASGI:
                     break
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
                 async with asyncio.timeout(8):
-                    chunk = await anext(stream, None)
+                    chunk = await _next_spectator_chunk(stream, disconnect)
             if not disconnect.done():
                 await send({"type": "http.response.body", "body": b"", "more_body": False})
         except (TimeoutError, StopAsyncIteration):
@@ -1042,6 +1070,7 @@ class CommanderASGI:
             await stream.aclose()
             if not disconnect.done():
                 disconnect.cancel()
+            await asyncio.gather(disconnect, return_exceptions=True)
 
     async def _studio_capabilities(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
@@ -1193,6 +1222,19 @@ async def _wait_for_disconnect(receive: Any) -> None:
         message = await receive()
         if message["type"] == "http.disconnect":
             return
+
+
+async def _next_spectator_chunk(stream: Any, disconnect: asyncio.Task) -> bytes | None:
+    if disconnect.done():
+        return None
+    read = asyncio.ensure_future(anext(stream, None))
+    try:
+        await asyncio.wait((read, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        return None if disconnect.done() else read.result()
+    finally:
+        if not read.done():
+            read.cancel()
+        await asyncio.gather(read, return_exceptions=True)
 
 
 class _ClientDisconnected(Exception):

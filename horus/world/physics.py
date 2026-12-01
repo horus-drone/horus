@@ -32,6 +32,58 @@ _MOTOR_YAW = (1.0, 1.0, -1.0, -1.0)
 
 
 @dataclass(frozen=True, slots=True)
+class SpectatorPose:
+    """Azimuth is the clockwise bearing from the drone to the camera, from north."""
+
+    azimuth_deg: float
+    elevation_deg: float
+    distance_m: float
+
+    @property
+    def heading_deg(self) -> float:
+        return (self.azimuth_deg + 180.0) % 360.0
+
+    def offset_enu(self) -> np.ndarray:
+        azimuth = math.radians(self.azimuth_deg)
+        elevation = math.radians(self.elevation_deg)
+        horizontal = self.distance_m * math.cos(elevation)
+        return np.array([
+            horizontal * math.sin(azimuth),
+            horizontal * math.cos(azimuth),
+            self.distance_m * math.sin(elevation),
+        ])
+
+    @classmethod
+    def from_offset(cls, offset: np.ndarray) -> SpectatorPose:
+        east, north, up = offset
+        return cls(
+            math.degrees(math.atan2(east, north)) % 360.0,
+            math.degrees(math.atan2(up, math.hypot(east, north))),
+            float(np.linalg.norm(offset)),
+        )
+
+
+SPECTATOR_PRESETS = frozenset({"follow", "overhead", "orbit", "free"})
+
+
+@dataclass(frozen=True, slots=True)
+class SpectatorView:
+    preset: str = "follow"
+    show_tof: bool = True
+    free_pose: SpectatorPose | None = None
+
+    def offset_enu(self, altitude: float, sim_time: float) -> np.ndarray:
+        if self.preset == "free" and self.free_pose is not None:
+            return self.free_pose.offset_enu()
+        if self.preset == "overhead":
+            return np.array([0.0, -0.5, max(10.0 - altitude, 10.0)])
+        if self.preset == "orbit":
+            angle = 0.25 * sim_time
+            return np.array([4.2 * math.cos(angle), 4.2 * math.sin(angle), 2.4])
+        return np.array([-2.6, -3.0, max(1.0 - altitude, 1.8)])
+
+
+@dataclass(frozen=True, slots=True)
 class ServoFrame:
     """Decoded ArduPilot SITL JSON-backend binary servo packet."""
 
@@ -246,8 +298,6 @@ class MuJoCoQuadWorld:
         self._origin_enu = np.array(self.model.body_pos[self._quad_body_id], dtype=np.float64)
         self._gimbal_pitch_deg = -15.0
         self._gimbal_yaw_deg = 0.0
-        self._spectator_preset = "follow"
-        self._show_tof = True
         self._trail_enu: list[tuple[float, float, float]] = []
         self._last_trail_t = -1.0
         self.last_state = self._snapshot_state(dt=0.00125)
@@ -286,11 +336,10 @@ class MuJoCoQuadWorld:
         with self.lock:
             return self._gimbal_pitch_deg, self._gimbal_yaw_deg
 
-    def set_spectator_view(self, preset: str = "follow", show_tof: bool = True) -> None:
+    def spectator_pose(self, view: SpectatorView) -> SpectatorPose:
         with self.lock:
-            if preset in {"follow", "overhead", "orbit"}:
-                self._spectator_preset = preset
-            self._show_tof = bool(show_tof)
+            altitude = float(self.data.qpos[self._qpos_adr + 2])
+            return SpectatorPose.from_offset(view.offset_enu(altitude, float(self.data.time)))
 
     def _aero_drag_enu(self, vel_enu: np.ndarray, right_u: np.ndarray, fwd_u: np.ndarray, up_u: np.ndarray) -> np.ndarray:
         speed = float(np.linalg.norm(vel_enu))
@@ -359,7 +408,7 @@ class MuJoCoQuadWorld:
         throttles = [pwm_to_throttle(frame.pwm[i]) for i in range(4)]
         return self.step_throttles(throttles, dt)
 
-    def _apply_camera_poses(self) -> None:
+    def _apply_camera_poses(self, view: SpectatorView = SpectatorView()) -> SpectatorPose:
         if self._drone_cam_id >= 0:
             mat_body = self.data.xmat[self._quad_body_id].reshape(3, 3)
             _, _, yaw_ned = _euler_ned_from_axes(mat_body[:, 0], mat_body[:, 1], mat_body[:, 2])
@@ -376,19 +425,11 @@ class MuJoCoQuadWorld:
             r_body_cam = mat_body.T @ r_world_cam
             self.model.cam_quat[self._drone_cam_id] = _rotmat_to_quat_wxyz(r_body_cam)
 
+        pos = self.data.qpos[self._qpos_adr : self._qpos_adr + 3]
+        offset = view.offset_enu(float(pos[2]), float(self.data.time))
+        pose = SpectatorPose.from_offset(offset)
         if self._spectator_cam_id >= 0:
-            pos = self.data.xpos[self._quad_body_id]
-            t = float(self.data.time)
-            if self._spectator_preset == "overhead":
-                eye = np.array([pos[0], pos[1] - 0.5, max(10.0, pos[2] + 10.0)], dtype=np.float64)
-            elif self._spectator_preset == "orbit":
-                ang = 0.25 * t
-                eye = np.array([pos[0] + 4.2 * math.cos(ang), pos[1] + 4.2 * math.sin(ang), pos[2] + 2.4], dtype=np.float64)
-            else:  # follow
-                eye = np.array([pos[0] - 2.6, pos[1] - 3.0, max(1.0, pos[2] + 1.8)], dtype=np.float64)
-            fwd = pos - eye
-            dist = float(np.linalg.norm(fwd))
-            fwd = fwd / max(dist, 1e-6)
+            fwd = -offset / pose.distance_m
             world_up = np.array([0.0, 0.0, 1.0], dtype=np.float64)
             right = np.cross(fwd, world_up)
             if float(np.linalg.norm(right)) < 1e-4:
@@ -397,11 +438,12 @@ class MuJoCoQuadWorld:
                 right = right / float(np.linalg.norm(right))
             up = np.cross(right, fwd)
             r_world_spec = np.column_stack((right, up, -fwd))
-            self.model.cam_pos[self._spectator_cam_id] = eye
+            self.model.cam_pos[self._spectator_cam_id] = pos + offset
             self.model.cam_quat[self._spectator_cam_id] = _rotmat_to_quat_wxyz(r_world_spec)
 
         mujoco.mj_kinematics(self.model, self.data)
         mujoco.mj_camlight(self.model, self.data)
+        return pose
 
     def _snapshot_state(self, *, dt: float) -> QuadState:
         pos_enu = self.data.xpos[self._quad_body_id] - self._origin_enu
@@ -523,15 +565,29 @@ class MuJoCoQuadWorld:
         camera: str = "drone_cam",
     ) -> np.ndarray:
         """Render ``camera`` into an HxWx3 uint8 RGB array, holding the physics lock only for scene snapshot."""
-        with self.lock:
-            self._apply_camera_poses()
-            opt = mujoco.MjvOption()
-            opt.sitegroup[:] = 0
-            opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = int(
-                camera == "spectator_cam" and self._show_tof
-            )
-            renderer.update_scene(self.data, camera=camera, scene_option=opt)
+        self._snapshot_camera_scene(renderer, camera, SpectatorView())
         return renderer.render().copy()
+
+    def render_spectator_camera(
+        self, renderer: mujoco.Renderer | None, view: SpectatorView,
+    ) -> tuple[np.ndarray | None, SpectatorPose]:
+        pose = self._snapshot_camera_scene(renderer, "spectator_cam", view)
+        return (renderer.render().copy() if renderer is not None else None), pose
+
+    def _snapshot_camera_scene(
+        self, renderer: mujoco.Renderer | None, camera: str, view: SpectatorView,
+    ) -> SpectatorPose:
+        # MuJoCo camera transforms and the scene snapshot must use the same view and physics state.
+        with self.lock:
+            pose = self._apply_camera_poses(view)
+            if renderer is not None:
+                opt = mujoco.MjvOption()
+                opt.sitegroup[:] = 0
+                opt.flags[mujoco.mjtVisFlag.mjVIS_RANGEFINDER] = int(
+                    camera == "spectator_cam" and view.show_tof
+                )
+                renderer.update_scene(self.data, camera=camera, scene_option=opt)
+            return pose
 
     def handle_servo_packet(
         self,

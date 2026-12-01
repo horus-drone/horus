@@ -1,6 +1,18 @@
 export type NavId = "flight" | "worlds" | "settings" | "system" | "bench";
 export type SettingsTab = "general" | "ai" | "phone";
 
+export type SpectatorPreset = "follow" | "overhead" | "orbit" | "free";
+
+export interface SpectatorOrbit {
+  azimuth_deg: number;
+  elevation_deg: number;
+  distance_m: number;
+}
+
+export interface SpectatorPose extends SpectatorOrbit {
+  heading_deg: number;
+}
+
 export interface Pose {
   north_m: number;
   east_m: number;

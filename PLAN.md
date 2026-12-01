@@ -58,7 +58,7 @@ operator path, not the user) ended the last sortie disarmed at the destination w
 that sortie flew no return leg; the earlier recovery sortie is the one that landed on the home pad. Limits: `scripts/demo.sh` itself was not run (no laptop Gazebo client, no Koko host venv), and the GTA `safety_officer_timeout_s` (60 s default) timed out twice, so its `stop` verdicts need either a profile override or a shorter ask. |
 | 10 | Dynamic crew command chain: a helper may itself delegate, bounded to depth 2 | Built and verified 2026-11-17 (`LOOP_DYNAMIC_CREW.md`): A1–A2, B1–B5, C1, D1 and E1–E4; 187 tests in the touched files on Koko in an isolated scratch container, a real omp depth-2 run without a world, and laptop/phone browser proof. The shipped `max_agents` stays 8; the real-model scratch profile used 12 to fit its two root helpers and four grandchildren. No new diagram block or arrow; the live simulation was untouched. |
 | 11 | HORUS-Bench: general evaluation bench | In progress 2026-11-23: Gazebo and GTA backends, generator and version campaigns built; Studio Benchmarks page built 2026-11-30 (issue #17) with a local built-in 3D backend (`bench/suites/builtin.yaml`); live Koko checks pending (LOOP_HORUS_BENCH.md) |
-| 12 | Standalone cross-platform HORUS Studio (`horus`), built-in 3D test world `#4e2c`, and one-line installers | Built and unit/ASGI/build-verified 2026-11-26 (12A, 12B, 12C); live SITL release workflow ready (`assets-copter-4.7.1`); latest-wins Studio manual flight and emergency Hold implemented (issue #5) |
+| 12 | Standalone cross-platform HORUS Studio (`horus`), built-in 3D test world `#4e2c`, and one-line installers | Built and unit/ASGI/build-verified 2026-11-26 (12A, 12B, 12C); live SITL release workflow ready (`assets-copter-4.7.1`); latest-wins Studio manual flight and emergency Hold implemented (issue #5); per-viewer spectator orbit and camera-aligned manual controls implemented (issue #6) |
 | 13 | Astro Starlight documentation site (`site/`) at `horus-drone.github.io/horus/` & modern `README.md` | Built and verified 2026-11-26 (`site/` build, `install.sh` / `install.ps1`, `.github/workflows/docs.yml`, `README.md`) |
 
 ### Phase 2: control app
@@ -537,6 +537,9 @@ Phase 12 breaks cleanly into three sub-phases (**12A**, **12B**, **12C**):
      - `POST /api/studio/bootstrap`
      - `POST /api/studio/session/start`, `POST /api/studio/session/stop`, `POST /api/studio/session/restart`
      - `GET /api/studio/spectator-frame`
+     - `POST /api/studio/spectator-view?view=<id>` updates one viewer's pose on the open MJPEG stream.
+       The response reports the current camera heading. The Control app uses the heading in each
+       displayed MJPEG part to align moves. Benchmarks uses the corresponding `/api/studio/bench/spectator-view` route.
      - `GET /api/studio/settings`, `PUT /api/studio/settings`, `POST /api/studio/ai/test`
      - `POST /api/studio/link-shaper`
      - `POST /api/studio/manual-move` uses `operator_release` then `operator_command` for

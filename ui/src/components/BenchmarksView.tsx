@@ -465,7 +465,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
                     </div>
                     <div className="h-[300px] overflow-hidden rounded-[10px] border border-border bg-canvas">
                       <VisualStage
-                        key={job.spectator.trial ?? job.spectator.url}
+                        key={`${job.spectator.trial ?? ""}:${job.spectator.url}`}
                         token={token}
                         mode="3d"
                         studioStatus={studioStatus}
@@ -473,7 +473,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
                         events={[]}
                         controlsDisabled
                         onManualMove={() => {}}
-                        streamUrlOverride={horusApi.getBenchSpectatorStreamUrl(25)}
+                        bench
                         emptyLabel="Waiting for the built-in 3D spectator stream…"
                       />
                     </div>
