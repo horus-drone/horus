@@ -400,3 +400,30 @@ def test_scorer_identical_results_for_gazebo_and_gta_with_same_truth(tmp_path: P
     assert gz_score.components["grounding"] is True
     assert gz_score.components["identity"] == "target"
     assert gz_score.components["report_only"] is True
+
+
+@pytest.mark.parametrize(("profile", "maps"), [
+    # GazeboWorld.build_maps for F4/F6 on a generated world, GtaWorld.build_maps for every trial.
+    ("config/horus_procedural_urban.yaml", {
+        "provider": "osm", "data_path": "/horus/trial/maps/places.json", "heights_path": "/horus/trial/maps/heights",
+        "origin_latitude_deg": -35.363262, "origin_longitude_deg": 149.165237}),
+    ("config/horus_gta.yaml", {
+        "provider": "gta", "data_path": "/srv/maps/gta/tiles", "heights_path": "/horus/trial/maps/heights"}),
+])
+def test_trial_config_with_a_world_map_loads_as_the_drone_board_reads_it(tmp_path, profile, maps):
+    """A map section the board's loader rejects left it never listening: every F4 and GTA trial failed."""
+    from horus.bench import run
+    from horus.bench.spec import Arm
+    from horus.config import load_config
+
+    root = Path(__file__).resolve().parents[1]
+    backend = SimpleNamespace(base_config=lambda: yaml.safe_load((root / profile).read_text(encoding="utf-8")),
+                              build_maps=lambda instance, trial, config: dict(maps))
+    arm = Arm(id="baseline", config_overrides={}, crew="single")
+
+    run._write_trial_config(backend, arm, {"provider": "omp"}, None, tmp_path, ("secret",))
+
+    loaded = load_config(tmp_path / "config.yaml")
+    assert (loaded.map.provider, loaded.map.data_path, loaded.map.heights_path) == (
+        maps["provider"], maps["data_path"], maps["heights_path"])
+    assert loaded.server.port == run.PORT
