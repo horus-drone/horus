@@ -78,6 +78,8 @@ class _FakeOpener:
         class _Sess:
             async def call_tool(self, name: str, args=None):
                 opener.calls.append((name, dict(args or {})))
+                if name == "operator_command":
+                    return _FakeMcpResult('{"task_id": "manual-task", "status": "queued"}')
                 return _FakeMcpResult('{"ok": true}')
 
         yield _Sess()
@@ -160,7 +162,11 @@ def test_studio_api_auth_token_scoping_settings_shaper_preflight_and_manual_move
                 json={"action": "take_off", "params": {"altitude_m": 2.0}},
             )
             assert move_res.status_code == 200
-            assert [c[0] for c in opener.calls] == ["operator_release", "take_off"]
+            assert move_res.json() == {"action": "take_off", "result": {"task_id": "manual-task", "status": "queued"}}
+            assert opener.calls == [
+                ("operator_release", {}),
+                ("operator_command", {"action": "take_off", "arguments": {"altitude_m": 2.0}, "ttl_s": None}),
+            ]
 
             preflight_res = await client.get("/api/studio/preflight", headers=laptop_headers)
             assert preflight_res.status_code == 200

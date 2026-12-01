@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -51,7 +52,7 @@ _ACTION_MODES = {"rth": "RTL", "land": "LAND"}
 
 
 class _Preempted(BaseException):
-    """An emergency superseded the controller tick that was about to command the vehicle.
+    """The controller tick was superseded before it could command the vehicle.
 
     A BaseException, like asyncio.CancelledError, so no step or precision-landing error handler
     can swallow it and fall back to its own hold/finish path.
@@ -136,9 +137,9 @@ class HorusExecutor:
         # operations, never perception or model work, so an emergency waits at most for one
         # guarded command operation in progress (a hold is Guided plus a zero-velocity setpoint).
         self._command_lock = threading.Lock()
-        # Bumped by every emergency; a worker command is sent only if the epoch its tick
+        # Bumped on preemption; a worker command is sent only if the epoch its tick
         # snapshotted (kept per thread in _tick_context) is still current.
-        self._emergency_epoch = 0
+        self._command_epoch = 0
         self._tick_context = threading.local()
         self._state = ExecutorState.IDLE
         self._tasks: dict[str, SkillTask] = {}
@@ -253,14 +254,16 @@ class HorusExecutor:
         ttl_s: float | None = None,
         *,
         expected_epoch: int | None = None,
+        replace: bool = False,
     ) -> dict[str, Any]:
-        """Queue a skill; ``expected_epoch`` refuses it if an emergency happened since then."""
-        if skill == "hold":
-            return self.hold()
-        if skill == "rth":
-            return self.rth()
-        if skill == "land":
-            return self.land()
+        """Queue a skill. Control apps can replace all existing work with a base move."""
+        if not replace:
+            if skill == "hold":
+                return self.hold()
+            if skill == "rth":
+                return self.rth()
+            if skill == "land":
+                return self.land()
         if skill not in self.SKILLS:
             raise ValueError(f"unknown skill {skill!r}")
         ttl = self.settings.command_ttl_s if ttl_s is None else float(ttl_s)
@@ -281,17 +284,26 @@ class HorusExecutor:
             created_monotonic=now,
             expires_monotonic=now + ttl,
         )
-        with self._lock:
+        preempted: list[SkillTask] = []
+        with (self._command_lock if replace else nullcontext()), self._lock:
             if self._pilot_override is not None:
                 raise RuntimeError(self._pilot_override_message())
             if self._operator_lock is not None:
                 raise RuntimeError(self._operator_lock_message())
-            if expected_epoch is not None and expected_epoch != self._emergency_epoch:
-                raise RuntimeError("an emergency or pilot override superseded this request")
+            if expected_epoch is not None and expected_epoch != self._command_epoch:
+                raise RuntimeError("a preemption superseded this request")
+            if replace:
+                # Wait for any send in progress, then invalidate the old tick before it can send
+                # again. The new task is queued in the same critical section as the cancellation.
+                self._command_epoch += 1
+                preempted = self._cancel_all_tasks_locked("replaced by operator command")
             self._tasks[task_id] = task
             self._holding_since = None
             self._queue.append(task_id)
-        return self._task_dict(task)
+            result = self._task_dict(task)
+        for old_task in preempted:
+            self._publish_task_finished(old_task)
+        return result
 
     def _publish_event(self, kind: str, summary: str, **data: Any) -> None:
         if self.event_bus is not None:
@@ -377,7 +389,7 @@ class HorusExecutor:
         with self._command_lock:
             with self._lock:
                 # Supersede any tick already past its epoch snapshot, like an emergency.
-                self._emergency_epoch += 1
+                self._command_epoch += 1
                 preempted = self._cancel_all_tasks_locked(f"pilot override: {reason}")
                 self._pilot_override = mode
                 self._pending_mode = None
@@ -469,7 +481,7 @@ class HorusExecutor:
                     self._state = ExecutorState.EXECUTING
                     self._holding_since = None
                     # A skill preempting RTH/LAND precision landing must get the camera back.
-                    restore_default_pitch = self._precision.reset(unavailable=False)
+                    restore_default_pitch = self._precision.reset(unavailable=False, release_gimbal=False)
                     break
             task = None if self._active_id is None else self._tasks[self._active_id]
             rth_due = (
@@ -482,11 +494,11 @@ class HorusExecutor:
             )
             precision_mode = self._precision.fallback_mode
             holding = self._state == ExecutorState.HOLDING
-            epoch = self._emergency_epoch
+            epoch = self._command_epoch
             self._tick_context.epoch = epoch
         try:
             if restore_default_pitch:
-                self._command(self._aim_camera)
+                self._command(self._restore_precision_camera)
             if task is None:
                 if precision_mode is not None:
                     self._precision.step(precision_mode)
@@ -514,29 +526,28 @@ class HorusExecutor:
                 self._safe_hold()
                 self._finish_running(task, "succeeded", None)
         except _Preempted:
-            # The emergency already recorded the task as cancelled and owns vehicle and state.
-            logger.info("controller tick superseded by an emergency command")
+            logger.info("controller tick superseded by a preemption")
         finally:
             self._tick_context.epoch = None
 
     def _command(self, send: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """Send a worker-thread autopilot command unless an emergency superseded this tick."""
+        """Send a worker-thread autopilot command if this tick is still current."""
         with self._command_lock:
             epoch = getattr(self._tick_context, "epoch", None)
             if epoch is None:
                 raise RuntimeError("executor flight commands must be issued from a controller tick")
-            if epoch != self._emergency_epoch:
+            if epoch != self._command_epoch:
                 raise _Preempted
             return send(*args, **kwargs)
 
     def _require_current_tick(self) -> None:
-        """Refuse a worker state write after an emergency; call with _lock held."""
-        if getattr(self._tick_context, "epoch", None) != self._emergency_epoch:
+        """Refuse a superseded worker state write; call with _lock held."""
+        if getattr(self._tick_context, "epoch", None) != self._command_epoch:
             raise _Preempted
 
     def _finish_running(self, task: SkillTask, status: str, error: str | None) -> None:
         with self._lock:
-            # An emergency may have cancelled this task after its tick started; keep that outcome.
+            # A preemption may have cancelled this task after its tick started.
             if task.status == "running":
                 self._finish(task, status, error)
 
@@ -737,6 +748,12 @@ class HorusExecutor:
         limit = self.gimbal.settings.yaw_limit_deg
         return max(-limit, min(limit, requested))
 
+    def _restore_precision_camera(self) -> None:
+        """Restore the camera and release the precision landing lease under _command_lock."""
+        self._aim_camera()
+        with self._lock:
+            self._precision.gimbal_requested_at = None
+
     def _aim_camera(self) -> None:
         """Point the gimbal at the commanded pitch and yaw (``look``, else the configured default pitch, facing the nose)."""
         if self.gimbal is None:
@@ -896,7 +913,7 @@ class HorusExecutor:
         preempted: list[SkillTask] = []
         with self._command_lock:
             with self._lock:
-                if expected_epoch is not None and expected_epoch != self._emergency_epoch:
+                if expected_epoch is not None and expected_epoch != self._command_epoch:
                     return None
                 # Only the operator (or HORUS itself: source None, the link-loss RTH) may act on
                 # an operator emergency; the AI's own hold/rth/land would undo it.
@@ -906,7 +923,7 @@ class HorusExecutor:
                     if expected_epoch is not None:
                         return None
                     raise RuntimeError(self._pilot_override_message())
-                self._emergency_epoch += 1
+                self._command_epoch += 1
                 if source == "operator":
                     self._operator_lock = action
                 preempted = self._cancel_all_tasks_locked(f"preempted by emergency {action}")

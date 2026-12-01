@@ -509,7 +509,8 @@ class StudioSupervisor:
 
     async def manual_move(self, action: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Execute an authenticated operator manual move or vision command (never waits on AI)."""
-        allowed = {"take_off", "move", "turn", "look", "goto", "set_vocabulary", "point", "set_mode"}
+        base_moves = {"take_off", "move", "turn", "goto"}
+        allowed = base_moves | {"look", "set_vocabulary", "point", "set_mode"}
         if action not in allowed:
             raise ValueError(f"manual action must be one of {sorted(allowed)}")
         if not self._state.mcp_url or not self._active_mcp_token:
@@ -519,9 +520,15 @@ class StudioSupervisor:
         args = dict(params or {})
         try:
             async with self._session_opener(self._state.mcp_url, self._active_mcp_token) as session:
-                if action in {"take_off", "move", "turn", "look", "goto"}:
+                if action in base_moves or action == "look":
                     await call_json(session, "operator_release")
-                result = await call_json(session, action, args)
+                if action in base_moves:
+                    ttl_s = args.pop("ttl_s", None)
+                    result = await call_json(session, "operator_command", {
+                        "action": action, "arguments": args, "ttl_s": ttl_s,
+                    })
+                else:
+                    result = await call_json(session, action, args)
         except asyncio.CancelledError:
             raise
         except BaseException as exc:

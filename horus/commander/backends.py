@@ -114,9 +114,10 @@ CLAUDE_STREAM_LINE_LIMIT = 32 * 1024 * 1024
 # start a new turn with it; without one, the message was folded into the finished turn.
 _FOLDED_MESSAGE_GRACE_S = 2.0
 # HORUS MCP tools no backend offers the model: the commander's own event pump owns wait_events,
-# and the operator's emergency lock tools and the display map reads belong to the control apps.
+# and the operator tools and the display map reads belong to the control apps.
 MODEL_DISALLOWED_TOOLS = frozenset({
-    "wait_events", "operator_emergency", "operator_release", "get_map_index", "get_map_tile", "get_live_map",
+    "wait_events", "operator_emergency", "operator_release", "operator_command",
+    "get_map_index", "get_map_tile", "get_live_map",
 })
 # Claude Code names the HORUS MCP tools mcp__horus__<tool> (and the crew's mcp__crew__<tool>).
 _HORUS_TOOL_PREFIX = "mcp__horus__"
@@ -1377,6 +1378,13 @@ class APICommanderBackend:
         raise self._turn_limit_error()
 
     async def _call_tool(self, name: str, arguments: Mapping[str, Any]) -> Any:
+        if name in MODEL_DISALLOWED_TOOLS:
+            from mcp.types import CallToolResult, TextContent
+
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"{name} is reserved for the Control app")],
+                isError=True,
+            )
         if self.crew is not None and name in self.crew.tool_names:
             return await self.crew.call_tool(name, arguments)
         return await self.session.call_tool(name, arguments)

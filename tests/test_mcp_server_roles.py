@@ -401,6 +401,29 @@ def test_each_crew_role_lists_only_its_tools(serve, monkeypatch):
     assert "operator_emergency" not in PILOT_TOOLS | SPOTTER_TOOLS | SAFETY_TOOLS
 
 
+def test_only_the_control_app_can_replace_flight_moves(serve, monkeypatch):
+    flight = FakeFlight()
+    executor = HorusExecutor(flight, executor_settings(), autostart=False)
+    try:
+        board = _board(serve, monkeypatch, create_mcp(HorusConfig(), executor, flight, None), FULL_CREW)
+        arguments = {"action": "turn", "arguments": {"by_deg": 45}, "ttl_s": 5}
+        for role, token in (*CREW_TOKENS.items(), ("planner/1", PLANNER_HELPER)):
+            async def check(session):
+                assert "operator_command" not in await _tool_names(session)
+                return await session.call_tool("operator_command", arguments)
+
+            result = _session(board.url, token, check)
+            assert result.isError and f"refused for drone board role {role}:" in tool_text(result)
+
+        assert "operator_command" in _session(board.url, MAIN, _tool_names)
+        task = _session(board.url, MAIN, lambda s: call_json(s, "operator_command", arguments))
+        assert task["status"] == "queued"
+        assert task["requested_target"] == {"by_deg": 45.0}
+        assert executor.get_task_status(task["task_id"]) == task
+    finally:
+        executor.close()
+
+
 def test_each_roles_helpers_get_only_its_read_only_tools(serve, monkeypatch):
     board = _board(
         serve, monkeypatch, create_mcp(HorusConfig(), _Executor(), FakeFlight(), None), FULL_CREW)
