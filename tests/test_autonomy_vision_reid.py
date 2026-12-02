@@ -211,6 +211,7 @@ def test_vision_engine_dam4sam_lock_out_of_view_and_auto_reacquire() -> None:
     assert snap2.locked_target.distance_m == 3.25
 
     # Target goes out of view: keeps track_id, hides box/mask, sets tracker_state="out_of_view"
+    # and records last known off-screen direction
     fake.mode = "out_of_view"
     snap_oov = engine.process_frame_sync(3, time.monotonic(), _synthetic_scene(0, 0, radius=0))
     assert snap_oov.locked_target is not None
@@ -219,6 +220,12 @@ def test_vision_engine_dam4sam_lock_out_of_view_and_auto_reacquire() -> None:
     assert snap_oov.locked_target.tracker_state == "out_of_view"
     assert snap_oov.locked_target.health == "out_of_view"
     assert snap_oov.locked_target.mask is None
+    assert snap_oov.locked_target.offscreen_direction == "right"
+    assert snap_oov.locked_target.last_seen_center_norm is not None
+    assert snap_oov.locked_target.last_seen_center_norm[0] > 0.58
+    assert snap_oov.locked_target.last_seen_bearing_deg is not None
+    assert snap_oov.locked_target.last_seen_bearing_deg > 0.0
+    assert snap_oov.locked_target.to_dict()["offscreen_direction"] == "right"
 
     # Target re-enters on the opposite side of the frame: auto-reacquires seamlessly with same track_id
     fake.mode = "tracking"
@@ -229,6 +236,8 @@ def test_vision_engine_dam4sam_lock_out_of_view_and_auto_reacquire() -> None:
     assert snap_back.locked_target.visible is True
     assert snap_back.locked_target.tracker_state == "tracking"
     assert snap_back.locked_target.center_norm[0] < 0.30
+    assert snap_back.locked_target.offscreen_direction is None
+    assert snap_back.locked_target.last_seen_center_norm is None
 
     engine.clear_lock()
     assert engine.locked_target() is None
@@ -284,6 +293,31 @@ def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
     # Bottom status pill is drawn, while scene quadrants outside pills/crosshair have no fake bbox
     assert not np.array_equal(oov_frame[-42:, :], raw[-42:, :])
     assert np.array_equal(oov_frame[40:95, 200:310], raw[40:95, 200:310])
+
+    # Out-of-view target with last-seen exit direction draws an edge pointer toward that edge
+    oov_right_target = TrackedTarget(
+        track_id=3,
+        description="person in red shirt",
+        bbox_norm=(0.0, 0.0, 0.0, 0.0),
+        bbox_xyxy=(0.0, 0.0, 0.0, 0.0),
+        center_norm=(0.5, 0.5),
+        area_frac=0.0,
+        tracking_score=0.02,
+        health="out_of_view",
+        tracker_state="out_of_view",
+        visible=False,
+        object_score_logit=-3.5,
+        mask=None,
+        tracking_ok=False,
+        last_seen_center_norm=(0.92, 0.50),
+        last_seen_bearing_deg=42.0,
+        offscreen_direction="right",
+    )
+    oov_arrow_frame = render_hud_frame(raw, oov_right_target, phase="out_of_view")
+    assert oov_arrow_frame.shape == raw.shape
+    # Right edge region contains the directional pointer, while opposite left edge stays clean
+    assert not np.array_equal(oov_arrow_frame[90:150, -45:], raw[90:150, -45:])
+    assert np.array_equal(oov_arrow_frame[90:150, :45], raw[90:150, :45])
 
     # Inner edge coordinate ruler keeps exact image dimensions and preserves input buffer
     grid_img = draw_coord_grid(raw.copy())
@@ -357,3 +391,107 @@ def test_pinhole_angles_capture_attitude_and_depth_scale_calibrator() -> None:
     assert snap.capture_heading_deg == 12.5
     assert snap.capture_gimbal_pitch_deg == -18.0
     assert snap.capture_gimbal_yaw_deg == 4.0
+
+
+def test_offscreen_pointer_tracks_gimbal_and_drone_motion() -> None:
+    class _SyncTracker:
+        def __init__(self) -> None:
+            self.visible = True
+            self.cx = 260  # right side of 320px frame -> positive bearing (~+40 deg)
+            self.cy = 120
+
+        def init_track(self, bgr, **_kw):
+            h, w = bgr.shape[:2]
+            m = np.zeros((h, w), dtype=bool)
+            m[self.cy - 20 : self.cy + 20, self.cx - 15 : self.cx + 15] = True
+            return Dam4SamStepResult(
+                0,
+                True,
+                "tracking",
+                6.0,
+                0.98,
+                m,
+                (self.cx - 15, self.cy - 20, self.cx + 15, self.cy + 20),
+                0.02,
+                0,
+                0,
+            )
+
+        def track_frame(self, bgr):
+            h, w = bgr.shape[:2]
+            if not self.visible:
+                return Dam4SamStepResult(1, False, "out_of_view", -4.0, 0.01, None, None, 0.0, 0, 0)
+            m = np.zeros((h, w), dtype=bool)
+            m[self.cy - 20 : self.cy + 20, self.cx - 15 : self.cx + 15] = True
+            return Dam4SamStepResult(
+                1,
+                True,
+                "tracking",
+                6.0,
+                0.98,
+                m,
+                (self.cx - 15, self.cy - 20, self.cx + 15, self.cy + 20),
+                0.02,
+                0,
+                0,
+            )
+
+        def reset(self):
+            pass
+
+        def unload(self):
+            pass
+
+    state = {"att": (0.0, 0.0, 0.0), "pose": (0.0, 0.0, 5.0)}
+    tracker = _SyncTracker()
+    eng = VisionEngine(
+        load_depth=False,
+        hfov_deg=100.0,
+        tracker_factory=lambda: tracker,
+        attitude_provider=lambda: state["att"],
+        pose_provider=lambda: state["pose"],
+    )
+    eng.load_models()
+    raw = _synthetic_scene(260, 120)
+    # Seed depth map at 6.0 m so 3D world position is anchored
+    eng._last_depth_map = np.full((240, 320), 6.0, dtype=np.float32)
+    eng.lock_target("target", point_norm=(260 / 320.0, 120 / 240.0), bgr_frame=raw)
+
+    # 1. Target goes out of view at heading=0, gimbal=(0, 0) -> points RIGHT
+    tracker.visible = False
+    snap1 = eng.process_frame_sync(1, time.monotonic(), raw)
+    assert snap1.locked_target is not None
+    assert snap1.locked_target.offscreen_direction == "right"
+    assert snap1.locked_target.last_seen_bearing_deg is not None
+    assert snap1.locked_target.last_seen_bearing_deg > 20.0
+
+    # 2. Gimbal pans right past the target (+65 deg) -> arrow flips LEFT
+    state["att"] = (0.0, 0.0, 65.0)
+    snap2 = eng.process_frame_sync(2, time.monotonic(), raw)
+    assert snap2.locked_target is not None
+    assert snap2.locked_target.offscreen_direction == "left"
+    assert snap2.locked_target.last_seen_bearing_deg is not None
+    assert snap2.locked_target.last_seen_bearing_deg < -10.0
+
+    # 3. Gimbal tilts down (-45 deg) while still panned right -> arrow points UP-LEFT
+    state["att"] = (0.0, -45.0, 65.0)
+    snap3 = eng.process_frame_sync(3, time.monotonic(), raw)
+    assert snap3.locked_target is not None
+    assert snap3.locked_target.offscreen_direction in {"up-left", "up"}
+
+    # 4. Gimbal returns to 0,0 but drone yaws right to 90 deg -> target (world ~+38 deg) is now LEFT
+    state["att"] = (90.0, 0.0, 0.0)
+    snap4 = eng.process_frame_sync(4, time.monotonic(), raw)
+    assert snap4.locked_target is not None
+    assert snap4.locked_target.offscreen_direction == "left"
+    assert snap4.locked_target.last_seen_bearing_deg is not None
+    assert snap4.locked_target.last_seen_bearing_deg < -30.0
+
+    # 5. Drone faces North (0 deg) and flies 10 m North past the target (at ~4.7m N, 3.7m E)
+    state["att"] = (0.0, 0.0, 0.0)
+    state["pose"] = (10.0, 0.0, 5.0)
+    snap5 = eng.process_frame_sync(5, time.monotonic(), raw)
+    assert snap5.locked_target is not None
+    assert snap5.locked_target.offscreen_direction == "right"
+    assert snap5.locked_target.last_seen_bearing_deg is not None
+    assert snap5.locked_target.last_seen_bearing_deg > 110.0

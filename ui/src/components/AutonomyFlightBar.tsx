@@ -33,9 +33,12 @@ export function AutonomyFlightBar({ token, autonomy, onUpdated }: Props) {
           : "Moondream";
   const lock = autonomy.locked_target;
   const isOov = autonomy.tracker_state === "out_of_view" || autonomy.tracking_health === "out_of_view";
+  const oovDir = lock?.offscreen_direction ? lock.offscreen_direction.toUpperCase() : null;
   const trackerScore = autonomy.tracker_score ?? lock?.tracking_score;
   const scorePct = isOov
-    ? " [Out of View]"
+    ? oovDir
+      ? ` [Out of View: ${oovDir}]`
+      : " [Out of View]"
     : trackerScore != null
       ? ` ${Math.round(trackerScore * 100)}%`
       : "";

@@ -158,6 +158,9 @@ export interface AutonomyStatus {
     distance_m?: number | null;
     bearing_deg?: number;
     tracking_score?: number;
+    last_seen_center_norm?: number[];
+    last_seen_bearing_deg?: number;
+    offscreen_direction?: string;
     point?: number[];
     reason?: string;
   } | null;

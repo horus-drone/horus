@@ -192,6 +192,20 @@ class ControlModeManager:
                 pass
         return (hdg, gp, gy)
 
+    def _sample_capture_pose(self) -> tuple[float, float, float] | None:
+        try:
+            telem = self.flight.telemetry()
+            pose = getattr(telem, "pose", None)
+            if pose is None:
+                return None
+            return (
+                float(getattr(pose, "north_m", 0.0)),
+                float(getattr(pose, "east_m", 0.0)),
+                float(getattr(pose, "up_m", 0.0)),
+            )
+        except Exception:
+            return None
+
     def _on_vision_event(self, kind: str, summary: str, data: dict[str, Any]) -> None:
         self._emit(kind, summary, data)
 
@@ -505,6 +519,8 @@ class ControlModeManager:
                             vf_kwargs["sam2_size"] = self._sam2_size
                         if "attitude_provider" in sig.parameters or has_var_kw:
                             vf_kwargs["attitude_provider"] = self._sample_capture_attitude
+                        if "pose_provider" in sig.parameters or has_var_kw:
+                            vf_kwargs["pose_provider"] = self._sample_capture_pose
                     except (TypeError, ValueError):
                         pass
                     vision = self._vision_factory(**vf_kwargs)
@@ -515,6 +531,7 @@ class ControlModeManager:
                         sam2_size=self._sam2_size,
                         event_callback=self._on_vision_event,
                         attitude_provider=self._sample_capture_attitude,
+                        pose_provider=self._sample_capture_pose,
                     )
                 try:
                     vision.start()

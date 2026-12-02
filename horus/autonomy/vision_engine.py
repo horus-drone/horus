@@ -62,9 +62,12 @@ class TrackedTarget:
     mask: np.ndarray | None = None
     lock_anim_frame: int = 1
     tracking_ok: bool = True
+    last_seen_center_norm: tuple[float, float] | None = None
+    last_seen_bearing_deg: float | None = None
+    offscreen_direction: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "track_id": self.track_id,
             "description": self.description,
             "bbox_norm": [round(float(v), 4) for v in self.bbox_norm],
@@ -80,6 +83,16 @@ class TrackedTarget:
             "health": self.health,
             "tracking_ok": self.tracking_ok,
         }
+        if self.last_seen_center_norm is not None:
+            d["last_seen_center_norm"] = [
+                round(float(self.last_seen_center_norm[0]), 4),
+                round(float(self.last_seen_center_norm[1]), 4),
+            ]
+        if self.last_seen_bearing_deg is not None:
+            d["last_seen_bearing_deg"] = round(float(self.last_seen_bearing_deg), 1)
+        if self.offscreen_direction is not None:
+            d["offscreen_direction"] = self.offscreen_direction
+        return d
 
     def to_candidate_dict(self) -> dict[str, Any]:
         d = self.to_dict()
@@ -661,6 +674,87 @@ def _overlay_mask_tint(
     canvas[bmask] = blended[bmask]
 
 
+def _classify_offscreen_direction(dx: float, dy: float) -> str | None:
+    """Map a normalized offset from frame center `(dx, dy)` to an 8-way screen direction."""
+    if math.hypot(dx, dy) < 0.04:
+        return None
+    ang = math.degrees(math.atan2(dy, dx))
+    if -22.5 <= ang < 22.5:
+        return "right"
+    if 22.5 <= ang < 67.5:
+        return "down-right"
+    if 67.5 <= ang < 112.5:
+        return "down"
+    if 112.5 <= ang < 157.5:
+        return "down-left"
+    if ang >= 157.5 or ang < -157.5:
+        return "left"
+    if -157.5 <= ang < -112.5:
+        return "up-left"
+    if -112.5 <= ang < -67.5:
+        return "up"
+    return "up-right"
+
+
+def _draw_offscreen_pointer(
+    canvas: np.ndarray,
+    last_seen_center_norm: tuple[float, float],
+    color: tuple[int, int, int],
+) -> None:
+    """Draw a directional edge arrow pointing toward where a tracked target went off-screen."""
+    h, w = canvas.shape[:2]
+    cx, cy = 0.5 * float(w), 0.5 * float(h)
+    dx = float(last_seen_center_norm[0]) - 0.5
+    dy = float(last_seen_center_norm[1]) - 0.5
+    mag = math.hypot(dx, dy)
+    if mag < 0.04:
+        return
+    ux, uy = dx / mag, dy / mag
+
+    # Keep the arrow inside the frame and clear of the top/bottom status pills.
+    pad_x = max(24.0, 0.06 * float(w))
+    pad_top = max(46.0, 0.12 * float(h))
+    pad_bot = max(50.0, 0.14 * float(h))
+
+    tx = ((float(w) - pad_x - cx) / ux) if ux > 1e-6 else ((pad_x - cx) / ux) if ux < -1e-6 else 1e9
+    ty = ((float(h) - pad_bot - cy) / uy) if uy > 1e-6 else ((pad_top - cy) / uy) if uy < -1e-6 else 1e9
+    t = max(0.0, min(tx, ty))
+    tip_x = cx + ux * t
+    tip_y = cy + uy * t
+
+    # Subtle dashed guide from center toward the edge arrow
+    tail_dist = max(0.0, t - 26.0)
+    if tail_dist > 22.0:
+        tether = canvas.copy()
+        _draw_dashed_line(
+            tether,
+            (int(round(cx + ux * 16.0)), int(round(cy + uy * 16.0))),
+            (int(round(cx + ux * tail_dist)), int(round(cy + uy * tail_dist))),
+            color,
+            thickness=1,
+            dash_px=6,
+            gap_px=6,
+        )
+        cv2.addWeighted(tether, 0.48, canvas, 0.52, 0.0, canvas)
+
+    # Crisp chevron/arrow polygon pointing along (ux, uy)
+    px, py = -uy, ux  # perpendicular unit vector
+    arrow_len = 20.0
+    wing_half = 11.0
+    notch_len = 13.0
+    pts = np.array(
+        [
+            [int(round(tip_x)), int(round(tip_y))],
+            [int(round(tip_x - ux * arrow_len + px * wing_half)), int(round(tip_y - uy * arrow_len + py * wing_half))],
+            [int(round(tip_x - ux * notch_len)), int(round(tip_y - uy * notch_len))],
+            [int(round(tip_x - ux * arrow_len - px * wing_half)), int(round(tip_y - uy * arrow_len - py * wing_half))],
+        ],
+        dtype=np.int32,
+    )
+    cv2.fillPoly(canvas, [pts], color, cv2.LINE_AA)
+    cv2.polylines(canvas, [pts], True, (15, 23, 42), 2, cv2.LINE_AA)
+
+
 def render_hud_frame(
     bgr_frame: np.ndarray,
     target: TrackedTarget | None = None,
@@ -745,7 +839,19 @@ def render_hud_frame(
         _draw_translucent_pill(canvas, pill_text, max(4, ax1), pill_y, border_bgr=color, font_scale=0.45)
 
     elif target is not None and not target.visible:
-        oov_text = "Target out of view | Waiting"
+        lsc = getattr(target, "last_seen_center_norm", None)
+        off_dir = getattr(target, "offscreen_direction", None)
+        lsb = getattr(target, "last_seen_bearing_deg", None)
+        if lsc is not None:
+            _draw_offscreen_pointer(canvas, lsc, _COLOR_AMBER)
+        if off_dir:
+            dir_lbl = str(off_dir).upper()
+            if lsb is not None:
+                oov_text = f"Target out of view | {dir_lbl} ({float(lsb):+.0f} deg)"
+            else:
+                oov_text = f"Target out of view | {dir_lbl}"
+        else:
+            oov_text = "Target out of view | Waiting"
         (tw, _), _ = cv2.getTextSize(oov_text, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
         pill_x = max(8, (w - (tw + 16)) // 2)
         _draw_translucent_pill(canvas, oov_text, pill_x, max(36, h - 38), border_bgr=_COLOR_AMBER, font_scale=0.48)
@@ -994,6 +1100,7 @@ class VisionEngine:
         load_depth: bool = True,
         event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
         attitude_provider: Callable[[], tuple[float | None, float | None, float | None]] | None = None,
+        pose_provider: Callable[[], tuple[float, float, float] | None] | None = None,
     ) -> None:
         self._models_dir = resolve_autonomy_models_dir(models_dir)
         self._sam2_size = normalize_sam2_size(sam2_size)
@@ -1016,13 +1123,20 @@ class VisionEngine:
         self._load_depth_enabled = bool(load_depth)
         self._event_callback = event_callback
         self._attitude_provider = attitude_provider
+        self._pose_provider = pose_provider
         self._depth_calibrator = DepthScaleCalibrator()
 
         self._lock = threading.RLock()
         self._model_lock = threading.RLock()
         self._frame_lock = threading.Lock()
         self._frame_event = threading.Event()
-        self._pending_frame: tuple[int, float, np.ndarray, tuple[float | None, float | None, float | None] | None] | None = None
+        self._pending_frame: tuple[
+            int,
+            float,
+            np.ndarray,
+            tuple[float | None, float | None, float | None] | None,
+            tuple[float, float, float] | None,
+        ] | None = None
 
         self._depth_models: dict[str, tuple[Any, float]] = {}
         self._depth_residency_mode = "unloaded"
@@ -1045,6 +1159,14 @@ class VisionEngine:
         self._track_seq = 0
         self._locked_target: TrackedTarget | None = None
         self._out_of_view_since: float | None = None
+        self._last_visible_center_norm: tuple[float, float] | None = None
+        self._last_visible_bearing_deg: float | None = None
+        self._last_visible_vel_norm: tuple[float, float] | None = None
+        self._last_visible_ts: float | None = None
+        self._last_visible_world_yaw: float | None = None
+        self._last_visible_nose_yaw: float | None = None
+        self._last_visible_world_pitch: float | None = None
+        self._last_visible_world_pos: tuple[float, float, float] | None = None
         self._last_ram_slots = 0
         self._last_drm_slots = 0
 
@@ -1321,6 +1443,112 @@ class VisionEngine:
         except Exception:
             return (None, None, None)
 
+    def _sample_capture_pose(self) -> tuple[float, float, float] | None:
+        if self._pose_provider is None:
+            return None
+        try:
+            pose = self._pose_provider()
+            if pose is None or len(pose) != 3:
+                return None
+            return (float(pose[0]), float(pose[1]), float(pose[2]))
+        except Exception:
+            return None
+
+    def _project_world_target_to_screen(
+        self,
+        *,
+        w: int,
+        h: int,
+        capture_attitude: tuple[float | None, float | None, float | None] | None,
+        capture_pose: tuple[float, float, float] | None,
+    ) -> tuple[tuple[float, float], float, str] | None:
+        """Project last-seen world/gimbal target direction into the current camera frame."""
+        att = capture_attitude or (None, None, None)
+        cur_hdg, cur_gp, cur_gy = att
+
+        tgt_world_yaw: float | None = None
+        tgt_nose_yaw: float | None = None
+        tgt_world_pitch: float | None = None
+
+        if self._last_visible_world_pos is not None and capture_pose is not None:
+            tn, te, tu = self._last_visible_world_pos
+            dn = tn - capture_pose[0]
+            de = te - capture_pose[1]
+            du = tu - capture_pose[2]
+            rh = math.hypot(dn, de)
+            if math.hypot(rh, du) > 0.15:
+                tgt_world_yaw = wrap_angle_deg(math.degrees(math.atan2(de, dn)))
+                tgt_world_pitch = math.degrees(math.atan2(du, rh))
+
+        if tgt_world_yaw is None and self._last_visible_world_yaw is not None:
+            tgt_world_yaw = self._last_visible_world_yaw
+            tgt_world_pitch = self._last_visible_world_pitch if self._last_visible_world_pitch is not None else 0.0
+        elif tgt_world_yaw is None and self._last_visible_nose_yaw is not None:
+            tgt_nose_yaw = self._last_visible_nose_yaw
+            tgt_world_pitch = self._last_visible_world_pitch if self._last_visible_world_pitch is not None else 0.0
+
+        cam_gy = float(cur_gy) if cur_gy is not None else 0.0
+        cam_pitch = float(cur_gp) if cur_gp is not None else 0.0
+
+        rel_yaw_deg: float | None = None
+        if tgt_world_yaw is not None and cur_hdg is not None:
+            rel_yaw_deg = wrap_angle_deg(tgt_world_yaw - (float(cur_hdg) + cam_gy))
+        elif tgt_nose_yaw is not None and (cur_gy is not None or cur_gp is not None):
+            rel_yaw_deg = wrap_angle_deg(tgt_nose_yaw - cam_gy)
+
+        if rel_yaw_deg is not None and tgt_world_pitch is not None:
+            alpha = math.radians(rel_yaw_deg)
+            theta_t = math.radians(tgt_world_pitch)
+            theta_c = math.radians(cam_pitch)
+            fwd_h = math.cos(theta_t) * math.cos(alpha)
+            cam_right = math.cos(theta_t) * math.sin(alpha)
+            up = math.sin(theta_t)
+            cam_down = -(up * math.cos(theta_c) - fwd_h * math.sin(theta_c))
+            cam_fwd = up * math.sin(theta_c) + fwd_h * math.cos(theta_c)
+
+            tan_hx = max(1e-3, math.tan(math.radians(self._hfov_deg) * 0.5))
+            tan_hy = max(1e-3, tan_hx * (float(h) / max(1.0, float(w))))
+            if cam_fwd > 0.15:
+                dx_norm = (cam_right / cam_fwd) / (2.0 * tan_hx)
+                dy_norm = (cam_down / cam_fwd) / (2.0 * tan_hy)
+            else:
+                # Target is >= ~81 deg off-axis or behind camera; push strongly to the turn edge.
+                rx = cam_right / tan_hx
+                ry = cam_down / tan_hy
+                rmag = math.hypot(rx, ry)
+                if rmag < 1e-4:
+                    dx_norm = 0.5 if rel_yaw_deg >= 0.0 else -0.5
+                    dy_norm = 0.0
+                else:
+                    dx_norm = 0.5 * (rx / rmag)
+                    dy_norm = 0.5 * (ry / rmag)
+
+            cand = (
+                max(-1.0, min(2.0, 0.5 + dx_norm)),
+                max(-1.0, min(2.0, 0.5 + dy_norm)),
+            )
+            off_dir = _classify_offscreen_direction(cand[0] - 0.5, cand[1] - 0.5)
+            if off_dir is not None:
+                return (cand, rel_yaw_deg, off_dir)
+            return None
+
+        # Fallback when attitude/gimbal telemetry is unavailable: screen-space + velocity
+        if self._last_visible_center_norm is not None:
+            lx, ly = self._last_visible_center_norm
+            if self._last_visible_vel_norm is not None:
+                proj_x = max(0.0, min(1.0, lx + 0.25 * self._last_visible_vel_norm[0]))
+                proj_y = max(0.0, min(1.0, ly + 0.25 * self._last_visible_vel_norm[1]))
+                cand = (proj_x, proj_y)
+            else:
+                cand = (lx, ly)
+            dx = cand[0] - 0.5
+            dy = cand[1] - 0.5
+            off_dir = _classify_offscreen_direction(dx, dy)
+            if off_dir is not None:
+                bearing, _ = pixel_offset_to_angles_deg(dx, dy, self._hfov_deg, w, h)
+                return (cand, bearing, off_dir)
+        return None
+
     def _build_target_from_step(
         self,
         *,
@@ -1333,6 +1561,8 @@ class VisionEngine:
         now: float,
         locked_at: float,
         lock_anim_frame: int,
+        capture_attitude: tuple[float | None, float | None, float | None] | None = None,
+        capture_pose: tuple[float, float, float] | None = None,
     ) -> TrackedTarget:
         h, w = max(1, int(frame_shape[0])), max(1, int(frame_shape[1]))
         self._last_ram_slots = int(getattr(step, "ram_slots", 0))
@@ -1352,10 +1582,51 @@ class VisionEngine:
             area_frac = float(getattr(step, "area_frac", 0.0))
             if area_frac <= 0.0:
                 area_frac = max(0.0, (x2 - x1) * (y2 - y1)) / max(1.0, float(w * h))
-            bearing_deg, _ = pixel_offset_to_angles_deg(cx_norm - 0.5, cy_norm - 0.5, self._hfov_deg, w, h)
+            bearing_deg, dy_deg = pixel_offset_to_angles_deg(cx_norm - 0.5, cy_norm - 0.5, self._hfov_deg, w, h)
+            if self._last_visible_center_norm is not None and self._last_visible_ts is not None:
+                dt = now - self._last_visible_ts
+                if 1e-3 < dt < 1.0:
+                    raw_vx = (cx_norm - self._last_visible_center_norm[0]) / dt
+                    raw_vy = (cy_norm - self._last_visible_center_norm[1]) / dt
+                    if self._last_visible_vel_norm is None:
+                        self._last_visible_vel_norm = (raw_vx, raw_vy)
+                    else:
+                        self._last_visible_vel_norm = (
+                            0.5 * raw_vx + 0.5 * self._last_visible_vel_norm[0],
+                            0.5 * raw_vy + 0.5 * self._last_visible_vel_norm[1],
+                        )
+            else:
+                self._last_visible_vel_norm = None
+            self._last_visible_center_norm = (cx_norm, cy_norm)
+            self._last_visible_bearing_deg = bearing_deg
+            self._last_visible_ts = now
             mask = getattr(step, "mask", None)
             dist_m = sample_mask_depth(depth_map, mask)
             raw_dist_m = sample_mask_depth(raw_depth_map, mask) if raw_depth_map is not None else dist_m
+
+            att = capture_attitude or (None, None, None)
+            cap_hdg, cap_gp, cap_gy = att
+            base_gy = float(cap_gy) if cap_gy is not None else 0.0
+            base_gp = float(cap_gp) if cap_gp is not None else 0.0
+            world_pitch = base_gp - dy_deg
+            self._last_visible_world_pitch = world_pitch
+            if cap_hdg is not None:
+                world_yaw = wrap_angle_deg(float(cap_hdg) + base_gy + bearing_deg)
+                self._last_visible_world_yaw = world_yaw
+                self._last_visible_nose_yaw = None
+                if dist_m is not None and dist_m > 0.2 and capture_pose is not None:
+                    r_h = dist_m * math.cos(math.radians(world_pitch))
+                    self._last_visible_world_pos = (
+                        capture_pose[0] + r_h * math.cos(math.radians(world_yaw)),
+                        capture_pose[1] + r_h * math.sin(math.radians(world_yaw)),
+                        capture_pose[2] + dist_m * math.sin(math.radians(world_pitch)),
+                    )
+                else:
+                    self._last_visible_world_pos = None
+            else:
+                self._last_visible_world_yaw = None
+                self._last_visible_nose_yaw = wrap_angle_deg(base_gy + bearing_deg)
+                self._last_visible_world_pos = None
             return TrackedTarget(
                 track_id=track_id,
                 description=description,
@@ -1381,6 +1652,19 @@ class VisionEngine:
         if self._out_of_view_since is None:
             self._out_of_view_since = now
         self._ema_bbox = None
+
+        eff_center: tuple[float, float] | None = None
+        off_dir: str | None = None
+        last_bearing: float | None = None
+        projected = self._project_world_target_to_screen(
+            w=w,
+            h=h,
+            capture_attitude=capture_attitude,
+            capture_pose=capture_pose,
+        )
+        if projected is not None:
+            eff_center, last_bearing, off_dir = projected
+
         return TrackedTarget(
             track_id=track_id,
             description=description,
@@ -1400,6 +1684,9 @@ class VisionEngine:
             mask=None,
             lock_anim_frame=lock_anim_frame,
             tracking_ok=False,
+            last_seen_center_norm=eff_center,
+            last_seen_bearing_deg=last_bearing,
+            offscreen_direction=off_dir,
         )
 
     def lock_target(
@@ -1445,8 +1732,22 @@ class VisionEngine:
             now = time.monotonic()
             self._track_seq += 1
             self._out_of_view_since = None if getattr(step, "visible", False) else now
+            self._last_visible_center_norm = None
+            self._last_visible_bearing_deg = None
+            self._last_visible_vel_norm = None
+            self._last_visible_ts = None
+            self._last_visible_world_yaw = None
+            self._last_visible_nose_yaw = None
+            self._last_visible_world_pitch = None
+            self._last_visible_world_pos = None
             self._lock_anim_frame = 1
             desc = str(description or "target").strip() or "target"
+            cap_att = (
+                (snap.capture_heading_deg, snap.capture_gimbal_pitch_deg, snap.capture_gimbal_yaw_deg)
+                if snap is not None and init_frame_bgr is None and bgr_frame is None
+                else self._sample_capture_attitude()
+            )
+            cap_pose = self._sample_capture_pose()
             target = self._build_target_from_step(
                 track_id=self._track_seq,
                 description=desc,
@@ -1457,6 +1758,8 @@ class VisionEngine:
                 now=now,
                 locked_at=now,
                 lock_anim_frame=1,
+                capture_attitude=cap_att,
+                capture_pose=cap_pose,
             )
             self._locked_target = target
             self._ema_bbox = target.bbox_xyxy if target.visible else None
@@ -1509,6 +1812,14 @@ class VisionEngine:
                     pass
             self._locked_target = None
             self._out_of_view_since = None
+            self._last_visible_center_norm = None
+            self._last_visible_bearing_deg = None
+            self._last_visible_vel_norm = None
+            self._last_visible_ts = None
+            self._last_visible_world_yaw = None
+            self._last_visible_nose_yaw = None
+            self._last_visible_world_pitch = None
+            self._last_visible_world_pos = None
             self._last_ram_slots = 0
             self._last_drm_slots = 0
             self._ema_bbox = None
@@ -1540,8 +1851,9 @@ class VisionEngine:
     def push_frame(self, frame_id: int, capture_monotonic: float, bgr_frame: np.ndarray) -> None:
         """Zero-lag frame reader: retain only the newest frame + capture attitude and wake vision thread."""
         cap_att = self._sample_capture_attitude()
+        cap_pose = self._sample_capture_pose()
         with self._frame_lock:
-            self._pending_frame = (int(frame_id), float(capture_monotonic), bgr_frame, cap_att)
+            self._pending_frame = (int(frame_id), float(capture_monotonic), bgr_frame, cap_att, cap_pose)
         self._frame_event.set()
 
     def _vision_loop(self) -> None:
@@ -1555,9 +1867,15 @@ class VisionEngine:
                 self._pending_frame = None
             if item is None:
                 continue
-            frame_id, cap_ts, bgr, cap_att = item
+            frame_id, cap_ts, bgr, cap_att, cap_pose = item
             try:
-                self.process_frame_sync(frame_id, cap_ts, bgr, capture_attitude=cap_att)
+                self.process_frame_sync(
+                    frame_id,
+                    cap_ts,
+                    bgr,
+                    capture_attitude=cap_att,
+                    capture_pose=cap_pose,
+                )
             except Exception as exc:
                 logger.warning("Autonomous Vision frame processing error: %s", exc)
 
@@ -1605,6 +1923,9 @@ class VisionEngine:
         depth_map: np.ndarray | None,
         raw_depth_map: np.ndarray | None,
         now: float,
+        *,
+        capture_attitude: tuple[float | None, float | None, float | None] | None = None,
+        capture_pose: tuple[float, float, float] | None = None,
     ) -> TrackedTarget | None:
         with self._lock:
             tracker = self._tracker
@@ -1627,6 +1948,8 @@ class VisionEngine:
                 now=now,
                 locked_at=prev.locked_at,
                 lock_anim_frame=self._lock_anim_frame,
+                capture_attitude=capture_attitude,
+                capture_pose=capture_pose,
             )
             if updated.visible:
                 if self._ema_bbox is None:
@@ -1647,16 +1970,25 @@ class VisionEngine:
         bgr: np.ndarray,
         *,
         capture_attitude: tuple[float | None, float | None, float | None] | None = None,
+        capture_pose: tuple[float, float, float] | None = None,
     ) -> VisionSnapshot:
         """Process one raw BGR frame synchronously (DAM4SAM + periodic CUDA Depth)."""
         raw_bgr = bgr.copy()
         cap_att = capture_attitude if capture_attitude is not None else self._sample_capture_attitude()
+        cap_pose = capture_pose if capture_pose is not None else self._sample_capture_pose()
         with self._model_lock:
             if not self._models_loaded:
                 raise RuntimeError("VisionEngine models are not loaded")
             self._frame_counter += 1
             depth_map, raw_depth_map = self._run_depth_if_due(raw_bgr)
-            target = self._update_tracker(raw_bgr, depth_map, raw_depth_map, time.monotonic())
+            target = self._update_tracker(
+                raw_bgr,
+                depth_map,
+                raw_depth_map,
+                time.monotonic(),
+                capture_attitude=cap_att,
+                capture_pose=cap_pose,
+            )
 
         now = time.monotonic()
         advisory_obs_m = compute_advisory_corridor_depth(depth_map)
