@@ -38,6 +38,7 @@ _STATS_WINDOW = 30
 
 class PerceptionSystem:
     """Public perception facade for processing frames and serving tracker-ID observations.
+
     Construct with a detector exposing ``detect(image)`` (or ``detect_frame(frame)``, which is
     called synchronously with the whole frame, e.g. the GTA oracle), a ``PersistentTracker``, and
     optionally an OpenCV camera. Camera/model dependencies remain lazy until first use.

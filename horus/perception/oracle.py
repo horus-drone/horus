@@ -127,6 +127,7 @@ class OracleFeed:
             return self
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind((self.host, self.port))
+        self.port = sock.getsockname()[1]   # port 0 binds a free one
         sock.settimeout(0.5)
         self._socket = sock
         self._thread = threading.Thread(target=self._run, name="horus-oracle", daemon=True)

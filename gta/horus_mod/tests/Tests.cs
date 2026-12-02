@@ -77,6 +77,10 @@ static class Tests
         Run(BenchRecordingCadence);
         Run(BenchContactDedup);
         Run(BenchEvidenceFiles);
+        Run(OracleConfig);
+        Run(OracleProjection);
+        Run(OracleScanRules);
+        Run(OracleDatagram);
         Console.WriteLine(failures == 0 ? $"OK: {checks} checks passed" : $"{failures} of {checks} checks FAILED");
         return failures == 0 ? 0 : 1;
     }
@@ -244,6 +248,10 @@ static class Tests
         var s = new ModConfig().Sensors;
         Check(c.Sensors.Enabled == s.Enabled && c.Sensors.Host == s.Host && c.Sensors.Port == s.Port && c.Sensors.RateHz == s.RateHz,
             "shipped [sensors] equals the defaults");
+        var o = new ModConfig().Oracle;
+        Check(c.Oracle.Enabled == o.Enabled && c.Oracle.Target == o.Target && c.Oracle.RangeM == o.RangeM && c.Oracle.MaxObjects == o.MaxObjects
+            && c.Oracle.Occlusion == o.Occlusion && c.Oracle.DrawRays == o.DrawRays && c.Oracle.People && c.Oracle.Vehicles && c.Oracle.Animals
+            && c.Oracle.Objects, "shipped [oracle] equals the defaults");
         var v = new ModConfig().View;
         Check(c.View.Mode == v.Mode && c.View.DroneEvery == v.DroneEvery, "shipped [view] equals the defaults (drone camera on screen)");
     }
@@ -1870,5 +1878,137 @@ static class Tests
             Check(partial.Unloaded.Count == 1 && partial.Rays == 0, "one silent quadrant probe: unloaded, no cells cast");
         }
         finally { Directory.Delete(dir, true); }
+    }
+
+    static void OracleConfig()
+    {
+        var d = ModConfig.Parse("").Oracle;
+        Check(d.Enabled && d.Target == "127.0.0.1:5616" && d.RangeM == 120 && d.MaxObjects == 64 && d.Occlusion && d.DrawRays
+            && d.People && d.Vehicles && d.Animals && d.Objects, "oracle defaults: on, udp 5616, 120 m, 64 objects, occlusion, rays, every class");
+        var c = ModConfig.Parse("[oracle]\nenabled=0\ntarget=10.0.0.5:6000\nrange_m=80.5\nmax_objects=8\nocclusion=false\ndraw_rays=0\nclasses= Person , object\n");
+        Check(!c.Oracle.Enabled && c.Oracle.Target == "10.0.0.5:6000" && c.Oracle.RangeM == 80.5 && c.Oracle.MaxObjects == 8
+            && !c.Oracle.Occlusion && !c.Oracle.DrawRays, "oracle section parsed");
+        Check(c.Oracle.People && !c.Oracle.Vehicles && !c.Oracle.Animals && c.Oracle.Objects, "classes parsed, case-insensitive with spaces");
+        Check(c.Warnings.Count == 0, "valid oracle section has no warnings: " + string.Join(" | ", c.Warnings));
+        Check(ModConfig.Parse("[oracle]\nclasses=\n").Oracle is var none && !none.People && !none.Vehicles && !none.Animals && !none.Objects,
+            "empty classes reports nothing");
+        var bad = ModConfig.Parse("[oracle]\nenabled=yes\ntarget=localhost:5616\nrange_m=0\nmax_objects=257\nocclusion=2\ndraw_rays=on\nclasses=person,tree\n");
+        Check(bad.Oracle.Enabled && bad.Oracle.Target == "127.0.0.1:5616" && bad.Oracle.RangeM == 120 && bad.Oracle.MaxObjects == 64
+            && bad.Oracle.Occlusion && bad.Oracle.DrawRays && bad.Oracle.Vehicles, "bad oracle values fall back to the defaults");
+        Check(bad.Warnings.Count == 7 && bad.Warnings[6].Contains("oracle.classes 'person,tree'"), "one warning per bad oracle line: " + string.Join(" | ", bad.Warnings));
+    }
+
+    // Camera at the GTA origin, 1280x720, vfov with tan(vfov/2) = 0.5625 so tan(hfov/2) = 1 (90 deg).
+    static OracleCamera OracleView(float rotX = 0, float rotZ = 0) => OracleCamera.From(
+        new GtaCameraPose { VfovDeg = (float)(2 * Math.Atan(0.5625) * 180 / Math.PI), RotX = rotX, RotZ = rotZ }, 1280, 720);
+
+    static OracleEntity Cube(int id, OracleClass c, double x, double y, double z, double half = 0.5) => new OracleEntity
+    {
+        Id = id, Class = c, Model = 7, Position = new Vec3(x, y, z),
+        Right = new Vec3(1, 0, 0), Forward = new Vec3(0, 1, 0), Up = new Vec3(0, 0, 1),
+        Min = new Vec3(-half, -half, -half), Max = new Vec3(half, half, half),
+    };
+
+    static void OracleProjection()
+    {
+        var cam = OracleView();
+        void Px(Vec3 world, double ex, double ey, string what)
+        {
+            cam.Pixel(cam.ToCamera(world), out double x, out double y);
+            Near(x, ex, what + " x", 1e-3); Near(y, ey, what + " y", 1e-3);
+        }
+        Px(new Vec3(0, 10, 0), 640, 360, "straight ahead: centre");
+        Px(new Vec3(5, 10, 0), 960, 360, "right at half the half-width");
+        Px(new Vec3(0, 10, 2.8125), 640, 180, "up at half the half-height");
+        var west = OracleView(rotZ: 90);
+        west.Pixel(west.ToCamera(new Vec3(-10, 0, 0)), out double wx, out double wy);
+        Near(wx, 640, "heading 90 looks at -X: x", 1e-3); Near(wy, 360, "heading 90 looks at -X: y", 1e-3);
+        var down = OracleView(rotX: -90);
+        down.Pixel(down.ToCamera(new Vec3(0, 0, -10)), out double dx, out double dy);
+        Near(dx, 640, "pitch -90 looks down: x", 1e-3); Near(dy, 360, "pitch -90 looks down: y", 1e-3);
+
+        Check(cam.TryBox(Cube(1, OracleClass.Object, 0, 10, 0).Corners(), out PixelBox b), "a cube ahead is in the frame");
+        double half = 0.5 * 0.5 / 9.5 * 1280, halfV = 0.5 * 0.5 / (9.5 * 0.5625) * 720;
+        Near(b.X1, 640 - half, "cube x1", 1e-6); Near(b.X2, 640 + half, "cube x2", 1e-6);
+        Near(b.Y1, 360 - halfV, "cube y1", 1e-6); Near(b.Y2, 360 + halfV, "cube y2", 1e-6);
+        Check(!cam.TryBox(Cube(1, OracleClass.Object, 0, -10, 0).Corners(), out _), "a cube behind the camera is not");
+        Check(!cam.TryBox(Cube(1, OracleClass.Object, 30, 10, 0).Corners(), out _), "a cube beside the frame is not");
+        var around = Cube(1, OracleClass.Object, 0, 0, 0);
+        around.Min = new Vec3(-0.5, -1, -0.5); around.Max = new Vec3(0.5, 1, 0.5);
+        Check(cam.TryBox(around.Corners(), out PixelBox full) && full.X1 == 0 && full.Y1 == 0 && full.X2 == 1280 && full.Y2 == 720,
+            "a box around the camera is clipped at the near plane and fills the frame");
+        var r = cam.ToCamera(cam.RayAnchor());
+        cam.Pixel(r, out double ax, out double ay);
+        Check(r.Y > OracleCamera.NearM && Math.Abs(ax - 640) < 1e-6 && ay > 700 && ay < 720, $"ray anchor at the bottom centre of the frame: {ax:F1}, {ay:F1}");
+    }
+
+    static void OracleScanRules()
+    {
+        var cam = OracleView();
+        var entities = new[]
+        {
+            Cube(1, OracleClass.Person, 0, 10, 0),       // in front
+            Cube(2, OracleClass.Vehicle, 0, 20, 0),      // hidden behind 1
+            Cube(3, OracleClass.Animal, 0, 200, 0),      // out of range
+            Cube(4, OracleClass.Object, 3, 15, 0),       // clear
+            Cube(5, OracleClass.Person, 0, -5, 0),       // behind the camera
+            Cube(6, OracleClass.Vehicle, 0, 30, 0, 3),   // big: its top reaches over 1
+        };
+        // Segment from a to b against every cube, nearest entry (slab method).
+        OracleHit? Ray(Vec3 a, Vec3 b)
+        {
+            OracleHit? best = null; double bestT = double.PositiveInfinity;
+            foreach (var e in entities)
+            {
+                double t0 = 0, t1 = 1;
+                bool miss = false;
+                for (int k = 0; k < 3 && !miss; k++)
+                {
+                    double o = k == 0 ? a.X : k == 1 ? a.Y : a.Z, d = (k == 0 ? b.X : k == 1 ? b.Y : b.Z) - o;
+                    double lo = (k == 0 ? e.Position.X + e.Min.X : k == 1 ? e.Position.Y + e.Min.Y : e.Position.Z + e.Min.Z);
+                    double hi = (k == 0 ? e.Position.X + e.Max.X : k == 1 ? e.Position.Y + e.Max.Y : e.Position.Z + e.Max.Z);
+                    if (Math.Abs(d) < 1e-12) { if (o < lo || o > hi) miss = true; continue; }
+                    double ta = (lo - o) / d, tb = (hi - o) / d;
+                    t0 = Math.Max(t0, Math.Min(ta, tb)); t1 = Math.Min(t1, Math.Max(ta, tb));
+                    if (t0 > t1) miss = true;
+                }
+                if (!miss && t0 < bestT) { bestT = t0; best = new OracleHit { Entity = e.Id, Position = a + (b - a) * t0 }; }
+            }
+            return best;
+        }
+        var all = ModConfig.Parse("").Oracle;
+        var found = OracleScan.Run(cam, entities, all, Ray);
+        Check(string.Join(",", found.ConvertAll(d => d.Id)) == "1,4,6", "in range, in frame and reached: 1, 4, then 6 by its top: " + string.Join(",", found.ConvertAll(d => d.Id)));
+        Near(found[0].DistanceM, 10, "distance to the box centre");
+        Check(found[2].RayFrom.Z > 0.5, "6 is reached from a sample above 1");
+        Check(found[0].Class == OracleClass.Person && found[1].Class == OracleClass.Object, "classes kept");
+
+        var seeThrough = all; seeThrough.Occlusion = false;
+        Check(string.Join(",", OracleScan.Run(cam, entities, seeThrough, Ray).ConvertAll(d => d.Id)) == "1,4,2,6", "occlusion off: hidden 2 too");
+        var noObjects = all; noObjects.Objects = false;
+        Check(string.Join(",", OracleScan.Run(cam, entities, noObjects, Ray).ConvertAll(d => d.Id)) == "1,6", "classes filter");
+        var one = all; one.MaxObjects = 1;
+        Check(string.Join(",", OracleScan.Run(cam, entities, one, Ray).ConvertAll(d => d.Id)) == "1", "max_objects keeps the nearest");
+        var shortRange = all; shortRange.RangeM = 12;
+        Check(string.Join(",", OracleScan.Run(cam, entities, shortRange, Ray).ConvertAll(d => d.Id)) == "1", "range_m");
+    }
+
+    static void OracleDatagram()
+    {
+        var found = new System.Collections.Generic.List<OracleDetection>
+        {
+            new OracleDetection { Id = 1234, Class = OracleClass.Person, Model = 4000000000, DistanceM = 12.3456,
+                Box = new PixelBox { X1 = 10.04, Y1 = 20, X2 = 30.55, Y2 = 40.96 } },
+            new OracleDetection { Id = 99, Class = OracleClass.Animal, Model = 5, DistanceM = 7, Box = new PixelBox { X1 = 0, Y1 = 0, X2 = 1280, Y2 = 720 } },
+        };
+        var b = new System.Text.StringBuilder();
+        string json = System.Text.Encoding.UTF8.GetString(OracleProtocol.Encode(b, 5121, 908, 1280, 720, found));
+        Check(json == "{\"v\":1,\"game_frame\":5121,\"pose_seq\":908,\"width\":1280,\"height\":720,\"objects\":["
+            + "{\"id\":1234,\"class\":\"person\",\"model\":4000000000,\"bbox\":[10,20,30.6,41],\"distance_m\":12.35},"
+            + "{\"id\":99,\"class\":\"animal\",\"model\":5,\"bbox\":[0,0,1280,720],\"distance_m\":7}]}", "datagram: " + json);
+        string empty = System.Text.Encoding.UTF8.GetString(OracleProtocol.Encode(b, 1, 2, 640, 480, new OracleDetection[0]));
+        Check(empty == "{\"v\":1,\"game_frame\":1,\"pose_seq\":2,\"width\":640,\"height\":480,\"objects\":[]}", "empty datagram: " + empty);
+        using var doc = JsonDocument.Parse(json);
+        Check(doc.RootElement.GetProperty("objects").GetArrayLength() == 2, "datagram is valid JSON");
     }
 }
