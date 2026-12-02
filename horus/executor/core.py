@@ -82,6 +82,8 @@ class SkillTask:
     _target_pose: Pose | None = None
     _arm_requested_monotonic: float = 0.0
     _takeoff_phase_started: float = 0.0
+    _takeoff_cmd_monotonic: float = 0.0
+    _takeoff_retries: int = 0
     # Turn: the heading at the start, the signed sweep to turn through (deg, + = clockwise), how
     # much of it the yaw setpoint has covered, and the (monotonic, autopilot) clock of the last tick.
     _turn_from_deg: float = 0.0
@@ -111,13 +113,14 @@ class HorusExecutor:
     """Serialize skills and continuously command velocity setpoints from current telemetry."""
 
     SKILLS = {"take_off", "goto", "move", "turn"}
-    ARM_RETRY_INTERVAL_S = 2.0
+    ARM_RETRY_INTERVAL_S = 0.4
+    TAKEOFF_RETRY_INTERVAL_S = 1.5
     HEADING_TOLERANCE_DEG = 5.0
     LINK_EVENT_DEBOUNCE_S = 5.0
     # A mode HORUS commanded counts as its own once the autopilot reports it. HEARTBEAT is 1 Hz in
-    # autopilot time (~5.5 s wall at sim RTF 0.18), so an unconfirmed request is dropped only after
+    # autopilot time (~5.5 s wall at sim RTF 0.18), so an unconfirmed request is dropped after
     # this long; a rejected request must not later mask a pilot's switch to the same mode.
-    MODE_CHANGE_CONFIRM_S = 15.0
+    MODE_CHANGE_CONFIRM_S = 6.0
 
     def __init__(
         self,
@@ -152,6 +155,7 @@ class HorusExecutor:
         self._stop = threading.Event()
         self._holding_since: float | None = None
         self._auto_rth_after_hold = False
+        self._external_control = False
         # Any MCP call (including the commander's event long-poll) proves the supervisory link.
         self._last_supervisor_contact = time.monotonic()
         self._heartbeat_state: bool | None = None
@@ -178,6 +182,36 @@ class HorusExecutor:
     def state(self) -> ExecutorState:
         with self._lock:
             return self._state
+
+    def set_external_control(self, active: bool) -> None:
+        """Yield or resume HorusExecutor HOLDING velocity stream around an external controller."""
+        want = bool(active)
+        preempted: list[SkillTask] = []
+        with self._command_lock:
+            with self._lock:
+                self._external_control = want
+                if want:
+                    self._command_epoch += 1
+                    for tid in list(self._queue):
+                        queued = self._tasks.get(tid)
+                        if queued is not None and queued.status == "queued":
+                            queued.terminate("cancelled", "yielded to external flight controller")
+                            preempted.append(queued)
+                    self._queue.clear()
+                    if self._active_id is not None:
+                        active_task = self._tasks.get(self._active_id)
+                        if active_task is not None and active_task.skill != "take_off":
+                            active_task.terminate("cancelled", "yielded to external flight controller")
+                            preempted.append(active_task)
+                            self._active_id = None
+                else:
+                    if self._active_id is None and self._state not in (ExecutorState.PILOT, ExecutorState.RTH):
+                        if self._telemetry().armed:
+                            self._enter_hold_locked()
+                        else:
+                            self._enter_idle_locked()
+        for old_task in preempted:
+            self._publish_task_finished(old_task)
 
     def start(self) -> None:
         with self._lock:
@@ -506,12 +540,16 @@ class HorusExecutor:
             )
             precision_mode = self._precision.fallback_mode
             holding = self._state == ExecutorState.HOLDING
+            external_control = self._external_control
+            rth_due = rth_due and not external_control
             epoch = self._command_epoch
             self._tick_context.epoch = epoch
         try:
             if restore_default_pitch:
                 self._command(self._restore_precision_camera)
             if task is None:
+                if external_control:
+                    return
                 if precision_mode is not None:
                     self._precision.step(precision_mode)
                 elif rth_due:
@@ -632,16 +670,43 @@ class HorusExecutor:
                 # Aim the camera at the commanded pitch again after any prior precision landing.
                 self._command(self._aim_camera)
                 altitude = float(task.executed_target["altitude_m"])
-                pose = self._current_pose()
+                telemetry = self._telemetry()
+                pose = telemetry.pose
                 task._target_pose = Pose(
                     0.0 if pose is None else pose.north_m,
                     0.0 if pose is None else pose.east_m,
                     altitude,
                 )
-                task._phase = "guiding"
-                task._takeoff_phase_started = time.monotonic()
-                if not self._mode_confirmed("GUIDED"):
-                    self._record_takeoff_wait(task, self._telemetry())
+                if (
+                    telemetry.armed
+                    and telemetry.mode.strip().upper() == "GUIDED"
+                    and pose is not None
+                    and pose.up_m >= 0.4
+                    and self._fresh(telemetry.pose_updated_monotonic)
+                ):
+                    # Already airborne: fly smoothly to the requested altitude via GUIDED velocity control.
+                    task._phase = "control"
+                elif telemetry.mode.strip().upper() == "GUIDED" and self._mode_confirmed("GUIDED"):
+                    now = time.monotonic()
+                    if telemetry.armed:
+                        self._command(self.flight.takeoff, altitude)
+                        with self._lock:
+                            self._require_current_tick()
+                            task.wait_reason = None
+                            task._takeoff_cmd_monotonic = now
+                            task._takeoff_retries = 0
+                            task._phase = "takeoff"
+                    else:
+                        self._command(self.flight.arm)
+                        task._arm_requested_monotonic = now
+                        task._takeoff_phase_started = now
+                        task._phase = "arming"
+                        self._record_takeoff_wait(task, telemetry)
+                else:
+                    task._phase = "guiding"
+                    task._takeoff_phase_started = time.monotonic()
+                    if not self._mode_confirmed("GUIDED"):
+                        self._record_takeoff_wait(task, telemetry)
                 return False
             elif task.skill == "goto":
                 task._target_pose = parse_pose(task.executed_target)
@@ -656,12 +721,21 @@ class HorusExecutor:
                 self._record_takeoff_wait(task, telemetry)
                 self._command(self._retry_takeoff_guided)
                 return False
+            now = time.monotonic()
+            if telemetry.armed:
+                self._command(self.flight.takeoff, float(task.executed_target["altitude_m"]))
+                with self._lock:
+                    self._require_current_tick()
+                    task.wait_reason = None
+                    task._takeoff_cmd_monotonic = now
+                    task._takeoff_retries = 0
+                    task._phase = "takeoff"
+                return False
             self._command(self.flight.arm)
-            task._arm_requested_monotonic = time.monotonic()
-            task._takeoff_phase_started = task._arm_requested_monotonic
+            task._arm_requested_monotonic = now
+            task._takeoff_phase_started = now
             task._phase = "arming"
-            if not telemetry.armed:
-                self._record_takeoff_wait(task, telemetry)
+            self._record_takeoff_wait(task, telemetry)
             return False
         if task.skill == "take_off" and task._phase == "arming":
             telemetry = self._telemetry()
@@ -680,14 +754,46 @@ class HorusExecutor:
             with self._lock:
                 self._require_current_tick()
                 task.wait_reason = None
+                task._takeoff_cmd_monotonic = time.monotonic()
+                task._takeoff_retries = 0
                 task._phase = "takeoff"
             return False
         if task.skill == "take_off" and task._phase == "takeoff":
+            telemetry = self._telemetry()
+            if not telemetry.armed:
+                # Re-arm cleanly if the vehicle disarmed during touchdown/handover.
+                self._command(self.flight.arm)
+                now_arm = time.monotonic()
+                with self._lock:
+                    self._require_current_tick()
+                    task._arm_requested_monotonic = now_arm
+                    task._takeoff_phase_started = now_arm
+                    task._phase = "arming"
+                return False
             current = self._current_pose()
             if current is None:
                 raise RuntimeError("local vehicle pose unavailable; refusing open-loop takeoff")
             if current.up_m < task._target_pose.up_m - self.settings.arrival_tolerance_m:
+                now_to = time.monotonic()
+                if (
+                    current.up_m < 0.35
+                    and task._takeoff_cmd_monotonic > 0.0
+                    and (now_to - task._takeoff_cmd_monotonic) >= self.TAKEOFF_RETRY_INTERVAL_S
+                ):
+                    if task._takeoff_retries == 0:
+                        self._command(self.flight.takeoff, float(task.executed_target["altitude_m"]))
+                        with self._lock:
+                            self._require_current_tick()
+                            task._takeoff_retries += 1
+                            task._takeoff_cmd_monotonic = now_to
+                    else:
+                        with self._lock:
+                            self._require_current_tick()
+                            task._phase = "control"
                 return False
+            if task.executed_target.get("heading_deg") is None:
+                self._command(self.flight.set_velocity_ned, 0.0, 0.0, 0.0)
+                return True
             task._phase = "control"
         if task.skill in ("take_off", "goto", "move"):
             arrived = self._goto_step(task._target_pose)
@@ -796,18 +902,35 @@ class HorusExecutor:
         current = self._current_pose()
         if current is None:
             raise RuntimeError("local vehicle pose unavailable; refusing open-loop movement")
-        self._require_fresh(self._telemetry().pose_updated_monotonic, "pose")
+        telemetry = self._telemetry()
+        self._require_fresh(telemetry.pose_updated_monotonic, "pose")
         north, east, up = target.north_m - current.north_m, target.east_m - current.east_m, target.up_m - current.up_m
         horizontal = math.hypot(north, east)
         vertical = abs(up)
         if horizontal <= self.settings.arrival_tolerance_m and vertical <= self.settings.arrival_tolerance_m:
             self._command_zero_velocity()
-            return True
+            vel = getattr(telemetry, "velocity", None)
+            if vel is None:
+                return True
+            horiz_speed = math.hypot(float(vel.north_m_s), float(vel.east_m_s))
+            vert_speed = abs(float(vel.down_m_s))
+            if horiz_speed <= 0.35 and vert_speed <= 0.30:
+                return True
+            return False
         speed = self._horizontal_speed(target.up_m)
-        scale = min(1.0, speed / horizontal) if horizontal > 1e-6 else 0.0
+        if horizontal > 1e-6:
+            v_brake = math.sqrt(2.0 * 1.2 * horizontal)
+            v_mag = min(speed, 1.15 * horizontal, v_brake)
+            scale = v_mag / horizontal
+        else:
+            scale = 0.0
         vn = north * scale
         ve = east * scale
-        vu = max(-self.settings.vertical_speed_m_s, min(self.settings.vertical_speed_m_s, up))
+        if vertical > 1e-6:
+            vu_mag = min(self.settings.vertical_speed_m_s, 1.2 * vertical, math.sqrt(2.0 * 1.0 * vertical))
+            vu = math.copysign(vu_mag, up)
+        else:
+            vu = 0.0
         # Velocity-only SET_POSITION_TARGET_LOCAL_NED is the only translation command.
         self._command(self.flight.set_velocity_ned, vn, ve, -vu)
         return False
@@ -856,9 +979,40 @@ class HorusExecutor:
         except Exception as exc:  # camera aiming must never block flight
             logger.warning("could not aim the gimbal: %s", exc)
 
-    def look(self, pitch_deg: float, yaw_deg: float = 0.0) -> dict[str, Any]:
+    def _point_gimbal(
+        self,
+        pitch: float,
+        yaw: float,
+        *,
+        speed_deg_s: float | None = None,
+        duration_s: float | None = None,
+    ) -> None:
+        if self.gimbal is None:
+            return
+        kwargs: dict[str, Any] = {}
+        if speed_deg_s is not None:
+            kwargs["speed_deg_s"] = speed_deg_s
+        if duration_s is not None:
+            kwargs["duration_s"] = duration_s
+        if not kwargs:
+            self.gimbal.point(pitch, yaw)
+            return
+        try:
+            self.gimbal.point(pitch, yaw, **kwargs)
+        except TypeError:
+            self.gimbal.point(pitch, yaw)
+
+    def look(
+        self,
+        pitch_deg: float,
+        yaw_deg: float = 0.0,
+        *,
+        speed_deg_s: float | None = None,
+        duration_s: float | None = None,
+    ) -> dict[str, Any]:
         """Point the gimbal: earth-frame ``pitch_deg`` (negative down, -90 straight down) and
-        ``yaw_deg`` relative to the nose (positive right, 0 = straight ahead).
+        ``yaw_deg`` relative to the nose (positive right, 0 = straight ahead), smoothly slewed at
+        ``speed_deg_s`` or over ``duration_s`` (defaults to ``gimbal.default_slew_rate_deg_s``).
 
         The direction holds through later skills, take-off and a preempted precision landing until
         changed. Refused without a gimbal (a fixed camera) or while it reports no attitude, under a
@@ -870,6 +1024,18 @@ class HorusExecutor:
             raise ValueError("pitch_deg must be a finite number")
         if not math.isfinite(requested_yaw):
             raise ValueError("yaw_deg must be a finite number")
+        if speed_deg_s is not None and duration_s is not None:
+            raise ValueError("specify either speed_deg_s or duration_s, not both")
+        req_speed: float | None = None
+        if speed_deg_s is not None:
+            req_speed = float(speed_deg_s)
+            if not math.isfinite(req_speed) or not 1.0 <= req_speed <= 180.0:
+                raise ValueError("speed_deg_s must be between 1 and 180 deg/s")
+        req_duration: float | None = None
+        if duration_s is not None:
+            req_duration = float(duration_s)
+            if not math.isfinite(req_duration) or not 0.05 <= req_duration <= 30.0:
+                raise ValueError("duration_s must be between 0.05 and 30 s")
         if self.gimbal is None:
             raise RuntimeError(
                 "no gimbal is configured, so the camera is fixed; turn the vehicle to look around"
@@ -892,20 +1058,28 @@ class HorusExecutor:
                     raise RuntimeError("RTH/LAND owns the camera for precision landing; look after it ends")
                 self._look_pitch_deg = pitch
                 self._look_yaw_deg = yaw
-            self.gimbal.point(pitch, yaw)
+            self._point_gimbal(pitch, yaw, speed_deg_s=req_speed, duration_s=req_duration)
         settings = self.gimbal.settings
         limits = []
         if pitch != requested:
             limits.append(f"gimbal pitch limited to {settings.pitch_min_deg:g}..{settings.pitch_max_deg:g} deg")
         if yaw != requested_yaw:
             limits.append(f"gimbal yaw limited to ±{settings.yaw_limit_deg:g} deg from the nose")
-        return {
+        out: dict[str, Any] = {
             "requested_pitch_deg": requested,
             "pitch_deg": pitch,
             "requested_yaw_deg": requested_yaw,
             "yaw_deg": yaw,
+            "smooth": True,
             "clamp_reason": "; ".join(limits) or None,
         }
+        if req_speed is not None:
+            out["speed_deg_s"] = req_speed
+        elif req_duration is not None:
+            out["duration_s"] = req_duration
+        else:
+            out["speed_deg_s"] = float(getattr(settings, "default_slew_rate_deg_s", 45.0))
+        return out
 
     def _safe_hold(self) -> None:
         self._command(self._flight_hold)

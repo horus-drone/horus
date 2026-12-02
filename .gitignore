@@ -1,4 +1,6 @@
 /models/
+/logs/autonomy/
+/logs/robotics/
 .venv-host/
 __pycache__/
 *.py[cod]
@@ -29,3 +31,4 @@ ui/node_modules/
 site/node_modules/
 site/dist/
 site/.astro/
+.env

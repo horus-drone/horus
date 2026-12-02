@@ -77,8 +77,29 @@ The **Drone board** also serves the following tools strictly for **Control app**
 
 ## Prompts & resources
 
-- **`horus_commander`** (MCP prompt): System safety and mission supervision guidance for MCP clients.
+- **`horus_commander`** (MCP prompt): System safety and mission supervision guidance for MCP clients (adapts automatically to Classic Agent Mode vs Autonomous Vision Mode and any Studio custom system prompt).
 - **`horus://mission/brief`** (MCP resource): Current mission brief metadata.
+
+## Autonomous Vision Mode skills
+
+When **Settings -> Flight Control Engine** is switched to **Autonomous Vision Mode** (`autonomy`), the **Drone board** exposes one-shot visual skills backed by a 20 Hz `GUIDED` flight/safety loop, streaming GPU `DAM4SAM` (`SAM 2.1`) mask tracking, and periodic `Depth Anything V2 Metric Small` depth estimation (when **HORUS Studio** is running, its persistent `:8000/mcp` gateway keeps external MCP clients connected even while worlds start or stop), while hiding Classic discrete perception tools (`point`, `set_vocabulary`, `watch_region`, `remove_region_watch`, `get_candidate_motion`, `list_region_watches`):
+
+| Tool | Signature | Description |
+| --- | --- | --- |
+| `capture_snapshot` | `capture_snapshot(include_hud=False, coord_grid=None)` | Return current JPEG with a 4-edge `0.1` dashed / `0.2` solid `[0.0..1.0]` coordinate grid (in Agent Vision mode), `image_size`, `clearance_m`, and active DAM4SAM `locked_target`. |
+| `measure_distance` | `measure_distance(point=None, point_b=None, points=None, bbox=None, coord_space="auto", include_image=True)` | Read-only calibrated Depth Anything V2 distance query for any point(s) or `bbox`, 3D/horizontal/vertical span between two points (`point` + `point_b`), and estimated `world_pose` (`north_m`, `east_m`, `up_m`). |
+| `approach_target` | `approach_target(description=None, track_id=None, stop_distance_m=3.0, max_distance_m=None, max_travel_m=None, timeout_s=45.0, environment=None, point=None, bbox=None, coord_space="auto")` | One-shot lock + smooth ArduCopter `GUIDED` approach or click-to-fly visual travel toward a landmark. Enforces hard `>= 1.0 m` standoff (`1.8 m` indoor / `2.5 m` outdoor for people), stops safely inside `[stop_distance_m, max_distance_m]`, supports bounded progress legs via `max_travel_m` returning `status == "checkpoint"` with a live snapshot, stabilizes the gimbal in world frame, and recovers automatically via SAM 2.1 memory. |
+| `follow_target` | `follow_target(description=None, track_id=None, follow_distance_m=3.0, duration_s=30.0, environment=None, point=None, bbox=None, coord_space="auto")` | One-shot lock + continuous target following at `follow_distance_m` (`>= 1.0 m`) with world-frame gimbal stabilization. |
+| `orbit_target` | `orbit_target(description=None, track_id=None, orbit_radius_m=3.0, duration_s=25.0, direction="cw", environment=None, point=None, bbox=None, coord_space="auto")` | One-shot lock + circular orbit around a target at `orbit_radius_m` (`>= 1.0 m`). |
+| `lock_target` | `lock_target(point=None, bbox=None, description="target", box_size=None, coord_space="auto", frame_id=None, environment=None)` | Seed DAM4SAM (SAM 2.1) + Depth Anything V2 on a target without starting flight motion. |
+| `locate_and_lock` | `locate_and_lock(description, base_classes=None, scan_360=True, environment=None)` | Locate via the configured external Visual Spotter (`moondream`, `gemini`, `local`); in Agent Vision mode returns `needs_agent_point` with a coordinate-grid frame. |
+| `look_around` | `look_around(num_views=4, pitch_deg=-15.0, environment=None)` | Capture a labeled 2x2 compass panorama (`0` cloud spotter calls) with per-heading Depth Anything V2 clearances. |
+| `yaw_and_scan` | `yaw_and_scan(classes=None, delta_yaw_deg=45.0, environment=None)` | Smoothly yaw in place and capture a fresh frame with Depth Anything V2 forward clearance. |
+| `scan_candidates` | `scan_candidates(classes=None, scan_if_empty=False, ignore_track_ids=None, environment=None)` | Return the latest frame, forward Depth Anything V2 clearance, and active DAM4SAM lock metadata. |
+| `clear_target_lock` | `clear_target_lock()` | Clear the active DAM4SAM target lock and return the camera HUD to idle. |
+| `stop_and_hover` | `stop_and_hover()` | Immediately cancel any active Autonomous Vision skill and hold hover in `GUIDED`. |
+| `set_environment_mode` | `set_environment_mode(mode)` | Switch safety and depth profile (`indoor` vs `outdoor`). |
+| `get_drone_state` | `get_drone_state()` | Full vehicle telemetry, safety profile, `VisionEngine` stats, and grounding call budget. |
 
 ## Connecting external MCP clients
 

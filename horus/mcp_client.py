@@ -14,12 +14,14 @@ DEFAULT_MCP_URL = "http://127.0.0.1:8000/mcp"
 
 
 @asynccontextmanager
-async def open_session(url: str, token: str) -> AsyncIterator[Any]:
+async def open_session(url: str, token: str, *, client_name: str | None = None) -> AsyncIterator[Any]:
     """Open and initialize one bearer-authenticated streamable-HTTP MCP client session."""
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
     headers = {"Authorization": f"Bearer {token}"}
+    if client_name:
+        headers["X-Horus-Client"] = str(client_name)
     async with streamablehttp_client(url, headers=headers) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()

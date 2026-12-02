@@ -53,7 +53,15 @@ class Gimbal(Protocol):
 
     def attitude(self) -> GimbalAttitude | None: ...
 
-    def point(self, pitch_deg: float, yaw_deg: float = 0.0) -> None: ...
+    def point(
+        self,
+        pitch_deg: float,
+        yaw_deg: float = 0.0,
+        *,
+        speed_deg_s: float | None = None,
+        duration_s: float | None = None,
+        immediate: bool = False,
+    ) -> None: ...
 
     def close(self) -> None: ...
 
@@ -91,6 +99,11 @@ class MavlinkGimbal:
         self._reader: threading.Thread | None = None
         self._attitude: GimbalAttitude | None = None
         self._setpoint: tuple[float, float] | None = None
+        self._target_setpoint: tuple[float, float] | None = None
+        self._start_setpoint: tuple[float, float] | None = None
+        self._slew_started_monotonic: float | None = None
+        self._slew_duration_s: float = 0.0
+        self._slew_linear: bool = False
         self._setpoint_sent_monotonic: float | None = None
         self._device_heartbeat_monotonic: float | None = None
         self._rate_requested = False
@@ -117,21 +130,99 @@ class MavlinkGimbal:
             seen = self._device_heartbeat_monotonic
         return None if seen is None else max(0.0, (time.monotonic() if now is None else now) - seen)
 
-    def point(self, pitch_deg: float, yaw_deg: float = 0.0) -> None:
-        """Hold the camera at earth-frame ``pitch_deg`` and nose-relative ``yaw_deg``."""
+    def is_slewing(self) -> bool:
+        with self._lock:
+            return self._target_setpoint is not None and self._setpoint != self._target_setpoint
+
+    def target(self) -> tuple[float, float] | None:
+        with self._lock:
+            return self._target_setpoint if self._target_setpoint is not None else self._setpoint
+
+    def point(
+        self,
+        pitch_deg: float,
+        yaw_deg: float = 0.0,
+        *,
+        speed_deg_s: float | None = None,
+        duration_s: float | None = None,
+        immediate: bool = False,
+    ) -> None:
+        """Point the camera at horizon-locked ``pitch_deg`` and nose-relative ``yaw_deg``, smoothly slewing when running."""
         pitch = float(pitch_deg)
         yaw = float(yaw_deg)
         if not math.isfinite(pitch) or not math.isfinite(yaw):
             raise ValueError("gimbal pitch and yaw must be finite")
+        if speed_deg_s is not None and duration_s is not None:
+            raise ValueError("specify either speed_deg_s or duration_s, not both")
+        if speed_deg_s is not None:
+            speed = float(speed_deg_s)
+            if not math.isfinite(speed) or speed <= 0.0:
+                raise ValueError("speed_deg_s must be positive")
+            speed = min(speed, float(self.settings.max_slew_rate_deg_s))
+        else:
+            speed = float(self.settings.default_slew_rate_deg_s)
+        dur_override: float | None = None
+        if duration_s is not None:
+            dur = float(duration_s)
+            if not math.isfinite(dur) or dur <= 0.0:
+                raise ValueError("duration_s must be positive")
+            dur_override = max(0.05, min(30.0, dur))
         low, high = self.settings.pitch_min_deg, self.settings.pitch_max_deg
         if not low <= pitch <= high:
             raise ValueError(f"gimbal pitch must be between {low:g} and {high:g} degrees")
         limit = self.settings.yaw_limit_deg
         if not -limit <= yaw <= limit:
             raise ValueError(f"gimbal yaw must be between {-limit:g} and {limit:g} degrees")
+
+        send_now = False
         with self._lock:
-            self._setpoint = (pitch, yaw)
-        self._send_setpoint()
+            reader_alive = self._reader is not None and self._reader.is_alive()
+            start: tuple[float, float] | None = self._setpoint
+            if start is None and self._attitude is not None:
+                start = (float(self._attitude.pitch_deg), float(self._attitude.yaw_deg))
+            dist = 0.0 if start is None else max(abs(pitch - start[0]), abs(yaw - start[1]))
+            if immediate or not reader_alive or start is None or (dist < 0.05 and dur_override is None):
+                self._setpoint = (pitch, yaw)
+                self._target_setpoint = (pitch, yaw)
+                self._start_setpoint = None
+                self._slew_started_monotonic = None
+                self._slew_duration_s = 0.0
+                self._slew_linear = False
+                send_now = True
+            else:
+                slew_dur = dur_override if dur_override is not None else max(0.02, dist / max(1e-3, speed))
+                self._start_setpoint = start
+                self._target_setpoint = (pitch, yaw)
+                self._slew_started_monotonic = time.monotonic()
+                self._slew_duration_s = slew_dur
+                self._slew_linear = dur_override is None and dist <= 3.0
+                self._advance_slew_locked(time.monotonic())
+                send_now = True
+        if send_now:
+            self._send_setpoint()
+
+    def _advance_slew_locked(self, now: float) -> bool:
+        """Advance interpolated ``self._setpoint`` toward ``_target_setpoint`` under ``_lock``.
+
+        Returns True when the interpolated setpoint changed and should be transmitted.
+        """
+        if self._target_setpoint is None or self._setpoint == self._target_setpoint:
+            return False
+        if self._start_setpoint is None or self._slew_started_monotonic is None or self._slew_duration_s <= 0.0:
+            self._setpoint = self._target_setpoint
+            return True
+        u = max(0.0, min(1.0, (now - self._slew_started_monotonic) / self._slew_duration_s))
+        if u >= 1.0:
+            self._setpoint = self._target_setpoint
+            self._start_setpoint = None
+            self._slew_started_monotonic = None
+            self._slew_duration_s = 0.0
+            return True
+        s = u if self._slew_linear else (u * u * (3.0 - 2.0 * u))
+        p0, y0 = self._start_setpoint
+        p1, y1 = self._target_setpoint
+        self._setpoint = (p0 + (p1 - p0) * s, y0 + (y1 - y0) * s)
+        return True
 
     def _send_setpoint(self) -> None:
         with self._lock:
@@ -171,20 +262,24 @@ class MavlinkGimbal:
 
     def _run(self) -> None:
         while not self._stop.is_set():
+            with self._lock:
+                slewing = self._target_setpoint is not None and self._setpoint != self._target_setpoint
             try:
-                message = self._connection.recv_match(blocking=True, timeout=0.1)
+                message = self._connection.recv_match(blocking=True, timeout=0.02 if slewing else 0.1)
             except (OSError, AttributeError):
                 if self._stop.wait(0.2):
                     break
                 continue
             if message is not None:
                 self._consume(message)
+            now = time.monotonic()
             with self._lock:
-                due = (
+                stepped = self._advance_slew_locked(now)
+                due = stepped or (
                     self._setpoint is not None
                     and (
                         self._setpoint_sent_monotonic is None
-                        or time.monotonic() - self._setpoint_sent_monotonic >= SETPOINT_RESEND_S
+                        or now - self._setpoint_sent_monotonic >= SETPOINT_RESEND_S
                     )
                 )
             if due:

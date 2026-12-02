@@ -7,6 +7,7 @@ import binascii
 import inspect
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -34,6 +35,172 @@ from horus.mcp_server.roles import (
 from horus.own_map import Marks
 
 _LOG = logging.getLogger(__name__)
+CLIENT_SCOPE_KEY = "horus.client_info"
+_SILENT_MCP_TOOLS = frozenset({"wait_events", "wait_for_event", "get_state", "get_drone_state"})
+
+
+def _summarize_tool_result(name: str, result: Any, error: Exception | None) -> str:
+    if error is not None:
+        return f"{name} error: {str(error)[:160]}"
+    text = ""
+    if isinstance(result, str):
+        text = result
+    elif isinstance(result, (list, tuple)):
+        for item in result:
+            if _block_type(item) == "text":
+                text = str(item.get("text", "") if isinstance(item, Mapping) else getattr(item, "text", ""))
+                if text:
+                    break
+    if text:
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, Mapping):
+                status = parsed.get("status")
+                msg = parsed.get("message") or parsed.get("error") or parsed.get("summary")
+                if status and msg:
+                    return f"{status}: {str(msg)[:140]}"
+                if status:
+                    return f"{name} -> {status}"
+                if "task_id" in parsed:
+                    return f"task {str(parsed['task_id'])[:8]} ({parsed.get('status', 'queued')})"
+        except Exception:
+            pass
+        return text[:140]
+    return f"{name} done"
+
+
+class McpClientTracker:
+    """Thread-safe live presence and active-tool tracker for external MCP clients."""
+
+    def __init__(self, *, idle_ttl_s: float = 120.0) -> None:
+        self._idle_ttl_s = float(idle_ttl_s)
+        self._lock = threading.Lock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+        self._total_external_calls = 0
+
+    def _session_key(self, info: Mapping[str, Any]) -> str:
+        sid = str(info.get("session_id") or "").strip()
+        label = str(info.get("label") or "external-mcp").strip() or "external-mcp"
+        return sid or label
+
+    def note_request(self, info: Mapping[str, Any]) -> None:
+        if info.get("internal", True):
+            return
+        now = time.monotonic()
+        key = self._session_key(info)
+        label = str(info.get("label") or "external-mcp")
+        with self._lock:
+            entry = self._sessions.get(key)
+            if entry is None:
+                entry = {
+                    "id": key,
+                    "client": label,
+                    "last_seen": now,
+                    "active_tool": None,
+                    "last_tool": None,
+                    "calls": 0,
+                }
+                self._sessions[key] = entry
+            else:
+                entry["client"] = label
+                entry["last_seen"] = now
+
+    def note_tool_start(self, info: Mapping[str, Any], tool: str) -> None:
+        if info.get("internal", True):
+            return
+        now = time.monotonic()
+        key = self._session_key(info)
+        label = str(info.get("label") or "external-mcp")
+        with self._lock:
+            entry = self._sessions.get(key)
+            if entry is None:
+                entry = {
+                    "id": key,
+                    "client": label,
+                    "last_seen": now,
+                    "active_tool": tool,
+                    "last_tool": tool,
+                    "calls": 1,
+                }
+                self._sessions[key] = entry
+            else:
+                entry["client"] = label
+                entry["last_seen"] = now
+                entry["active_tool"] = tool
+                entry["calls"] = int(entry.get("calls", 0)) + 1
+            self._total_external_calls += 1
+
+    def note_tool_end(self, info: Mapping[str, Any], tool: str) -> None:
+        if info.get("internal", True):
+            return
+        now = time.monotonic()
+        key = self._session_key(info)
+        with self._lock:
+            entry = self._sessions.get(key)
+            if entry is not None:
+                entry["last_seen"] = now
+                if entry.get("active_tool") == tool:
+                    entry["active_tool"] = None
+                entry["last_tool"] = tool
+
+    def status(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            stale = [
+                k
+                for k, v in self._sessions.items()
+                if v.get("active_tool") is None and (now - float(v.get("last_seen", 0.0))) > self._idle_ttl_s
+            ]
+            for k in stale:
+                self._sessions.pop(k, None)
+
+            clients: list[dict[str, Any]] = []
+            active_client: str | None = None
+            active_tool: str | None = None
+            last_tool: str | None = None
+            newest_seen = -1.0
+            for v in sorted(self._sessions.values(), key=lambda x: float(x.get("last_seen", 0.0)), reverse=True):
+                age_s = max(0.0, now - float(v.get("last_seen", now)))
+                c_name = str(v.get("client") or "external-mcp")
+                c_active = v.get("active_tool")
+                c_last = v.get("last_tool")
+                if c_active and active_tool is None:
+                    active_tool = str(c_active)
+                    active_client = c_name
+                if float(v.get("last_seen", 0.0)) > newest_seen:
+                    newest_seen = float(v.get("last_seen", 0.0))
+                    last_tool = str(c_last) if c_last else None
+                clients.append({
+                    "client": c_name,
+                    "active_tool": c_active,
+                    "last_tool": c_last,
+                    "calls": int(v.get("calls", 0)),
+                    "age_s": round(age_s, 1),
+                })
+
+            return {
+                "external_connected": bool(clients),
+                "external_active": active_tool is not None,
+                "active_tool": active_tool,
+                "active_client": active_client,
+                "last_tool": last_tool,
+                "last_seen_age_s": round(max(0.0, now - newest_seen), 1) if newest_seen >= 0 else None,
+                "total_external_calls": self._total_external_calls,
+                "clients": clients,
+            }
+
+
+def _caller_client_info(mcp: Any) -> dict[str, Any]:
+    try:
+        request = mcp.get_context().request_context.request
+    except Exception:
+        request = None
+    if request is None:
+        return {"internal": True, "label": "in-process", "session_id": ""}
+    info = request.scope.get(CLIENT_SCOPE_KEY)
+    if isinstance(info, Mapping):
+        return dict(info)
+    return {"internal": False, "label": "external-mcp", "session_id": ""}
 
 
 def plain(value: Any) -> Any:
@@ -173,6 +340,7 @@ class ToolContext:
         event_log: JsonlEventLog | None,
         image_publisher: Any,
         event_bus: EventBus,
+        control_mode_manager: Any = None,
     ) -> None:
         self.mcp = mcp
         self.config = config
@@ -184,6 +352,9 @@ class ToolContext:
         self._evidence_seq: int | None = None
         self.image_publisher = image_publisher
         self.event_bus = event_bus
+        self.control_mode_manager = control_mode_manager
+        self.custom_system_prompt_classic: str | None = None
+        self.custom_system_prompt_autonomy: str | None = None
         # The drone's own marks persist next to the run's event log (horus.own_map).
         self.marks = Marks(event_log.path.parent / "marks.json" if event_log is not None else None)
         self.maps = create_map_provider(
@@ -194,6 +365,7 @@ class ToolContext:
         # Who may point the gimbal: one owner at a time, handed over by the commander
         # (horus.mcp_server.lease).
         self.camera_lease = CameraLease()
+        self.mcp_clients = McpClientTracker()
 
     @property
     def policy(self) -> RolePolicy:
@@ -212,14 +384,20 @@ class ToolContext:
             async def call(*args: Any, **kwargs: Any) -> Any:
                 if kwargs.get("passive") is True:
                     return await function(self, *args, **kwargs)
-                with self._supervised(function.__name__, args, kwargs, caller_role(self.mcp)) as outcome:
+                client_info = _caller_client_info(self.mcp)
+                with self._supervised(
+                    function.__name__, args, kwargs, caller_role(self.mcp), client_info=client_info
+                ) as outcome:
                     outcome["result"] = await function(self, *args, **kwargs)
                 return outcome["result"]
         else:
             def call(*args: Any, **kwargs: Any) -> Any:
                 if kwargs.get("passive") is True:
                     return function(self, *args, **kwargs)
-                with self._supervised(function.__name__, args, kwargs, caller_role(self.mcp)) as outcome:
+                client_info = _caller_client_info(self.mcp)
+                with self._supervised(
+                    function.__name__, args, kwargs, caller_role(self.mcp), client_info=client_info
+                ) as outcome:
                     outcome["result"] = function(self, *args, **kwargs)
                 return outcome["result"]
 
@@ -235,23 +413,60 @@ class ToolContext:
         self.mcp.tool(**options)(call)
 
     @contextmanager
-    def _supervised(self, name: str, args: Any, kwargs: Any, role: str | None) -> Iterator[dict[str, Any]]:
+    def _supervised(
+        self,
+        name: str,
+        args: Any,
+        kwargs: Any,
+        role: str | None,
+        *,
+        client_info: Mapping[str, Any] | None = None,
+    ) -> Iterator[dict[str, Any]]:
         # A helper's calls (design document, "Crew command chain") are not AI contact: only the
         # main token and a member's own calls keep the link-loss failsafe off.
         contact = counts_as_contact(role)
         if contact:
             self.executor.note_supervisor_contact()
+        info = client_info or {"internal": True, "label": "in-process", "session_id": ""}
+        track_ext = not bool(info.get("internal", True)) and name not in _SILENT_MCP_TOOLS
+        if track_ext:
+            self.mcp_clients.note_tool_start(info, name)
+            if self.event_bus is not None:
+                self.event_bus.publish(
+                    "mcp_tool_start",
+                    f"{info.get('label', 'external-mcp')} -> {name}",
+                    tool=name,
+                    client=info.get("label", "external-mcp"),
+                    args=plain(kwargs),
+                    external=True,
+                )
         started_at = datetime.now(timezone.utc).isoformat()
         started = time.monotonic()
         outcome: dict[str, Any] = {"result": None}
+        err_obj: Exception | None = None
         try:
             yield outcome
         except Exception as exc:
+            err_obj = exc
             self._log_tool_event(name, args, kwargs, started_at, started, None, exc, role)
             raise
         else:
             self._log_tool_event(name, args, kwargs, started_at, started, outcome["result"], None, role)
         finally:
+            if track_ext:
+                self.mcp_clients.note_tool_end(info, name)
+                if self.event_bus is not None:
+                    latency_ms = round((time.monotonic() - started) * 1000.0, 1)
+                    summary = _summarize_tool_result(name, outcome.get("result"), err_obj)
+                    self.event_bus.publish(
+                        "mcp_tool_result",
+                        summary,
+                        tool=name,
+                        client=info.get("label", "external-mcp"),
+                        is_error=(err_obj is not None),
+                        latency_ms=latency_ms,
+                        external=True,
+                    )
             if contact:
                 self.executor.note_supervisor_contact()
 

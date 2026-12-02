@@ -37,6 +37,33 @@ FLIGHT_TOOLS = frozenset({
     "take_off", "goto", "move", "turn", "look", "hold", "rth", "land",
 })
 FLIGHT_AUTHORITY_TOOLS = FLIGHT_TOOLS | {"cancel"}
+# Autonomous Vision Mode tools (exposed on MAIN_ROLE only when control_system == "autonomy").
+AUTONOMY_TOOLS = frozenset({
+    "set_environment_mode",
+    "look_around",
+    "lock_target",
+    "locate_and_lock",
+    "approach_target",
+    "follow_target",
+    "orbit_target",
+    "scan_candidates",
+    "yaw_and_scan",
+    "stop_and_hover",
+    "clear_target_lock",
+    "get_drone_state",
+    "measure_distance",
+    "capture_snapshot",
+})
+# Classic-only discrete perception/grounding tools hidden from list_tools() in Autonomous Vision Mode.
+# Navigation & camera tools (`goto`, `move`, `turn`, `look`, map tools) remain unlocked.
+CLASSIC_ONLY_TOOLS = frozenset({
+    "point",
+    "set_vocabulary",
+    "watch_region",
+    "remove_region_watch",
+    "get_candidate_motion",
+    "list_region_watches",
+})
 # The roles a camera lease may name besides MAIN_ROLE and ``none`` (horus.mcp_server.lease).
 CAMERA_ROLES = frozenset({"pilot", "spotter"})
 # The helpers a member may grow: slots 1..HELPER_SLOTS below each parent, their bearer tokens
@@ -62,9 +89,9 @@ HELPER_ALLOWED = frozenset({
 HELPER_EXCLUDED = frozenset({
     "take_off", "goto", "move", "turn", "look", "hold", "rth", "land",
     "operator_emergency", "operator_release", "operator_command", "set_camera_owner",
-    "point", "set_vocabulary", "set_mode", "watch_region", "remove_region_watch",
+    "point", "lock_target", "set_vocabulary", "set_mode", "watch_region", "remove_region_watch",
     "mark_place", "cancel",
-})
+}) | AUTONOMY_TOOLS
 
 
 @dataclass(frozen=True)
@@ -295,7 +322,7 @@ def crew_role(role: str | None) -> str | None:
     return parsed[0].name if parsed is not None else None
 
 
-def create_role_gated_mcp(name: str) -> Any:
+def create_role_gated_mcp(name: str, *, instructions: str | None = None) -> Any:
     """A FastMCP server whose tool list and tool calls follow the role the bearer gate put in the
     request's scope. A call without one (no HTTP request through the gate) gets no tool. A refused
     call reaches no tool; ``on_refused(role, tool, arguments, error)``, when set, records it."""
@@ -309,10 +336,27 @@ def create_role_gated_mcp(name: str) -> Any:
 
         async def list_tools(self) -> list[Any]:
             role = caller_role(self)
-            return [tool for tool in await super().list_tools() if may_call(role, tool.name, self.policy)]
+            ctx = getattr(self, "_tool_ctx", None)
+            mgr = getattr(ctx, "control_mode_manager", None) if ctx is not None else None
+            control_system = mgr.control_system if mgr is not None else "classic"
+            tools = []
+            for tool in await super().list_tools():
+                if not may_call(role, tool.name, self.policy):
+                    continue
+                if control_system == "classic" and tool.name in AUTONOMY_TOOLS:
+                    continue
+                if control_system == "autonomy" and role == MAIN_ROLE and tool.name in CLASSIC_ONLY_TOOLS:
+                    continue
+                tools.append(tool)
+            return tools
 
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
             role = caller_role(self)
+            if name in AUTONOMY_TOOLS and role != MAIN_ROLE:
+                error = ToolError(refusal(role, name, self.policy))
+                if self.on_refused is not None:
+                    self.on_refused(role, name, arguments, error)
+                raise error
             if not may_call(role, name, self.policy):
                 error = ToolError(refusal(role, name, self.policy))
                 if self.on_refused is not None:
@@ -324,4 +368,4 @@ def create_role_gated_mcp(name: str) -> Any:
     # so the HTTP client drops that connection and every call pays a fresh TCP handshake. Under
     # a shaped link that doubled each call's round trip (HORUS-Bench H1). No board tool streams
     # progress or log notifications inside a call.
-    return RoleGatedMCP(name, json_response=True)
+    return RoleGatedMCP(name, instructions=instructions, json_response=True)

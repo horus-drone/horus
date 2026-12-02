@@ -1,0 +1,522 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+
+from horus.config import HorusConfig
+from horus.flight import Pose
+from horus.mcp_server import autonomy as autonomy_tools
+from horus.mcp_server.roles import AUTONOMY_TOOLS
+from horus.mcp_server.server import create_mcp
+from horus.autonomy.control_mode_manager import ControlModeManager
+from horus.autonomy.flight_controller import AutonomyFlightController
+from horus.autonomy.grounding_service import AgentGroundingProvider
+from horus.autonomy.skills import AutonomySkills, _normalize_agent_coords
+from horus.autonomy.vision_engine import (
+    TrackedTarget,
+    VisionSnapshot,
+    draw_coord_grid,
+    render_target_snapshot_jpeg,
+)
+from horus.studio.settings import StudioSettingsStore
+from tests.fakes import FakeFlight, FakeGimbal
+
+
+class _FakeVision:
+    def __init__(
+        self,
+        *,
+        width: int = 320,
+        height: int = 240,
+        clearance_m: float = 8.0,
+        environment_mode: str = "indoor",
+        **_kw,
+    ) -> None:
+        self._env = environment_mode
+        self._locked: TrackedTarget | None = None
+        self._phase = "idle"
+        self._note = ""
+        self._clearance_m = clearance_m
+        self.lock_calls: list[dict] = []
+        self._snap = VisionSnapshot(
+            frame_id=7,
+            timestamp=time.monotonic(),
+            bgr_frame=np.zeros((height, width, 3), dtype=np.uint8),
+            locked_target=None,
+            advisory_obstacle_m=2.5,
+            clearance_m=clearance_m,
+            depth_map_m=np.full((height, width), 4.0, dtype=np.float32),
+            perception_latency_ms=8.0,
+            vision_fps=45.0,
+            depth_fps=15.0,
+            environment_mode="indoor",
+        )
+
+    def start(self) -> None:
+        pass
+
+    def load_models(self) -> dict[str, str]:
+        return {"status": "ok"}
+
+    def unload(self) -> dict[str, float]:
+        return {"vram_before_mb": 0.0, "vram_after_mb": 0.0}
+
+    def set_environment_mode(self, mode: str) -> str:
+        self._env = "outdoor" if mode == "outdoor" else "indoor"
+        return self._env
+
+    def set_hud_state(self, phase: str, note: str = "") -> None:
+        self._phase = phase
+        self._note = note
+
+    def lock_bbox(
+        self,
+        bbox_norm: tuple[float, float, float, float],
+        description: str,
+        *,
+        point_norm=None,
+        bgr_frame=None,
+        init_frame_bgr=None,
+    ) -> TrackedTarget:
+        h, w = self._snap.bgr_frame.shape[:2]
+        cx = 0.5 * (bbox_norm[0] + bbox_norm[2])
+        cy = 0.5 * (bbox_norm[1] + bbox_norm[3])
+        self.lock_calls.append({
+            "bbox_norm": bbox_norm,
+            "point_norm": point_norm,
+            "description": description,
+            "used_init_frame": init_frame_bgr is not None,
+        })
+        t = TrackedTarget(
+            track_id=len(self.lock_calls),
+            description=description,
+            bbox_norm=bbox_norm,
+            bbox_xyxy=(bbox_norm[0] * w, bbox_norm[1] * h, bbox_norm[2] * w, bbox_norm[3] * h),
+            center_norm=(cx, cy),
+            area_frac=max(0.01, (bbox_norm[2] - bbox_norm[0]) * (bbox_norm[3] - bbox_norm[1])),
+            tracking_score=0.93,
+            distance_m=2.0,
+            bearing_deg=(cx - 0.5) * 100.0,
+            health="healthy",
+        )
+        self._locked = t
+        self._snap.locked_target = t
+        return t
+
+    def lock_target(
+        self,
+        description: str,
+        *,
+        point_norm=None,
+        bbox_norm=None,
+        bgr_frame=None,
+        init_frame_bgr=None,
+    ) -> TrackedTarget:
+        if bbox_norm is None:
+            px, py = point_norm if point_norm is not None else (0.5, 0.5)
+            bbox_norm = (
+                max(0.0, px - 0.06),
+                max(0.0, py - 0.10),
+                min(1.0, px + 0.06),
+                min(1.0, py + 0.10),
+            )
+        return self.lock_bbox(
+            bbox_norm,
+            description,
+            point_norm=point_norm,
+            bgr_frame=bgr_frame,
+            init_frame_bgr=init_frame_bgr,
+        )
+
+    def clear_lock(self) -> None:
+        self._locked = None
+        self._snap.locked_target = None
+
+    def locked_target(self) -> TrackedTarget | None:
+        return self._locked
+
+    def locked_track_id(self) -> int | None:
+        return self._locked.track_id if self._locked is not None else None
+
+    def push_frame(self, *a, **kw) -> None:
+        pass
+
+    def latest_snapshot(self) -> VisionSnapshot:
+        self._snap.timestamp = time.monotonic()
+        self._snap.locked_target = self._locked
+        return self._snap
+
+    def stats(self) -> dict:
+        return {
+            "vision_fps": 45.0,
+            "depth_fps": 15.0,
+            "perception_latency_ms": 8.0,
+            "vram_mb": 0.0,
+            "environment_mode": self._env,
+            "locked_track_id": self._locked.track_id if self._locked else None,
+            "tracking_score": self._locked.tracking_score if self._locked else None,
+            "tracking_health": self._locked.health if self._locked else None,
+            "hud_phase": self._phase,
+        }
+
+
+class _DummyExecutor:
+    def note_supervisor_contact(self) -> None:
+        pass
+
+
+def test_draw_coord_grid_and_snapshot_do_not_mutate_raw_frame() -> None:
+    raw = np.zeros((120, 160, 3), dtype=np.uint8)
+    jpeg = render_target_snapshot_jpeg(raw, None, phase="idle", coord_grid=True)
+    assert len(jpeg) > 200
+    assert int(raw.sum()) == 0
+
+    drawn = draw_coord_grid(raw.copy())
+    assert int(drawn.sum()) > 0
+    assert int(raw.sum()) == 0
+
+    hd = np.zeros((480, 640, 3), dtype=np.uint8)
+    drawn_hd = draw_coord_grid(hd.copy())
+    assert drawn_hd.shape == (480, 640, 3)
+    # All 4 edges carry rulers and dashed/solid gridlines without altering dimensions
+    assert int(drawn_hd[:24, :, :].sum()) > 0
+    assert int(drawn_hd[-24:, :, :].sum()) > 0
+    assert int(drawn_hd[:, :24, :].sum()) > 0
+    assert int(drawn_hd[:, -24:, :].sum()) > 0
+    # Center (0.5, 0.5) dashed intersection + tick cross is visibly drawn
+    assert int(drawn_hd[235:245, 315:325, :].sum()) > 0
+
+
+def test_guidance_includes_capture_first_delay_awareness_and_grid_bracketing() -> None:
+    from horus.mcp_server.guidance import autonomy_commander_guidance, commander_guidance
+
+    g_auto = autonomy_commander_guidance(30.0)
+    assert "capture_snapshot()" in g_auto
+    assert "BEFORE calling `yaw_and_scan`" in g_auto
+    assert "wait_for_task" in g_auto
+    assert "look(pitch_deg, yaw_deg)" in g_auto
+    assert "dashed minor lines" in g_auto
+
+    g_classic = commander_guidance(30.0)
+    assert "take real seconds" in g_classic
+    assert "inspect your initial frame after `take_off` before turning" in g_classic
+
+
+def test_normalize_agent_coords_auto_detects_norm_0_1000_and_pixels() -> None:
+    pt, box = _normalize_agent_coords([0.5, 0.25], [0.2, 0.1, 0.8, 0.9], (480, 640, 3))
+    assert pt == (0.5, 0.25)
+    assert box == (0.2, 0.1, 0.8, 0.9)
+
+    pt2, box2 = _normalize_agent_coords([800, 500], None, (480, 640, 3), coord_space="auto")
+    assert box2 is None
+    assert pt2 == (0.8, 0.5)
+
+    pt3, _ = _normalize_agent_coords([320, 240], None, (480, 640, 3), coord_space="pixels")
+    assert pt3 == (0.5, 0.5)
+
+
+def test_lock_target_and_one_step_approach_under_agent_grounding() -> None:
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    gimbal = FakeGimbal(0.0)
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl, gimbal=gimbal)  # type: ignore[arg-type]
+
+    # 1. Explicit lock_target with point=[0.7, 0.4] slews gimbal and seeds DAM4SAM with 0 cloud calls
+    lock_res = skills.lock_target(point=[0.7, 0.4], description="person in red jacket")
+    assert lock_res["status"] == "success"
+    assert lock_res["cloud_calls"] == 0
+    assert lock_res["image_size"] == [320, 240]
+    assert lock_res["frame_id"] == 7
+    assert len(lock_res["snapshot_jpeg"]) > 200
+    assert gimbal.points[-1][1] > 5.0  # yawed right toward x=0.7
+
+    # 2. One-step approach_target(point=[0.5, 0.5]) arrives cleanly at stop_distance_m=2.0 with 0 cloud calls
+    app_res = skills.approach_target(
+        point=[0.5, 0.5],
+        description="person",
+        stop_distance_m=2.0,
+        timeout_s=4.0,
+    )
+    assert app_res["status"] == "success"
+    assert app_res["cloud_calls"] == 0
+    ctrl.close()
+
+
+def test_agent_mode_locate_and_lock_and_target_lost_handover(monkeypatch) -> None:
+    from horus.autonomy import skills as skills_module
+
+    monkeypatch.setattr(skills_module, "OUT_OF_VIEW_TIMEOUT_S", 0.25)
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+
+    # locate_and_lock in agent mode returns needs_agent_point with coord-grid snapshot
+    loc = skills.locate_and_lock("injured hiker")
+    assert loc["status"] == "needs_agent_point"
+    assert loc["cloud_calls"] == 0
+    assert loc["frame_id"] == 7
+    assert len(loc["snapshot_jpeg"]) > 200
+
+    # approach_target with no lock in agent mode returns no_lock with snapshot
+    no_lock = skills.approach_target(description="injured hiker")
+    assert no_lock["status"] == "no_lock"
+    assert len(no_lock["snapshot_jpeg"]) > 200
+
+    # If DAM4SAM goes out_of_view mid-flight during approach, the loop holds still for the
+    # out-of-view wait timeout (0 cloud calls), then returns target_lost cleanly.
+    skills.lock_target(point=[0.5, 0.5], description="injured hiker")
+    snap_calls = 0
+    orig_latest = vision.latest_snapshot
+
+    def _drop_after_first_tick():
+        nonlocal snap_calls
+        snap_calls += 1
+        if snap_calls >= 2 and vision._locked is not None:
+            vision._locked.health = "out_of_view"
+            vision._locked.tracker_state = "out_of_view"
+            vision._locked.visible = False
+        return orig_latest()
+
+    vision.latest_snapshot = _drop_after_first_tick  # type: ignore[method-assign]
+    lost_res = skills.approach_target(description="injured hiker", stop_distance_m=1.5, timeout_s=6.0)
+    assert lost_res["status"] == "target_lost"
+    assert lost_res["cloud_calls"] == 0
+    assert vision.locked_target() is None
+    ctrl.close()
+
+
+def test_control_mode_manager_and_mcp_tools_expose_agent_vision(tmp_path: Path) -> None:
+    store = StudioSettingsStore(tmp_path)
+    st = store.load_settings()
+    assert st.autonomy_grounding_provider == "agent"
+
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    cmm = ControlModeManager(
+        flight,
+        settings_store=store,
+        vision_factory=lambda **kw: _FakeVision(**kw),  # type: ignore[arg-type]
+    )
+    assert cmm.grounding_provider_name == "agent"
+    res = cmm.switch_mode("autonomy")
+    assert res["ok"] is True
+    assert isinstance(cmm.grounding, AgentGroundingProvider)
+
+    mcp = create_mcp(
+        HorusConfig(),
+        _DummyExecutor(),
+        flight,
+        None,
+        control_mode_manager=cmm,
+    )
+
+    async def _check() -> None:
+        tools = {t.name for t in mcp._tool_manager.list_tools()}
+        assert "lock_target" in tools
+        assert "lock_target" in AUTONOMY_TOOLS
+        ctx = mcp._tool_ctx  # type: ignore[attr-defined]
+        snap_blocks = autonomy_tools.capture_snapshot(ctx)
+        meta = json.loads(snap_blocks[1].text)
+        assert meta["status"] == "success"
+        assert meta["image_size"] == [320, 240]
+        assert "lock_target" in meta["coord_guide"]
+        # Coordinate grid defaults OFF for external spotters unless explicitly requested.
+        cmm.set_grounding_provider("moondream")
+        no_grid_blocks = autonomy_tools.capture_snapshot(ctx)
+        no_grid_meta = json.loads(no_grid_blocks[1].text)
+        assert "coord_guide" not in no_grid_meta
+        cmm.set_grounding_provider("agent")
+        # The agent is told to spot once and hand the point to the flying skill, not to re-lock first.
+        assert "approach_target" in meta["next"]
+
+        lock_blocks = await autonomy_tools.lock_target(ctx, point=[0.4, 0.6], description="red crate")
+        lock_meta = json.loads(lock_blocks[1].text)
+        assert lock_meta["status"] == "success"
+        assert lock_meta["lock"]["provider"] == "agent"
+        assert lock_meta["cloud_calls"] == 0
+
+        # Grounded warning check: when disarmed on the ground (up_m=0.0, armed=False),
+        # capture_snapshot reports airborne=False and prompts take_off + wait_for_task first,
+        # and lock_target reminds the agent to take off before approaching.
+        flight._telemetry.pose = Pose(0.0, 0.0, 0.0)
+        flight._telemetry.armed = False
+        ground_blocks = autonomy_tools.capture_snapshot(ctx)
+        ground_meta = json.loads(ground_blocks[1].text)
+        assert ground_meta["airborne"] is False
+        assert "take_off" in ground_meta["next"]
+        assert "wait_for_task" in ground_meta["next"]
+
+        ground_lock_blocks = await autonomy_tools.lock_target(ctx, point=[0.5, 0.5], description="rock")
+        ground_lock_meta = json.loads(ground_lock_blocks[1].text)
+        assert ground_lock_meta["airborne"] is False
+        assert "take_off" in ground_lock_meta["message"]
+
+    asyncio.run(_check())
+    cmm.close()
+
+
+def test_no_auto_land_guidance_and_docstrings() -> None:
+    from horus.mcp_server import flight as flight_tools
+    from horus.mcp_server.guidance import (
+        autonomy_commander_guidance,
+        commander_guidance,
+        mcp_server_instructions,
+    )
+
+    for mode in ("autonomy", "classic"):
+        instr = mcp_server_instructions(mode)
+        assert "DO NOT AUTO-LAND" in instr
+        assert "NEVER call `land()` or `rth()`" in instr
+
+    auton = autonomy_commander_guidance(30.0)
+    assert "AFTER COMPLETING A TASK" in auton
+    assert "NEVER call `land()` or `rth()` automatically" in auton
+
+    classic = commander_guidance(30.0)
+    assert "AFTER COMPLETING A TASK" in classic
+    assert "Do NOT call `land()` or `rth()` automatically" in classic
+
+    assert flight_tools.land.__doc__ is not None
+    assert "do NOT call" in flight_tools.land.__doc__
+    assert "automatically" in flight_tools.land.__doc__
+
+    assert flight_tools.rth.__doc__ is not None
+    assert "do NOT" in flight_tools.rth.__doc__
+    assert "automatically" in flight_tools.rth.__doc__
+
+
+def test_measure_distance_single_point_world_projection() -> None:
+    vision = _FakeVision(width=640, height=480)
+    vision._snap.depth_map_m = np.full((480, 640), 10.0, dtype=np.float32)
+    vision._snap.capture_heading_deg = 90.0  # facing East
+    vision._snap.capture_gimbal_pitch_deg = -30.0
+    vision._snap.capture_gimbal_yaw_deg = 0.0
+
+    flight = FakeFlight(Pose(north_m=2.0, east_m=5.0, up_m=8.0), armed=True, mode="GUIDED")
+    flight._telemetry.heading_deg = 90.0
+    gimbal = FakeGimbal(pitch_deg=-30.0)
+    ctrl = AutonomyFlightController(flight, environment_mode="outdoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl, gimbal=gimbal, hfov_deg=90.0)  # type: ignore[arg-type]
+
+    res = skills.measure_distance(point=[0.5, 0.5], include_image=True)
+    assert res["status"] == "success"
+    assert len(res["snapshot_jpeg"]) > 200
+    assert len(res["measurements"]) == 1
+
+    m = res["measurements"][0]
+    assert m["distance_m"] == 10.0
+    assert m["optical_depth_m"] == 10.0
+    assert m["bearing_deg"] == 0.0
+    assert m["elevation_deg"] == 0.0
+    assert m["camera_xyz_m"] == [0.0, 0.0, 10.0]
+    # Facing East (heading=90, gimbal_yaw=0), pitched -30 deg down:
+    # fwd_horiz = 10 * cos(-30) = 8.66 m East; d_up = 10 * sin(-30) = -5.0 m
+    assert abs(m["horizontal_distance_m"] - 8.66) < 0.05
+    assert abs(m["vertical_delta_m"] - (-5.0)) < 0.05
+    assert abs(m["world_bearing_deg"] - 90.0) < 0.2
+    wp = m["world_pose"]
+    assert abs(wp["north_m"] - 2.0) < 0.05
+    assert abs(wp["east_m"] - 13.66) < 0.05
+    assert abs(wp["up_m"] - 3.0) < 0.05
+    ctrl.close()
+
+
+def test_measure_distance_two_points_and_bbox() -> None:
+    vision = _FakeVision(width=400, height=400)
+    depth = np.full((400, 400), 6.0, dtype=np.float32)
+    # Give bbox [0.25, 0.25, 0.75, 0.75] an inner core around 5.0m with outliers on edges
+    depth[100:300, 100:300] = 5.0
+    depth[100:105, 100:300] = 20.0
+    vision._snap.depth_map_m = depth
+    vision._snap.capture_heading_deg = 0.0
+    vision._snap.capture_gimbal_pitch_deg = 0.0
+    vision._snap.capture_gimbal_yaw_deg = 0.0
+
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    # hfov=90 deg on square 400x400 image => half_tan = 1.0 => x_cam = z * 2 * (px - 0.5)
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl, hfov_deg=90.0)  # type: ignore[arg-type]
+
+    res = skills.measure_distance(
+        point=[0.25, 0.5],
+        point_b=[0.75, 0.5],
+        bbox=[0.25, 0.25, 0.75, 0.75],
+        include_image=False,
+    )
+    assert res["status"] == "success"
+    assert "snapshot_jpeg" not in res
+    assert len(res["measurements"]) == 2
+    # At depth 5.0m (inside 100..300) and px=0.25 / 0.75: x_cam = -2.5m and +2.5m => span = 5.0m
+    between = res["between_points"]
+    assert between["from"] == "A"
+    assert between["to"] == "B"
+    assert abs(between["distance_3d_m"] - 5.0) < 0.05
+    assert abs(between["horizontal_distance_m"] - 5.0) < 0.05
+    assert abs(between["vertical_delta_m"]) < 0.05
+
+    bm = res["bbox_measurement"]
+    assert bm["optical_depth_m"] == 5.0
+    assert bm["min_m"] == 5.0
+    assert bm["max_m"] == 5.0
+
+    batch_res = skills.measure_distance(
+        points=[[0.1, 0.5], [0.5, 0.5], [0.9, 0.5]],
+        include_image=False,
+    )
+    assert [m["label"] for m in batch_res["measurements"]] == ["P1", "P2", "P3"]
+    assert "between_points" not in batch_res
+    ctrl.close()
+
+
+def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path) -> None:
+    assert "measure_distance" in AUTONOMY_TOOLS
+    store = StudioSettingsStore(tmp_path)
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    cmm = ControlModeManager(
+        flight,
+        settings_store=store,
+        vision_factory=lambda **kw: _FakeVision(**kw),  # type: ignore[arg-type]
+    )
+    assert cmm.switch_mode("autonomy")["ok"] is True
+
+    mcp = create_mcp(
+        HorusConfig(),
+        _DummyExecutor(),
+        flight,
+        None,
+        control_mode_manager=cmm,
+    )
+
+    async def _check() -> None:
+        tools = {t.name for t in mcp._tool_manager.list_tools()}
+        assert "measure_distance" in tools
+        ctx = mcp._tool_ctx  # type: ignore[attr-defined]
+
+        # Bare call defaults to measuring center (0.5, 0.5)
+        blocks = await autonomy_tools.measure_distance(ctx)
+        assert len(blocks) == 2
+        meta = json.loads(blocks[1].text)
+        assert meta["status"] == "success"
+        assert meta["measurements"][0]["label"] == "center"
+        assert meta["measurements"][0]["distance_m"] == 4.0
+
+        # include_image=False omits JPEG block
+        blocks_no_img = await autonomy_tools.measure_distance(ctx, point=[0.5, 0.5], include_image=False)
+        assert len(blocks_no_img) == 1
+        meta_no_img = json.loads(blocks_no_img[0].text)
+        assert meta_no_img["status"] == "success"
+
+        # depth_map_m=None returns depth_unavailable cleanly
+        cmm.vision._snap.depth_map_m = None  # type: ignore[union-attr]
+        unavail_blocks = await autonomy_tools.measure_distance(ctx, point=[0.5, 0.5])
+        unavail_meta = json.loads(unavail_blocks[0].text)
+        assert unavail_meta["status"] == "depth_unavailable"
+        assert unavail_meta["error_kind"] == "depth_unavailable"
+
+    asyncio.run(_check())
+    cmm.close()

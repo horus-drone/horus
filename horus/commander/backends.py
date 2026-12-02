@@ -1197,8 +1197,40 @@ def _omp_mcp_tool_name(name: str) -> str:
 
 
 
+def _deep_merge_dict(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    """Recursively merge non-None keys from src into dst without clobbering nested keys."""
+    for key, val in src.items():
+        if val is None:
+            continue
+        if isinstance(val, dict):
+            target = dst.get(key)
+            if not isinstance(target, dict):
+                target = {}
+                dst[key] = target
+            _deep_merge_dict(target, val)
+        else:
+            dst[key] = val
+
+
+def _extract_extra_fields(obj: Any, skip: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """Extract provider-specific extra fields (e.g. Google thought_signature) from stream chunks."""
+    out: dict[str, Any] = {}
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if k not in skip and v is not None:
+                out[k] = v
+    if "extra_content" not in skip:
+        ec = getattr(obj, "extra_content", None)
+        if ec is not None and "extra_content" not in out:
+            out["extra_content"] = ec
+    return out
+
+
 class APICommanderBackend:
     """Anthropic/OpenAI tools backend retaining conversation history per mission."""
+
+    _retry_backoff_base_s = 1.0
 
     def __init__(
         self,
@@ -1251,6 +1283,48 @@ class APICommanderBackend:
         finally:
             self._sends.discard(current)
 
+    @staticmethod
+    def _is_transient_overload_error(exc: BaseException) -> bool:
+        code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+        if code in {429, 503, 529}:
+            return True
+        low = str(exc).lower()
+        return any(
+            token in low
+            for token in (
+                "503",
+                "429",
+                "529",
+                "unavailable",
+                "high demand",
+                "overloaded",
+                "rate limit",
+                "temporarily unavailable",
+            )
+        )
+
+    async def _create_openai_completion(self, request: dict[str, Any]) -> Any:
+        max_attempts = 3
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                return await self._client.chat.completions.create(**request)
+            except Exception as exc:
+                if "stream" in str(exc).lower() and request.get("stream"):
+                    req_no_stream = {k: v for k, v in request.items() if k != "stream"}
+                    try:
+                        return await self._client.chat.completions.create(**req_no_stream)
+                    except Exception as exc2:
+                        exc = exc2
+                last_exc = exc
+                if not self._is_transient_overload_error(exc):
+                    raise
+                if attempt + 1 < max_attempts and self._retry_backoff_base_s > 0:
+                    await asyncio.sleep(self._retry_backoff_base_s * (2 ** attempt))
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("OpenAI completion failed without an exception")
+
     async def _send_anthropic(self, text: str) -> str:
         if self._client is None:
             try:
@@ -1267,13 +1341,39 @@ class APICommanderBackend:
             for tool in self.mcp_tools
         ]
         for _ in range(self.settings.max_turns):
-            response = await self._client.messages.create(
-                model=self.settings.model,
-                max_tokens=self.settings.max_tokens,
-                system=self.system_prompt,
-                tools=tools,
-                messages=self._history,
-            )
+            response = None
+            for attempt in range(3):
+                try:
+                    if hasattr(self._client.messages, "stream"):
+                        async with self._client.messages.stream(
+                            model=self.settings.model,
+                            max_tokens=self.settings.max_tokens,
+                            system=self.system_prompt,
+                            tools=tools,
+                            messages=self._history,
+                        ) as stream:
+                            async for event in stream:
+                                if getattr(event, "type", None) == "content_block_delta":
+                                    delta = getattr(event, "delta", None)
+                                    if getattr(delta, "type", None) == "text_delta":
+                                        chunk = str(getattr(delta, "text", "") or "")
+                                        if chunk:
+                                            self._record({"kind": "assistant_delta", "text": chunk})
+                            response = await stream.get_final_message()
+                    else:
+                        response = await self._client.messages.create(
+                            model=self.settings.model,
+                            max_tokens=self.settings.max_tokens,
+                            system=self.system_prompt,
+                            tools=tools,
+                            messages=self._history,
+                        )
+                    break
+                except Exception as exc:
+                    if not self._is_transient_overload_error(exc) or attempt >= 2:
+                        raise
+                    if self._retry_backoff_base_s > 0:
+                        await asyncio.sleep(self._retry_backoff_base_s * (2 ** attempt))
             tokens = _usage_tokens(getattr(response, "usage", None))
             if tokens is not None:
                 self._load_tokens = tokens
@@ -1339,10 +1439,114 @@ class APICommanderBackend:
                 "max_tokens": self.settings.max_tokens,
                 "tools": tools,
                 "messages": self._history,
+                "stream": True,
             }
             if self.settings.reasoning_effort:
                 request["reasoning_effort"] = self.settings.reasoning_effort
-            response = await self._client.chat.completions.create(**request)
+            response = await self._create_openai_completion(request)
+
+            if hasattr(response, "__aiter__"):
+                text_parts: list[str] = []
+                tool_acc: dict[int, dict[str, Any]] = {}
+                delta_extras: dict[str, Any] = {}
+                async for chunk in response:
+                    tokens = _usage_tokens(getattr(chunk, "usage", None))
+                    if tokens is not None:
+                        self._load_tokens = tokens
+                    choices = getattr(chunk, "choices", None) or []
+                    if not choices:
+                        continue
+                    delta = getattr(choices[0], "delta", None)
+                    if delta is None:
+                        continue
+                    _deep_merge_dict(
+                        delta_extras,
+                        _extract_extra_fields(
+                            delta,
+                            skip=frozenset({"role", "content", "tool_calls", "refusal", "function_call"}),
+                        ),
+                    )
+                    d_text = getattr(delta, "content", None)
+                    if isinstance(d_text, str) and d_text:
+                        text_parts.append(d_text)
+                        self._record({"kind": "assistant_delta", "text": d_text})
+                    d_calls = getattr(delta, "tool_calls", None) or []
+                    for tc in d_calls:
+                        idx = int(getattr(tc, "index", 0) or 0)
+                        entry = tool_acc.setdefault(
+                            idx,
+                            {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                        )
+                        tc_id = getattr(tc, "id", None)
+                        if tc_id:
+                            entry["id"] = str(tc_id)
+                        tc_type = getattr(tc, "type", None)
+                        if tc_type:
+                            entry["type"] = str(tc_type)
+                        _deep_merge_dict(
+                            entry,
+                            _extract_extra_fields(tc, skip=frozenset({"index", "id", "type", "function"})),
+                        )
+                        fn = getattr(tc, "function", None)
+                        if fn is not None:
+                            fn_name = getattr(fn, "name", None)
+                            if fn_name:
+                                entry["function"]["name"] += str(fn_name)
+                            fn_args = getattr(fn, "arguments", None)
+                            if fn_args:
+                                entry["function"]["arguments"] += str(fn_args)
+                            _deep_merge_dict(
+                                entry["function"],
+                                _extract_extra_fields(fn, skip=frozenset({"name", "arguments"})),
+                            )
+
+                full_text = "".join(text_parts)
+                ordered_calls = [tool_acc[i] for i in sorted(tool_acc)]
+                if ordered_calls:
+                    for idx, tc in enumerate(ordered_calls):
+                        if not tc["id"]:
+                            tc["id"] = f"call-{idx}"
+                    assistant_msg: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": full_text or None,
+                        "tool_calls": ordered_calls,
+                    }
+                    _deep_merge_dict(assistant_msg, delta_extras)
+                    self._history.append(assistant_msg)
+                    if full_text.strip():
+                        self._record({"kind": "assistant_text", "text": full_text})
+                    for tc in ordered_calls:
+                        fn_name = tc["function"]["name"]
+                        arguments = json.loads(tc["function"]["arguments"] or "{}")
+                        self._record({"kind": "tool_use", "tool": fn_name, "args": arguments})
+                        tool_result = await self._call_tool(fn_name, arguments)
+                        summary = tool_text(tool_result)
+                        self._record({
+                            "kind": "tool_result",
+                            "summary": summary[:500],
+                            "is_error": bool(getattr(tool_result, "isError", False)),
+                        })
+                        self._history.append({"role": "tool", "tool_call_id": tc["id"], "content": summary})
+                        images = _tool_images(tool_result)
+                        if images:
+                            content: list[dict[str, Any]] = [
+                                {"type": "text", "text": "Image returned by the preceding HORUS tool."}
+                            ]
+                            content.extend({
+                                "type": "image_url",
+                                "image_url": {"url": f"data:{mime_type};base64,{data}"},
+                            } for mime_type, data in images)
+                            self._history.append({"role": "user", "content": content})
+                            self._record_ai_views(fn_name, tc["id"], tool_result)
+                    continue
+
+                assistant_msg = {"role": "assistant", "content": full_text}
+                _deep_merge_dict(assistant_msg, delta_extras)
+                self._history.append(assistant_msg)
+                self._record({"kind": "assistant_text", "text": full_text})
+                self._record({"kind": "final_result", "text": full_text})
+                return full_text
+
             tokens = _usage_tokens(getattr(response, "usage", None))
             if tokens is not None:
                 self._load_tokens = tokens
@@ -1353,6 +1557,8 @@ class APICommanderBackend:
                 self._record({"kind": "assistant_text", "text": result})
                 self._record({"kind": "final_result", "text": result})
                 return result
+            if isinstance(message.content, str) and message.content.strip():
+                self._record({"kind": "assistant_text", "text": message.content})
             for call in message.tool_calls:
                 arguments = json.loads(call.function.arguments or "{}")
                 self._record({"kind": "tool_use", "tool": call.function.name, "args": arguments})

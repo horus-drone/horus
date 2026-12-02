@@ -1487,3 +1487,105 @@ def test_passive_get_frame_and_get_raw_frame_do_not_publish_ai_frame_viewed():
     events = asyncio.run(bus.wait(0, 0.01))
     assert [ev["data"]["tool"] for ev in events] == ["get_frame", "get_raw_frame"]
     assert all(ev["kind"] == "ai_frame_viewed" for ev in events)
+
+
+def test_stop_endpoint_interrupts_turn_preserves_history_and_emits_task_stopped():
+    async def _run():
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        class _SlowBackend:
+            def __init__(self):
+                self.history = [{"role": "user", "content": "prior"}, {"role": "assistant", "content": "ok"}]
+                self.interrupted = False
+
+            async def send(self, text: str) -> str:
+                started.set()
+                try:
+                    await asyncio.sleep(10.0)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+                return "never"
+
+            async def interrupt(self) -> None:
+                self.interrupted = True
+
+            async def reset(self) -> None:
+                self.history.clear()
+
+            async def close(self) -> None:
+                pass
+
+            async def stream_records(self):
+                if False:
+                    yield {}
+
+        class _FakeSession:
+            def __init__(self):
+                self.calls = []
+
+            async def call_tool(self, name, args):
+                self.calls.append((name, args))
+                if name == "get_state":
+                    return SimpleNamespace(
+                        isError=False,
+                        content=[SimpleNamespace(type="text", text=json.dumps({"state": "EXECUTING", "active_task_id": "tsk-1"}))],
+                    )
+                return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text='{"status":"stopped"}')])
+
+        commander = HorusCommander("http://127.0.0.1:8000/mcp", _TOKEN, CommanderSettings())
+        commander.backend = _SlowBackend()
+        commander._mcp_session = _FakeSession()
+        app = create_app(commander, token=_TOKEN)
+
+        from horus.commander.agent import CommanderEvent
+
+        # Simulate the commander message processing task running alongside ASGI
+        fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        ev = CommanderEvent(text="fly forward", response=fut, generation=commander._emergency_generation)
+        proc_task = asyncio.create_task(commander._process_message(ev))
+        commander._active_events[proc_task] = ev
+        commander._message_tasks.add(proc_task)
+
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        sent = []
+        recv_done = False
+
+        async def receive():
+            nonlocal recv_done
+            if not recv_done:
+                recv_done = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            return {"type": "http.disconnect"}
+
+        async def send(msg):
+            sent.append(msg)
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/stop",
+            "query_string": b"",
+            "root_path": "",
+            "headers": _AUTH,
+        }
+        await app(scope, receive, send)
+
+        assert sent[0]["status"] == 200
+        body = json.loads(sent[1]["body"].decode("utf-8"))
+        assert body["status"] == "stopped"
+        assert body["drone_halted"] is True
+        assert cancelled.is_set()
+        assert commander.backend.interrupted is True
+        # History preserved unlike /reset
+        assert len(commander.backend.history) == 2
+        assert ("stop_and_hover", {}) in commander._mcp_session.calls
+        assert ("cancel", {"task_id": "tsk-1"}) in commander._mcp_session.calls
+        assert any(e.get("kind") == "task_stopped" for e in app.event_hub.events_after(0))
+
+    asyncio.run(_run())

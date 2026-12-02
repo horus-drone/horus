@@ -1,5 +1,235 @@
 export type NavId = "flight" | "worlds" | "settings" | "system" | "bench";
-export type SettingsTab = "general" | "ai" | "phone";
+export type SettingsTab = "engine" | "general" | "ai" | "mcp" | "phone";
+export type ControlSystemMode = "classic" | "autonomy";
+export type EnvironmentMode = "indoor" | "outdoor";
+export type GroundingProviderName = "agent" | "moondream" | "gemini" | "local";
+export type Sam2ModelSize = "sam2.1-hiera-tiny" | "sam2.1-hiera-small" | "sam2.1-hiera-base-plus";
+export type LocalVlmMode = "managed" | "external";
+export type LocalCoordFormat = "auto" | "xyxy" | "yxyx";
+
+export interface LocalVlmModelInfo {
+  folder: string;
+  label: string;
+  model_file: string;
+  model_path: string;
+  mmproj_file: string | null;
+  mmproj_path: string | null;
+  mmproj_missing: boolean;
+  ready: boolean;
+  coord_format: "xyxy" | "yxyx";
+  size_mb: number;
+}
+
+export interface LocalVlmPresetInfo {
+  key: string;
+  label: string;
+  repo_id: string;
+  model_file: string;
+  mmproj_file: string;
+  coord_format: "xyxy" | "yxyx";
+  notes: string;
+}
+
+export interface LocalModelsResponse {
+  discovered_local_dirs: LocalVlmModelInfo[];
+  presets: LocalVlmPresetInfo[];
+  llama_server_ready: boolean;
+  llama_server: string | null;
+  remote_models: string[] | null;
+  remote_error: string | null;
+}
+
+export interface AiModelOption {
+  id: string;
+  label: string;
+}
+
+export interface AiProviderModelsResponse {
+  ok: boolean;
+  provider: string;
+  models: AiModelOption[];
+  default_model: string;
+  source: "live" | "fallback";
+  error: string | null;
+}
+
+export interface GroundingKeyStatus {
+  configured: boolean;
+  source: "autonomy_settings" | "ai_pilot" | "env" | "none";
+  masked_key: string | null;
+}
+
+export type GeminiKeyStatus = GroundingKeyStatus;
+
+export interface GroundingKeyTestResult {
+  ok: boolean;
+  provider?: GroundingProviderName;
+  latency_ms: number;
+  model: string;
+  error: string | null;
+  detail?: string;
+  error_kind:
+    | "auth"
+    | "invalid_key"
+    | "restricted_key"
+    | "model_not_found"
+    | "quota"
+    | "transient"
+    | "network"
+    | "connection_refused"
+    | "vision_unsupported"
+    | "missing_mmproj"
+    | "timeout"
+    | "other"
+    | null;
+}
+
+export type GeminiKeyTestResult = GroundingKeyTestResult;
+
+export interface SystemPromptState {
+  active_control_system: ControlSystemMode;
+  default_classic: string;
+  default_autonomy: string;
+  custom_classic: string | null;
+  custom_autonomy: string | null;
+  effective_classic: string;
+  effective_autonomy: string;
+}
+
+export interface McpClientEntry {
+  client: string;
+  active_tool: string | null;
+  last_tool: string | null;
+  calls: number;
+  age_s: number;
+}
+
+export interface McpClientsStatus {
+  external_connected: boolean;
+  external_active: boolean;
+  active_tool: string | null;
+  active_client: string | null;
+  last_tool: string | null;
+  last_seen_age_s: number | null;
+  total_external_calls: number;
+  clients: McpClientEntry[];
+}
+
+export interface AutonomyReadinessItem {
+  id: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+  fix_hint?: string;
+}
+
+export interface AutonomyStatus {
+  control_system: ControlSystemMode;
+  environment_mode: EnvironmentMode;
+  grounding_provider?: GroundingProviderName;
+  sam2_size?: Sam2ModelSize;
+  active?: boolean;
+  ready?: boolean;
+  error?: string | null;
+  vision_fps?: number;
+  depth_fps?: number;
+  loop_hz?: number;
+  vram_mb?: number;
+  vram_peak_mb?: number;
+  perception_latency_ms?: number;
+  depth_residency_mode?: string;
+  active_skill?: string | null;
+  hud_phase?: string;
+  hud_note?: string;
+  tracker_score?: number | null;
+  tracking_health?: string | null;
+  tracker_state?: string | null;
+  sam2_ram_slots?: number;
+  sam2_drm_slots?: number;
+  gimbal?: {
+    pitch_deg: number;
+    yaw_deg: number;
+  } | null;
+  locked_target?: {
+    lock_kind?: string;
+    track_id?: number | null;
+    description?: string;
+    class_name?: string;
+    distance_m?: number | null;
+    bearing_deg?: number;
+    tracking_score?: number;
+    point?: number[];
+    reason?: string;
+  } | null;
+  obstacle_distance_m?: number | null;
+  obstacle_source?: "rangefinder" | "depth_only" | "none";
+  obstacle_braking?: boolean;
+  pilot_override?: boolean;
+  moondream_key?: GroundingKeyStatus;
+  gemini_key: GroundingKeyStatus;
+  local_vlm?: {
+    mode: LocalVlmMode;
+    model_dir: string;
+    base_url: string;
+    model: string;
+    coord_format: LocalCoordFormat;
+    api_key_configured?: boolean;
+    api_key_hint?: string | null;
+    server?: {
+      running?: boolean;
+      ready?: boolean;
+      startup_error?: string | null;
+      port?: number;
+      base_url?: string;
+    };
+  };
+  grounding?: {
+    provider?: GroundingProviderName;
+    model?: string;
+    calls_skill?: number;
+    calls_mission?: number;
+    max_calls_per_skill?: number;
+    max_calls_per_mission?: number;
+    min_interval_s?: number;
+    dedupe_hits?: number;
+    last_latency_ms?: number;
+    last_decision?: Record<string, unknown> | null;
+    last_error?: string | null;
+    last_error_kind?: string | null;
+  };
+  gemini?: {
+    model?: string;
+    calls_skill?: number;
+    calls_mission?: number;
+    max_calls_per_skill?: number;
+    max_calls_per_mission?: number;
+    last_latency_ms?: number;
+    last_decision?: Record<string, unknown> | null;
+    last_error?: string | null;
+    last_error_kind?: string | null;
+  };
+  readiness?: {
+    ready: boolean;
+    models_dir: string;
+    items: AutonomyReadinessItem[];
+  };
+  limits?: {
+    max_calls_per_skill: number;
+    max_calls_per_mission: number;
+    reanchor_cooldown_s?: number;
+    verify_interval_s: number;
+  };
+  autopilot_preflight?: {
+    status: "ok" | "warn" | "unavailable";
+    fence_enable?: boolean | null;
+    fence_radius_m?: number | null;
+    fence_alt_max_m?: number | null;
+    fs_gcs_enable?: number | null;
+    detail?: string;
+    recommendations?: string[];
+  };
+  mcp_clients?: McpClientsStatus;
+}
 
 export type SpectatorPreset = "follow" | "overhead" | "orbit" | "free";
 
@@ -23,6 +253,7 @@ export interface Pose {
 export interface DroneState {
   state?: string;
   operator_lock?: boolean;
+  mcp_clients?: McpClientsStatus;
   vehicle?: {
     pose?: Pose | null;
     velocity?: {
@@ -120,6 +351,7 @@ export interface StudioStatus {
   assets: Record<string, AssetInfo>;
   assets_ready: boolean;
   ai_status: AIStatus;
+  autonomy?: AutonomyStatus;
   link_shaper: LinkShaperState;
   scenes: SceneInfo[];
 }
@@ -160,6 +392,21 @@ export interface StudioSettingsData {
   ai_max_turns?: number;
   grounder_url: string;
   grounder_backend?: string;
+  control_system?: ControlSystemMode;
+  environment_mode?: EnvironmentMode;
+  autonomy_grounding_provider?: GroundingProviderName;
+  autonomy_sam2_size?: Sam2ModelSize;
+  autonomy_local_mode?: LocalVlmMode;
+  autonomy_local_model_dir?: string;
+  autonomy_local_base_url?: string;
+  autonomy_local_model?: string;
+  autonomy_local_coord_format?: LocalCoordFormat;
+  autonomy_max_calls_per_skill?: number;
+  autonomy_max_calls_per_mission?: number;
+  autonomy_reanchor_cooldown_s?: number;
+  autonomy_verify_interval_s?: number;
+  custom_system_prompt_classic?: string | null;
+  custom_system_prompt_autonomy?: string | null;
   recent_hardware: Array<Record<string, unknown>>;
 }
 
@@ -168,6 +415,7 @@ export interface StudioSettingsView {
   secrets_configured: Record<string, boolean>;
   secrets_hints: Record<string, string | null>;
   ai_status: AIStatus;
+  autonomy?: AutonomyStatus;
 }
 
 export interface CapabilityCheck {

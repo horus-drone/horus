@@ -140,7 +140,8 @@ horus tui                         # Interactive terminal control app (--server-u
 horus mcp                         # Run the Drone board MCP server (--no-perception for flight-only)
 
 # Setup & diagnostics
-horus setup                       # Download and verify SITL and vision models (--check, --with-grounder)
+horus setup                       # Download & verify SITL, ONNX, SAM 2.1 (DAM4SAM), and Depth Anything V2 models (--check, --skip-vision-models, --sam2-size)
+horus setup --local-vlm qwen3.5-4b  # Also download Qwen/Gemma GGUF + mmproj + pinned llama.cpp (b12900)
 horus doctor                      # Check Python, MuJoCo, SITL, models, serial ports, and AI keys (--json)
 
 # Help
@@ -153,7 +154,7 @@ See the [CLI & Configuration reference](https://horus-drone.github.io/horus/refe
 ## Highlights
 
 - **Standalone 3D Test world:** Cross-platform Python/MuJoCo 3D simulation running real ArduCopter 4.7.1 SITL (`--model JSON`), 7-beam ToF proximity avoidance, stabilized 2-axis gimbal, textured SAR scenes, and an AprilTag `tag36h11` precision landing pad.
-- **HORUS Studio Control app:** Unified web dashboard with live annotated camera, interactive 3D spectator view, offline-capable Tactical 2D Map, Fault Lab (latency and AI link-cut simulator), Manual Flight Pad, and multi-provider AI setup (OpenAI, Anthropic, Gemini, OpenRouter, Ollama, Claude Code CLI, OMP). Drag to orbit and use the wheel or pinch to zoom. With the 3D view active, manual horizontal moves default to the camera's perspective.
+- **HORUS Studio Control app:** Unified web dashboard with live annotated camera, interactive 3D spectator view, offline-capable Tactical 2D Map, Fault Lab (latency and AI link-cut simulator), Manual Flight Pad, and multi-provider AI setup (OpenAI, Anthropic, Gemini, OpenRouter, Groq, Ollama, Claude Code CLI, OMP). Drag to orbit and use the wheel or pinch to zoom. With the 3D view active, manual horizontal moves default to the camera's perspective.
   Pre-Flight shows ArduPilot readiness, and manual Take Off gives ArduPilot up to 90 seconds to become ready and complete the move. The timeline shows why take-off is waiting or expired.
 - **Manual flight:** The latest take-off, move, turn, or map goto accepted by the Drone board replaces all queued and running Flight moves. Hold uses the emergency path and locks AI flight tools until released. AI pilot moves execute one at a time in FIFO order.
 - **Latency-tolerant Camera vision:** Onboard YOLOv8n + OSNet ReID set-of-mark numbered targets, CSRT ring-buffer fast-forward compensation (`point()`), scene motion/region watches, and optional open-vocabulary grounding (`horus-grounder`).
@@ -198,6 +199,7 @@ horus/
 │   ├── commander/          # AI pilot backend, ASGI/SSE server & built UI (`web/`)
 │   ├── repl/               # Terminal Control app (`horus tui`)
 │   ├── mcp_server/         # Drone board MCP HTTP server (`horus mcp`)
+│   ├── autonomy/           # Autonomous Vision Mode (GPU DAM4SAM SAM 2.1 + Depth Anything V2 + 20 Hz GUIDED flight controller + Agent Vision / Moondream / Gemini / Local llama.cpp VLM spotters)
 │   ├── executor/           # Flight moves engine (single move, watchdog, operator_lock, auto_rth)
 │   ├── flight/             # Autopilot link (MAVLink velocity setpoints & ArduPilot interface)
 │   ├── perception/         # Camera vision (YOLOv8n + OSNet ReID, Set-of-Mark, CSRT, AprilTag)
@@ -216,9 +218,80 @@ horus/
 ├── tests/                  # Pytest suite (world physics, Studio API, safety executor, MCP, CLI)
 ├── docs/                   # Course & PAF project deliverables (separate from Starlight site)
 ├── .github/workflows/      # CI (`ci.yml`), docs deploy (`docs.yml`), asset releases (`release-assets.yml`)
-├── pyproject.toml          # Package metadata, dependencies & optional extras (`[board]`, etc.)
+├── pyproject.toml          # Package metadata, dependencies & optional extras (`[board]`, `[autonomy]`, etc.)
 └── PLAN.md                 # Phased roadmap & block tracking
 ```
+
+## Flight Control Engines: Classic Agent Mode vs Autonomous Vision Mode
+
+HORUS separates **Layer 1 (The Brain)** (`AI Pilot` or external MCP agents like Claude Code, Codex, and Cursor) from **Layer 2 (The Flight Control Engine)** in **Settings -> Flight Control Engine**. Switching engines updates both the built-in AI Pilot and external MCP clients automatically.
+
+| Capability | Classic Agent Mode (Step-by-Step) | Autonomous Vision Mode (20 Hz Flight Loop) |
+| --- | --- | --- |
+| Control loop | Turn-based discrete moves (`goto`, `move`, `turn`) chosen by the AI one snapshot at a time | 20 Hz acceleration-limited `GUIDED` flight/safety loop (`AutonomyFlightController`) fed by streaming GPU `DAM4SAM` + periodic Depth V2 + 20 Hz ToF, critically damped world-frame gimbal tracking, and 360 panorama search (`look_around`, `approach_target`, `follow_target`, `orbit_target`) |
+| Local GPU vision | None required (0 GB CUDA VRAM) | Streaming CUDA `DAM4SAM` (`sam2.1-hiera-small`, RAM+DRM memory) + periodic `Depth-Anything-V2-Metric-*-Small-hf` (FP16, stride 3 default), `< 3 GB VRAM` auto-managed budget |
+| Visual spotter | Optional open-vocab grounder | Selectable: Agent Vision (`0.1` dashed / `0.2` solid 4-edge coordinate grid, default), Moondream Cloud (`moondream3.1-9B-A2B`), Gemini Robotics-ER 2 (`v1beta`), or Local Model (PC) via built-in managed `llama.cpp` (`llama-server`) or External Server |
+| Studio controls | Selectable AI Pilot model, Stop AI turn button, persistent Studio MCP gateway (`:8000`), editable System Prompts | Same persistent Studio MCP gateway + AI Pilot brain + editable System Prompts + Stop AI turn + SAM 2.1 model selector (`tiny` / `small` / `base-plus`) + live OpenCV stream HUD (`spotter \| status \| depth \| dist`) |
+| Arrival & standoff | AI inspects telemetry/frames between moves | Eroded SAM 2.1 mask metric depth, rangefinder priority, configurable `max_distance_m` & `max_travel_m` click-to-fly checkpoints, hard `>= 1.0 m` minimum standoff (`1.8 m` indoor / `2.5 m` outdoor for people), stall/obstacle guard |
+
+Targeting is **one shot**: the AI pilot (or an external MCP agent such as Claude Code connected to Studio's persistent `:8000/mcp` gateway) inspects the initial view before maneuvering, reads one normalized `[x, y]` bracketed against the `0.1` dashed / `0.2` solid 4-edge grid on `capture_snapshot`, and passes it straight to `approach_target(point=[x, y], description="...", stop_distance_m=3.0, max_distance_m=4.5)` (or adds `max_travel_m=...` for bounded click-to-fly legs with live checkpoint snapshots). HORUS seeds GPU `DAM4SAM` (`SAM 2.1`) + periodic `Depth Anything V2` (sampling metric depth strictly inside the eroded mask) while `AutonomyFlightController` closes the 20 Hz `GUIDED` safety and velocity loop, so the agent spots once and never steers frame by frame. DAM4SAM maintains a pinned frame-0 anchor alongside a 3-slot Recent Appearance Memory (RAM) and 3-slot Distractor-Resolving Memory (DRM) with explicit per-step tensor pruning to keep VRAM bounded. When a target leaves the camera view or becomes occluded, HORUS pauses immediately in hover with the gimbal frozen (`Target out of view | Waiting`) and automatically re-acquires anywhere in frame with zero VLM calls, escalating only if `HORUS_OUT_OF_VIEW_TIMEOUT_S` (`6.0 s` default) expires.
+
+### `./models/` Folder Layout & Local Setup (`Windows` & `Linux`)
+
+Store all vision weights, local VLMs, and managed `llama.cpp` binaries directly under `./models/`:
+
+```text
+models/
+├── sam2.1-hiera-small/                        # Default DAM4SAM SAM 2.1 weights (tiny / small / base-plus)
+│   ├── config.json
+│   └── model.safetensors
+├── Depth-Anything-V2-Metric-Indoor-Small-hf/
+│   ├── config.json
+│   ├── preprocessor_config.json
+│   └── model.safetensors
+├── Depth-Anything-V2-Metric-Outdoor-Small-hf/
+│   ├── config.json
+│   ├── preprocessor_config.json
+│   └── model.safetensors
+├── local_vlm/                                 # Local VLM spotters (Qwen 3.5 4B / 2B / Gemma 4 E2B)
+│   └── qwen3.5-4b/
+│       ├── Qwen3.5-4B-UD-Q4_K_XL.gguf
+│       └── mmproj-F16.gguf
+└── bin/                                       # Cross-platform llama.cpp llama-server (Windows .exe / Linux binary)
+```
+
+`horus setup` (which also runs automatically on one-line installs and on startup whenever required SITL or model files are missing) downloads SITL, ONNX, DAM4SAM SAM 2.1 (`--sam2-size`), and Indoor/Outdoor Depth Anything V2 models by default:
+
+```bash
+# Download/verify SITL, ONNX, SAM 2.1, and Depth Anything V2 models (default)
+horus setup
+
+# Optional: also install a Local VLM preset (qwen3.5-4b) GGUF + mmproj + pinned llama.cpp (b12900)
+horus setup --local-vlm qwen3.5-4b
+# Lighter presets: qwen3.5-2b | gemma-4-e2b
+```
+
+Built-in local VLM mode runs exclusively via managed `llama.cpp` (`llama-server`, pinned release `b12900` with automatic CUDA 12/13 + `cudart`, Vulkan, or CPU archive selection; `llama-server` boots asynchronously so 3D world startup never blocks). You can also select **External Server** to point at Ollama (`ollama pull qwen3.5:4b` on `http://127.0.0.1:11434/v1`) or an external OpenAI-compatible vision server.
+
+### Visual Spotter API Keys (Moondream / Gemini)
+
+1. For **Moondream Cloud**, create a key at `console.moondream.ai`, paste it in **Settings -> Flight Control Engine**, click **Save Key**, and click **Test Connection**.
+2. For **Gemini Robotics-ER 2**, open [Google AI Studio API Keys](https://aistudio.google.com/apikey), paste your key (or reuse your `AI Pilot` `GEMINI_API_KEY`), and test connection on `v1beta`.
+3. For **Local Model (PC)**, select **Built-in (`models/local_vlm/`)** (managed `llama-server` auto-starts/stops cleanly with Autonomous Vision Mode) or **External Server** (e.g., Ollama on `http://127.0.0.1:11434/v1`). Raw keys are never sent back to the frontend over HTTP.
+
+### Safety Layers and Autopilot Backstops
+
+- **Pilot RC override yield:** Leaving ArduCopter `GUIDED` mode (`LOITER`, `BRAKE`, `STABILIZE`, `RTL`, `LAND`) immediately stops velocity streaming and yields control (`pilot_override`).
+- **Dead-man watchdogs:** Stale perception frames or stale skill velocity commands (`> 500 ms`) automatically command zero-velocity hover.
+- **Mode-aware safety profiles & standoff bounds:** Minimum `1.0 m` target standoff across all targets, with person targets clamped to at least `1.8 m` (Indoor: `0.6 m/s`, `1.2 m` obstacle brake) or `2.5 m` (Outdoor: `1.5 m/s`, `2.0 m` obstacle brake). `approach_target` accepts an optional `max_distance_m` to stop safely inside `[stop_distance_m, max_distance_m]` near obstacles or terrain.
+- **Rangefinder priority:** Fresh MAVLink `OBSTACLE_DISTANCE` / forward `DISTANCE_SENSOR` telemetry overrides advisory monocular depth.
+- **Autopilot backstops (SITL / field recommended):** Keep `FENCE_ENABLE=1`, `FENCE_RADIUS=60`, `FENCE_ALT_MAX=30`, and `FS_GCS_ENABLE=1` enabled in ArduCopter.
+
+### Testing Both Modes in SITL
+
+1. Launch HORUS Studio (`horus`) and start **Built-in 3D (`indoor_sar` or `urban_plaza`)**.
+2. In **Classic Agent Mode**, ask the AI Pilot or an external MCP client to take off and inspect candidates step-by-step.
+3. Switch **Settings -> Flight Control Engine** to **Autonomous Vision Mode**, verify all Readiness Checklist items are green, then send a natural-language prompt such as *"Take off and approach the person in the red shirt, stopping 3 meters away."*
 
 ## License & Credits
 

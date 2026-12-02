@@ -49,6 +49,20 @@ def _frame_tool_content(
     from horus.perception import Frame
     from horus.perception.render import render_set_of_marks
 
+    mgr = getattr(ctx, "control_mode_manager", None)
+    if mgr is not None and mgr.control_system == "autonomy":
+        rendered = mgr.render_latest_frame(hud=not publish)
+        if rendered is not None:
+            jpeg, meta = rendered
+            if publish:
+                _publish_ai_frame_viewed(
+                    ctx, tool_name, int(meta.get("frame_id", 0)), int(meta.get("width", 0)), int(meta.get("height", 0))
+                )
+            return [
+                Image(data=jpeg, format="jpeg"),
+                TextContent(type="text", text=to_json(meta)),
+            ]
+
     if not isinstance(frame, Frame):
         raise RuntimeError("perception returned a frame in an unsupported format")
     render_limit = min(640, int(ctx.config.perception.render_width_px))
@@ -206,9 +220,29 @@ def point(
 def set_vocabulary(ctx: ToolContext, terms: list[str]) -> str:
     """Continuously detect up to sixteen free-text object terms in incoming frames.
 
-    A match becomes an ``open_vocab`` candidate named after its term, with its matched text in
-    ``attributes.grounder_span``, and raises an ``object_detected`` event.
+    In Classic Mode, matches become ``open_vocab`` candidates in ``horus/perception``.
+    In Autonomous Vision Mode, runs the active Visual Spotter once on the current frame and
+    locks ``DAM4SAM (SAM 2.1)`` onto the matched object (or clears the lock when ``terms`` is empty).
     """
+    cmm = getattr(ctx, "control_mode_manager", None)
+    if cmm is not None and cmm.control_system == "autonomy":
+        cleaned = [str(t).strip() for t in (terms or []) if str(t).strip()]
+        if not cleaned:
+            res = dict(cmm.stop_and_hover(clear_lock=True))
+            return to_json({
+                **res,
+                "mode": "autonomy",
+                "cleared": True,
+                "terms": [],
+            })
+        if cmm.skills is None:
+            raise RuntimeError("Autonomous Vision skills unavailable while starting Autonomous Vision Mode.")
+        target_desc = cleaned[0] if len(cleaned) == 1 else ", ".join(cleaned)
+        res = dict(cmm.skills.locate_and_lock(description=target_desc, scan_360=False))
+        res.pop("snapshot_jpeg", None)
+        res["mode"] = "autonomy"
+        res["terms"] = cleaned
+        return to_json(res)
     return to_json(ctx.require_perception().set_vocabulary(terms))
 
 

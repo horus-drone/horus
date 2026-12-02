@@ -113,6 +113,11 @@ class PerceptionSystem:
         )
         self._stats_lock = threading.Lock()
         self._frame_stats: deque[_FrameStats] = deque(maxlen=_STATS_WINDOW)
+        self._raw_frame_callback: Callable[[int, float, Any], None] | None = None
+
+    def set_raw_frame_callback(self, callback: Callable[[int, float, Any], None] | None) -> None:
+        """Attach or detach an external zero-lag raw-frame consumer (used by Autonomous Vision Mode)."""
+        self._raw_frame_callback = callback
 
     @staticmethod
     def _run_detector_once(detector: Any, image: Any) -> tuple[tuple[Any, ...], float, int]:
@@ -133,6 +138,12 @@ class PerceptionSystem:
 
     def process_frame(self, frame: Frame) -> FrameObservation:
         """Detect/track and buffer a camera ``Frame``."""
+        cb = self._raw_frame_callback
+        if cb is not None:
+            try:
+                cb(frame.frame_id, float(frame.timestamp), frame.image)
+            except Exception:
+                pass
         with self._lock:
             image = frame.image
             processed = Frame(

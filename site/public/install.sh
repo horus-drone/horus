@@ -35,7 +35,7 @@ export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
 uv tool update-shell >/dev/null 2>&1 || true
 
 if [ "${HORUS_SKIP_SETUP:-0}" != "1" ]; then
-  printf '==> Fetching ArduCopter SITL and vision models (horus setup)...\n'
+  printf '==> Fetching ArduCopter SITL and Autonomous Vision models (horus setup)...\n'
   horus setup
 else
   printf '==> Skipping asset download (HORUS_SKIP_SETUP=1).\n'

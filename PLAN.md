@@ -24,9 +24,22 @@ same block.
 | `#71dd` | Test world (Gazebo) | `sim/` | Gazebo + ArduCopter SITL; heavy runs on Koko |
 | `#85c8` | Test world (GTA V) | `gta/` | GTA V, the quad always flown in the game with collisions (JSON physics) |
 
+**Autonomous Vision Mode** (`horus/autonomy/`, `horus/mcp_server/autonomy.py`, `horus/mcp_server/guidance.py`)
+pairs a 20 Hz `GUIDED` flight/safety controller (`AutonomyFlightController`) with streaming GPU `DAM4SAM`
+(`SAM 2.1`) + periodic calibrated `Depth-Anything-V2-Metric-*-Small-hf` (stride 3 default, sampled inside eroded masks) +
+a one-shot `approach_target(point=[x, y], description=..., stop_distance_m=..., max_distance_m=..., max_travel_m=...)`
+contract with a hard `>= 1.0 m` minimum standoff (`1.8 m` indoor / `2.5 m` outdoor for people),
+acceleration/deceleration command shaping, EKF-validated stall guards, critically damped world-frame
+gimbal stabilization, and instant hover/zero-VLM out-of-view re-acquisition. Verified by the offline
+`tests/test_autonomy_*.py` + MCP suite and a closed-loop MuJoCo `urban_plaza` + CUDA harness; live
+companion-hardware and moving-actor qualification remains planned.
+
 ## Rules every phase keeps
 
-- The AI chooses one base move at a time; no skill chases a target or sweeps an area by itself.
+- The AI chooses one base move at a time. In Classic Agent Mode no skill chases a target or sweeps
+  an area by itself; in Autonomous Vision Mode the AI spots once and `approach_target` /
+  `follow_target` / `orbit_target` close the 20 Hz flight/safety loop on the drone board, while the model
+  keeps mission-level decisions.
 - When a pilot is configured (phase 9) it is the crew's only flight writer: one role holds the
   flight tools, and the commander asks it for each leg and verifies the flight with its own reads.
   Without a pilot the commander flies, as it does today (the no-pilot mode).

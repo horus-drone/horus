@@ -332,6 +332,25 @@ class MuJoCoQuadWorld:
             self._gimbal_pitch_deg = max(-90.0, min(45.0, float(pitch_deg)))
             self._gimbal_yaw_deg = max(-160.0, min(160.0, float(yaw_deg)))
 
+    def step_gimbal_toward(
+        self,
+        pitch_deg: float,
+        yaw_deg: float,
+        dt_s: float,
+        *,
+        max_rate_deg_s: float = 120.0,
+    ) -> tuple[float, float]:
+        """Advance gimbal angles smoothly toward target within servo slew rate."""
+        step = max(0.05, float(max_rate_deg_s) * max(1e-3, float(dt_s)))
+        target_pitch = max(-90.0, min(45.0, float(pitch_deg)))
+        target_yaw = max(-160.0, min(160.0, float(yaw_deg)))
+        with self.lock:
+            dp = target_pitch - self._gimbal_pitch_deg
+            dy = target_yaw - self._gimbal_yaw_deg
+            self._gimbal_pitch_deg += max(-step, min(step, dp))
+            self._gimbal_yaw_deg += max(-step, min(step, dy))
+            return self._gimbal_pitch_deg, self._gimbal_yaw_deg
+
     def gimbal_angles(self) -> tuple[float, float]:
         with self.lock:
             return self._gimbal_pitch_deg, self._gimbal_yaw_deg

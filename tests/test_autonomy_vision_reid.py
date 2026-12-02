@@ -1,0 +1,359 @@
+from __future__ import annotations
+
+import time
+
+import cv2
+import numpy as np
+
+from horus.autonomy.dam4sam_tracker import (
+    Dam4SamMemoryManager,
+    Dam4SamStepResult,
+    compute_multimask_divergence,
+)
+from horus.autonomy.models import check_autonomy_readiness
+from horus.autonomy.vision_engine import (
+    DepthScaleCalibrator,
+    TrackedTarget,
+    VisionEngine,
+    build_compass_panorama,
+    compute_advisory_corridor_depth,
+    compute_vfov_deg,
+    draw_coord_grid,
+    estimate_clearance_m,
+    pixel_offset_to_angles_deg,
+    render_hud_frame,
+    render_hud_jpeg,
+    sample_mask_depth,
+    wrap_angle_deg,
+)
+
+
+def _synthetic_scene(cx: int, cy: int, radius: int = 24, color=(30, 50, 220)) -> np.ndarray:
+    img = np.full((240, 320, 3), 42, dtype=np.uint8)
+    for x in range(0, 320, 32):
+        cv2.line(img, (x, 0), (x, 240), (55, 60, 65), 1)
+    for y in range(0, 240, 32):
+        cv2.line(img, (0, y), (320, y), (55, 60, 65), 1)
+    cv2.rectangle(img, (cx - radius, cy - radius), (cx + radius, cy + radius), color, -1)
+    return img
+
+
+def test_eroded_mask_depth_sampling_clearance_and_readiness() -> None:
+    h, w = 200, 200
+    depth = np.full((h, w), 12.0, dtype=np.float32)
+    # Interior of the target is at 2.4m; its 1-pixel rim bleeds background (12.0m).
+    mask = np.zeros((h, w), dtype=bool)
+    mask[50:150, 50:150] = True
+    depth[50:150, 50:150] = 2.4
+    depth[50, 50:150] = 12.0
+    depth[149, 50:150] = 12.0
+    depth[50:150, 50] = 12.0
+    depth[50:150, 149] = 12.0
+
+    sampled = sample_mask_depth(depth, mask)
+    assert sampled is not None and abs(sampled - 2.4) < 1e-4
+    assert abs((compute_advisory_corridor_depth(depth) or 0.0) - 2.4) < 1e-4
+    assert abs((estimate_clearance_m(depth) or 0.0) - 2.4) < 1e-4
+
+    readiness = check_autonomy_readiness()
+    assert readiness["ready"] is True
+    ids = {i["id"] for i in readiness["items"]}
+    assert ids == {"cuda", "sam2", "depth_indoor", "depth_outdoor"}
+
+
+def test_dam4sam_memory_manager_ram_drm_scale_growth_and_oov_isolation() -> None:
+    mgr = Dam4SamMemoryManager(ram_stride=5, max_ram_slots=3, max_drm_slots=3, area_window_size=12)
+    assert mgr.update(0, visible=True, object_score_logit=6.0, area_frac=0.05, alt_mask_divergence=0.0) == (False, False)
+
+    # Gradual scale growth (+6% per frame over 25 frames, >3x cumulative area growth):
+    # short 12-frame rolling window accepts every frame cleanly and updates RAM every 5 visible frames.
+    area = 0.05
+    ram_updates = 0
+    drm_updates = 0
+    for fidx in range(1, 26):
+        area *= 1.06
+        div = 0.42 if fidx == 7 else 0.05
+        add_ram, add_drm = mgr.update(
+            fidx,
+            visible=True,
+            object_score_logit=5.5,
+            area_frac=area,
+            alt_mask_divergence=div,
+        )
+        ram_updates += int(add_ram)
+        drm_updates += int(add_drm)
+
+    assert ram_updates == 5
+    assert len(mgr.ram_frames) == 3  # deque(maxlen=3)
+    assert drm_updates == 1
+    assert list(mgr.drm_frames) == [7]
+
+    # Out-of-view frame must NEVER pollute RAM or DRM
+    before_ram = list(mgr.ram_frames)
+    before_drm = list(mgr.drm_frames)
+    assert mgr.update(26, visible=False, object_score_logit=-3.0, area_frac=0.0, alt_mask_divergence=0.8) == (
+        False,
+        False,
+    )
+    assert mgr.update(27, visible=True, object_score_logit=-0.5, area_frac=0.02, alt_mask_divergence=0.9) == (
+        False,
+        False,
+    )
+    assert list(mgr.ram_frames) == before_ram
+    assert list(mgr.drm_frames) == before_drm
+    assert 0 in mgr.keep_frame_indices()
+
+    # Multimask divergence score calculation
+    m = np.full((3, 16, 16), -5.0, dtype=np.float32)
+    m[0, 2:10, 2:10] = 5.0
+    m[1, 6:14, 6:14] = 5.0  # distractor overlaps only partially
+    m[2, 2:10, 2:10] = 5.0
+    div = compute_multimask_divergence(m, np.array([0.92, 0.70, 0.40], dtype=np.float32))
+    assert div > 0.5
+
+
+def test_vision_engine_dam4sam_lock_out_of_view_and_auto_reacquire() -> None:
+    class _FakeDam4Sam:
+        def __init__(self) -> None:
+            self.mode = "tracking"
+            self.cx = 160
+            self.cy = 120
+            self.radius = 22
+            self.frame_idx = 0
+            self.reset_calls = 0
+
+        def init_track(self, bgr_frame: np.ndarray, *, point_norm=None, bbox_norm=None) -> Dam4SamStepResult:
+            h, w = bgr_frame.shape[:2]
+            self.frame_idx = 0
+            mask = np.zeros((h, w), dtype=bool)
+            x1 = max(0, self.cx - self.radius)
+            y1 = max(0, self.cy - self.radius)
+            x2 = min(w, self.cx + self.radius)
+            y2 = min(h, self.cy + self.radius)
+            mask[y1:y2, x1:x2] = True
+            return Dam4SamStepResult(
+                frame_idx=0,
+                visible=True,
+                state="tracking",
+                object_score_logit=12.0,
+                tracking_score=1.0,
+                mask=mask,
+                bbox_xyxy=(float(x1), float(y1), float(x2), float(y2)),
+                area_frac=float(np.count_nonzero(mask)) / float(h * w),
+                ram_slots=0,
+                drm_slots=0,
+            )
+
+        def track_frame(self, bgr_frame: np.ndarray) -> Dam4SamStepResult:
+            self.frame_idx += 1
+            h, w = bgr_frame.shape[:2]
+            if self.mode == "out_of_view":
+                return Dam4SamStepResult(
+                    frame_idx=self.frame_idx,
+                    visible=False,
+                    state="out_of_view",
+                    object_score_logit=-4.2,
+                    tracking_score=0.015,
+                    mask=None,
+                    bbox_xyxy=None,
+                    area_frac=0.0,
+                    ram_slots=1,
+                    drm_slots=1,
+                )
+            mask = np.zeros((h, w), dtype=bool)
+            x1 = max(0, self.cx - self.radius)
+            y1 = max(0, self.cy - self.radius)
+            x2 = min(w, self.cx + self.radius)
+            y2 = min(h, self.cy + self.radius)
+            mask[y1:y2, x1:x2] = True
+            return Dam4SamStepResult(
+                frame_idx=self.frame_idx,
+                visible=True,
+                state="tracking",
+                object_score_logit=9.5,
+                tracking_score=0.99,
+                mask=mask,
+                bbox_xyxy=(float(x1), float(y1), float(x2), float(y2)),
+                area_frac=float(np.count_nonzero(mask)) / float(h * w),
+                ram_slots=1,
+                drm_slots=1,
+            )
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+        def unload(self) -> None:
+            pass
+
+    fake = _FakeDam4Sam()
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: fake)
+    engine.load_models()
+
+    f1 = _synthetic_scene(160, 120)
+    snap1 = engine.process_frame_sync(1, time.monotonic(), f1)
+    assert snap1.locked_target is None
+    assert np.array_equal(snap1.bgr_frame, f1)
+
+    target = engine.lock_target("red square", point_norm=(0.5, 0.5))
+    assert target.track_id == 1
+    assert target.visible is True
+    assert target.tracker_state == "tracking"
+    assert target.health == "healthy"
+    assert target.mask is not None
+
+    # Inject depth map and confirm mask-eroded sampling
+    engine._last_depth_map = np.full((240, 320), 3.25, dtype=np.float32)
+    fake.cx, fake.cy = 200, 118
+    snap2 = engine.process_frame_sync(2, time.monotonic(), _synthetic_scene(200, 118))
+    assert snap2.locked_target is not None
+    assert snap2.locked_target.visible is True
+    assert snap2.locked_target.center_norm[0] > 0.58
+    assert snap2.locked_target.distance_m == 3.25
+
+    # Target goes out of view: keeps track_id, hides box/mask, sets tracker_state="out_of_view"
+    fake.mode = "out_of_view"
+    snap_oov = engine.process_frame_sync(3, time.monotonic(), _synthetic_scene(0, 0, radius=0))
+    assert snap_oov.locked_target is not None
+    assert snap_oov.locked_target.track_id == 1
+    assert snap_oov.locked_target.visible is False
+    assert snap_oov.locked_target.tracker_state == "out_of_view"
+    assert snap_oov.locked_target.health == "out_of_view"
+    assert snap_oov.locked_target.mask is None
+
+    # Target re-enters on the opposite side of the frame: auto-reacquires seamlessly with same track_id
+    fake.mode = "tracking"
+    fake.cx, fake.cy = 72, 140
+    snap_back = engine.process_frame_sync(4, time.monotonic(), _synthetic_scene(72, 140))
+    assert snap_back.locked_target is not None
+    assert snap_back.locked_target.track_id == 1
+    assert snap_back.locked_target.visible is True
+    assert snap_back.locked_target.tracker_state == "tracking"
+    assert snap_back.locked_target.center_norm[0] < 0.30
+
+    engine.clear_lock()
+    assert engine.locked_target() is None
+    assert fake.reset_calls == 1
+
+
+def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
+    raw = _synthetic_scene(160, 120)
+
+    # Idle & unlocked -> completely clean raw pixels (0 overlays)
+    idle_img = render_hud_frame(raw, None, phase="idle")
+    assert np.array_equal(idle_img, raw)
+
+    mask = np.zeros((240, 320), dtype=bool)
+    mask[60:168, 112:176] = True
+    target = TrackedTarget(
+        track_id=3,
+        description="person in red shirt",
+        bbox_norm=(0.35, 0.25, 0.55, 0.70),
+        bbox_xyxy=(112.0, 60.0, 176.0, 168.0),
+        center_norm=(0.45, 0.475),
+        area_frac=0.09,
+        tracking_score=0.91,
+        distance_m=4.2,
+        bearing_deg=-5.0,
+        mask=mask,
+        lock_anim_frame=2,
+    )
+    hud_jpeg = render_hud_jpeg(raw, target, phase="approaching")
+    assert hud_jpeg.startswith(b"\xff\xd8\xff")
+    hud_img = cv2.imdecode(np.frombuffer(hud_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert hud_img.shape == raw.shape
+    assert not np.array_equal(hud_img, raw)
+
+    # Out-of-view target renders status pill without drawing a fake box over raw scene
+    oov_target = TrackedTarget(
+        track_id=3,
+        description="person in red shirt",
+        bbox_norm=(0.0, 0.0, 0.0, 0.0),
+        bbox_xyxy=(0.0, 0.0, 0.0, 0.0),
+        center_norm=(0.5, 0.5),
+        area_frac=0.0,
+        tracking_score=0.02,
+        health="out_of_view",
+        tracker_state="out_of_view",
+        visible=False,
+        object_score_logit=-3.5,
+        mask=None,
+        tracking_ok=False,
+    )
+    oov_frame = render_hud_frame(raw, oov_target, phase="out_of_view")
+    assert oov_frame.shape == raw.shape
+    # Bottom status pill is drawn, while scene quadrants outside pills/crosshair have no fake bbox
+    assert not np.array_equal(oov_frame[-42:, :], raw[-42:, :])
+    assert np.array_equal(oov_frame[40:95, 200:310], raw[40:95, 200:310])
+
+    # Inner edge coordinate ruler keeps exact image dimensions and preserves input buffer
+    grid_img = draw_coord_grid(raw.copy())
+    assert grid_img.shape == raw.shape
+    assert not np.array_equal(grid_img, raw)
+
+    # 2x2 compass panorama -> 960x540 JPEG
+    views = [
+        (0.0, 0.0, _synthetic_scene(160, 120), 12.4),
+        (90.0, 90.0, _synthetic_scene(100, 120), 1.1),
+        (180.0, 180.0, _synthetic_scene(200, 120), 8.2),
+        (270.0, 270.0, _synthetic_scene(160, 80), 6.5),
+    ]
+    pano = build_compass_panorama(views)
+    assert pano.startswith(b"\xff\xd8\xff")
+    pano_img = cv2.imdecode(np.frombuffer(pano, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert pano_img.shape[:2] == (540, 960)
+
+
+def test_pinhole_angles_capture_attitude_and_depth_scale_calibrator() -> None:
+    vfov = compute_vfov_deg(101.4, 640, 480)
+    assert abs(vfov - 85.0) < 0.2
+    dx, dy = pixel_offset_to_angles_deg(0.5, -0.5, 101.4, 640, 480)
+    assert abs(dx - 50.7) < 0.2
+    assert abs(dy + 42.5) < 0.2
+    assert wrap_angle_deg(355.0 - 5.0) == -10.0
+
+    cal = DepthScaleCalibrator()
+    prior_out = cal.optical_prior("outdoor", width=640, height=480, hfov_deg=101.4)
+    prior_in = cal.optical_prior("indoor", width=640, height=480, hfov_deg=101.4)
+    assert 0.40 <= prior_out <= 0.48
+    assert prior_in == 1.0
+
+    # Simulate outdoor raw depth 2.5x larger than true rangefinder distance (2.4m -> 6.0m raw)
+    raw_map = np.full((480, 640), 6.0, dtype=np.float32)
+    s1 = cal.update_from_rangefinder(
+        "outdoor",
+        2.4,
+        raw_depth_map=raw_map,
+        g_pitch_deg=-15.0,
+        g_yaw_deg=8.0,
+        hfov_deg=101.4,
+    )
+    assert 0.35 <= s1 <= 0.45
+
+    # Motion parallax confirms 0.40x factor when advancing 2.0m along ray while raw drops 5.0m
+    s2 = cal.update_from_motion_parallax("outdoor", 2.0, 5.0, width=640, height=480, hfov_deg=101.4)
+    assert 0.35 <= s2 <= 0.45
+
+    class _MinTracker:
+        def init_track(self, bgr, **_kw):
+            return Dam4SamStepResult(0, True, "tracking", 5.0, 1.0, np.ones((10, 10), bool), (0, 0, 10, 10), 0.1, 0, 0)
+
+        def track_frame(self, bgr):
+            return Dam4SamStepResult(1, True, "tracking", 5.0, 1.0, np.ones((10, 10), bool), (0, 0, 10, 10), 0.1, 0, 0)
+
+        def reset(self):
+            pass
+
+        def unload(self):
+            pass
+
+    att_seq = [(12.5, -18.0, 4.0)]
+    eng = VisionEngine(
+        load_depth=False,
+        tracker_factory=_MinTracker,
+        attitude_provider=lambda: att_seq[0],
+    )
+    eng.load_models()
+    snap = eng.process_frame_sync(1, time.monotonic(), _synthetic_scene(160, 120))
+    assert snap.capture_heading_deg == 12.5
+    assert snap.capture_gimbal_pitch_deg == -18.0
+    assert snap.capture_gimbal_yaw_deg == 4.0

@@ -24,6 +24,12 @@ RNGFND1_MAX 4.0
 # runs its own AprilTag precision landing in GUIDED and hands touchdown to plain LAND.
 PLND_ENABLED 0
 
+# Snappier takeoff spool, vertical climb speed (4.0 m/s) & Z/XY accel in Copter 4.7 metres units.
+TKOFF_SLEW_TIME 0.5
+WP_SPD_UP 4.0
+WP_ACC_Z 3.0
+WP_ACC 3.5
+
 # Simulated battery that never runs out (decided 2026-11-02): SITL's default 3.3 Ah pack drains
 # to 0 % in a few hours of hovering. 100,000 Ah lasts thousands of hours; the percentage stays
 # near 100 and no battery failsafe is configured.

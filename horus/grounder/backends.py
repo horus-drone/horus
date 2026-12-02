@@ -26,9 +26,9 @@ _BACKEND_ALIASES = {
 }
 
 _CLOUD_PROVIDERS = (
-    ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+    ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash"),
     ("OPENAI_API_KEY", "https://api.openai.com/v1", "gpt-4.1-mini"),
-    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "google/gemini-2.5-flash"),
+    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "google/gemini-3.8-flash"),
 )
 
 
@@ -109,7 +109,7 @@ class CloudVLMGrounder:
         if self._explicit_api_key and self._explicit_base_url:
             self._api_key = self._explicit_api_key
             self._base_url = self._explicit_base_url.rstrip("/")
-            self._resolved_model = self._explicit_model or "gemini-2.5-flash"
+            self._resolved_model = self._explicit_model or "gemini-3.8-flash"
             return self._api_key, self._base_url, self._resolved_model
 
         resolved = resolve_cloud_vlm_config()

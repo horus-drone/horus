@@ -30,18 +30,28 @@ class DisplayReader:
         token: str | None = None,
         *,
         timeout_s: float = 5.0,
-        opener: Callable[[str, str], Any] = open_session,
+        opener: Callable[[str, str], Any] | None = None,
     ) -> None:
         self._url = url
         self._token = token
         self._timeout_s = timeout_s
-        self._opener = opener
+        self._opener = opener or (lambda u, t: open_session(u, t, client_name="horus-display"))
         self._session: Any = None
         self._reconnect = asyncio.Event()
         self._bound = asyncio.Event()
+        self._session_closed = asyncio.Event()
+        self._session_closed.set()
+        self._inflight: set[asyncio.Task[Any]] = set()
+        self._aborted_calls: set[asyncio.Task[Any]] = set()
         if url and token:
             self._bound.set()
         self._last_error = "drone board not connected yet"
+
+    def _abort_inflight(self) -> None:
+        for task in tuple(self._inflight):
+            if not task.done():
+                self._aborted_calls.add(task)
+                task.cancel()
 
     async def rebind(self, url: str, token: str) -> None:
         """Switch this passive display reader to a new Drone board endpoint."""
@@ -52,13 +62,18 @@ class DisplayReader:
         self._reconnect.set()
 
     async def unbind(self) -> None:
-        """Detach from the current Drone board and wait until rebound."""
+        """Detach from the current Drone board and wait cleanly until session teardown completes."""
         self._bound.clear()
         self._url = None
         self._token = None
         self._session = None
         self._last_error = "no active drone session"
+        self._abort_inflight()
         self._reconnect.set()
+        try:
+            await asyncio.wait_for(self._session_closed.wait(), timeout=3.0)
+        except asyncio.TimeoutError:
+            pass
 
     async def run(self) -> None:
         """Hold the session open, reopening it after a failure, until cancelled."""
@@ -68,6 +83,7 @@ class DisplayReader:
             if not url or not token:
                 await asyncio.sleep(0.1)
                 continue
+            self._session_closed.clear()
             try:
                 async with self._opener(url, token) as session:
                     self._reconnect.clear()
@@ -78,27 +94,40 @@ class DisplayReader:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                self._last_error = f"drone board unavailable: {_reason(exc)}"
+                if self._bound.is_set():
+                    self._last_error = f"drone board unavailable: {_reason(exc)}"
             finally:
                 self._session = None
-            await asyncio.sleep(_RECONNECT_DELAY_S)
+                self._abort_inflight()
+                self._session_closed.set()
+            if self._bound.is_set():
+                await asyncio.sleep(_RECONNECT_DELAY_S)
 
     async def _call(self, name: str, arguments: Mapping[str, Any]) -> Any:
         session = self._session
-        if session is None:
+        if session is None or not self._bound.is_set():
             raise DisplayUnavailable(self._last_error)
+        call_task = asyncio.create_task(session.call_tool(name, {**arguments, "passive": True}))
+        self._inflight.add(call_task)
         try:
-            result = await asyncio.wait_for(
-                session.call_tool(name, {**arguments, "passive": True}), self._timeout_s
-            )
+            result = await asyncio.wait_for(call_task, self._timeout_s)
+        except asyncio.CancelledError:
+            if call_task in self._aborted_calls or not self._bound.is_set():
+                raise DisplayUnavailable(self._last_error or "no active drone session") from None
+            raise
         except asyncio.TimeoutError:
             self._last_error = f"drone board did not answer {name} within {self._timeout_s:g} s"
-            self._reconnect.set()
+            if self._bound.is_set():
+                self._reconnect.set()
             raise DisplayUnavailable(self._last_error) from None
         except Exception as exc:
             self._last_error = f"drone board unavailable: {_reason(exc)}"
-            self._reconnect.set()
+            if self._bound.is_set():
+                self._reconnect.set()
             raise DisplayUnavailable(self._last_error) from exc
+        finally:
+            self._inflight.discard(call_task)
+            self._aborted_calls.discard(call_task)
         if getattr(result, "isError", False):
             # A tool-level error (e.g. no camera frames yet): the session itself is fine.
             raise DisplayUnavailable(tool_text(result) or f"{name} failed")

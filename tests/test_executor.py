@@ -985,3 +985,115 @@ def test_goto_cruises_above_the_gate_and_drops_back_to_speed_m_s_when_descending
     # Under the obstacle band the proven max speed applies again.
     assert _last_velocity(flight)[0] == pytest.approx(1.0)
     executor.close()
+
+
+def test_external_control_suspends_holding_velocity_and_resumes_cleanly():
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(), autostart=False)
+    executor._enter_hold_locked()
+    executor.set_external_control(True)
+    mark = len(flight.commands)
+    executor.tick()
+    assert flight.commands[mark:] == []
+
+    executor.set_external_control(False)
+    executor.tick()
+    assert flight.commands[-1] == ("velocity", 0.0, 0.0, 0.0)
+    executor.close()
+
+
+def test_goto_braking_curve_and_velocity_settling_and_airborne_takeoff():
+    from horus.flight import Velocity
+
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(), autostart=False)
+
+    # Already airborne take_off skips arm/MAV_CMD_NAV_TAKEOFF and flies to new altitude smoothly
+    tid = executor.submit_skill("take_off", {"altitude_m": 3.0}, ttl_s=10.0)["task_id"]
+    executor.tick()
+    assert not any(cmd[0] in ("arm", "takeoff") for cmd in flight.commands)
+    executor.tick()
+    assert _last_velocity(flight)[2] < 0.0  # climbing
+
+    # Within arrival tolerance but still moving rapidly -> holds zero velocity and waits before succeeding
+    flight._telemetry.pose = Pose(0.0, 0.0, 2.95)
+    flight._telemetry.pose_updated_monotonic = time.monotonic()
+    flight._telemetry.velocity = Velocity(0.8, 0.0, 0.0)
+    executor.tick()
+    assert executor.get_task_status(tid)["status"] == "running"
+    assert _last_velocity(flight) == (0.0, 0.0, 0.0)
+
+    # Once residual velocity settles below threshold, task completes
+    flight._telemetry.velocity = Velocity(0.05, 0.0, 0.0)
+    executor.tick()
+    assert executor.get_task_status(tid)["status"] == "succeeded"
+    executor.close()
+
+
+def test_look_forwards_smooth_slew_options():
+    gimbal = FakeGimbal(pitch_deg=0.0)
+    flight = FakeFlight()
+    executor = HorusExecutor(flight, _settings(), gimbal=gimbal, autostart=False)
+    res = executor.look(-25.0, 30.0, speed_deg_s=20.0)
+    assert res["smooth"] is True
+    assert res["speed_deg_s"] == 20.0
+    assert gimbal.points[-1] == (-25.0, 30.0)
+
+    with pytest.raises(ValueError):
+        executor.look(-25.0, 30.0, speed_deg_s=20.0, duration_s=1.0)
+    executor.close()
+
+
+def test_take_off_retries_nav_takeoff_then_climbs_guided_and_rearms_if_disarmed(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(Pose(0.0, 0.0, 0.05), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(), autostart=False)
+    tid = executor.submit_skill("take_off", {"altitude_m": 2.0}, ttl_s=30.0)["task_id"]
+
+    # Already GUIDED + armed on ground -> immediately sends NAV_TAKEOFF on first tick
+    executor.tick()
+    assert flight.commands.count(("takeoff", 2.0)) == 1
+
+    # Stuck on ground (<0.35m) after retry interval -> retries NAV_TAKEOFF once
+    clock[0] += HorusExecutor.TAKEOFF_RETRY_INTERVAL_S + 0.1
+    executor.tick()
+    assert flight.commands.count(("takeoff", 2.0)) == 2
+
+    # Still stuck after retry -> falls back to GUIDED velocity climb
+    clock[0] += HorusExecutor.TAKEOFF_RETRY_INTERVAL_S + 0.1
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    executor.tick()
+    clock[0] += 0.2
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    executor.tick()
+    assert _last_velocity(flight)[2] < 0.0
+
+    # New takeoff where vehicle disarms mid-takeoff -> re-arms instead of hanging forever
+    flight2 = FakeFlight(Pose(0.0, 0.0, 0.05), armed=True, mode="GUIDED")
+    ex2 = HorusExecutor(flight2, _settings(), autostart=False)
+    tid2 = ex2.submit_skill("take_off", {"altitude_m": 2.0}, ttl_s=30.0)["task_id"]
+    ex2.tick()
+    assert flight2.commands.count(("takeoff", 2.0)) == 1
+    flight2._telemetry.armed = False
+    ex2.tick()
+    assert flight2.commands[-1] == ("arm",)
+    assert flight2.commands.count(("arm",)) == 1
+    flight2._telemetry.armed = True
+    ex2.tick()
+    assert flight2.commands.count(("takeoff", 2.0)) == 2
+    flight2._telemetry.pose = Pose(0.0, 0.0, 2.0)
+    flight2._telemetry.pose_updated_monotonic = clock[0]
+    ex2.tick()
+    assert ex2.get_task_status(tid2)["status"] == "succeeded"
+
+    # Already GUIDED and disarmed -> immediately sends arm on first tick
+    flight3 = FakeFlight(Pose(0.0, 0.0, 0.05), armed=False, mode="GUIDED")
+    ex3 = HorusExecutor(flight3, _settings(), autostart=False)
+    ex3.submit_skill("take_off", {"altitude_m": 2.0}, ttl_s=30.0)
+    ex3.tick()
+    assert flight3.commands[-1] == ("arm",)
+
+    executor.close()
+    ex2.close()
+    ex3.close()

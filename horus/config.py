@@ -54,6 +54,9 @@ class GimbalSettings:
     yaw_limit_deg: float = 160.0
     # GIMBAL_DEVICE_ATTITUDE_STATUS rate requested from the device.
     status_rate_hz: float = 20.0
+    # Smooth slew-rate defaults for point()/look() interpolation (deg/s).
+    default_slew_rate_deg_s: float = 45.0
+    max_slew_rate_deg_s: float = 120.0
     # True for a device whose reported roll/pitch are relative to the vehicle body although its
     # flags claim horizon lock; HORUS then composes the vehicle lean back in.
     status_body_frame: bool = False
@@ -65,7 +68,14 @@ class GimbalSettings:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 255:
                 raise ValueError(f"gimbal {name} must be an integer from 1 to 255")
-        for name in ("pitch_min_deg", "pitch_max_deg", "yaw_limit_deg", "status_rate_hz"):
+        for name in (
+            "pitch_min_deg",
+            "pitch_max_deg",
+            "yaw_limit_deg",
+            "status_rate_hz",
+            "default_slew_rate_deg_s",
+            "max_slew_rate_deg_s",
+        ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"gimbal {name} must be a finite number")
@@ -75,6 +85,10 @@ class GimbalSettings:
             raise ValueError("gimbal yaw_limit_deg must be between 0 and 180")
         if self.status_rate_hz <= 0.0:
             raise ValueError("gimbal status_rate_hz must be positive")
+        if self.default_slew_rate_deg_s <= 0.0 or self.max_slew_rate_deg_s <= 0.0:
+            raise ValueError("gimbal slew rates must be positive")
+        if self.default_slew_rate_deg_s > self.max_slew_rate_deg_s:
+            raise ValueError("gimbal default_slew_rate_deg_s must not exceed max_slew_rate_deg_s")
 
 
 @dataclass(frozen=True, slots=True)

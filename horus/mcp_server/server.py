@@ -23,7 +23,8 @@ from horus.paths import default_runs_dir
 from horus.mcp_server import flight as flight_tools
 from horus.mcp_server import guidance, maps, scene, tasks
 from horus.mcp_server import perception as perception_tools
-from horus.mcp_server.context import ToolContext
+from horus.mcp_server import autonomy as autonomy_tools
+from horus.mcp_server.context import CLIENT_SCOPE_KEY, ToolContext
 from horus.mcp_server.roles import (
     MAIN_ROLE,
     ROLE_SCOPE_KEY,
@@ -32,6 +33,20 @@ from horus.mcp_server.roles import (
     role_tokens,
     roles_summary,
 )
+
+
+def _client_label_from_headers(headers: Mapping[bytes, bytes], scope: Mapping[str, Any]) -> dict[str, Any]:
+    x_client = headers.get(b"x-horus-client", b"").decode("latin-1", errors="replace").strip()
+    sid = headers.get(b"mcp-session-id", b"").decode("latin-1", errors="replace").strip()
+    if x_client:
+        return {"internal": True, "label": x_client, "session_id": sid}
+    ua = headers.get(b"user-agent", b"").decode("latin-1", errors="replace").strip()
+    short_ua = ua.split()[0].split("/")[0] if ua else ""
+    if not short_ua or short_ua.lower() in {"python-httpx", "python", "aiohttp", "mozilla", "curl"}:
+        short_ua = "external-mcp"
+    client_addr = scope.get("client")
+    fallback_id = f"{short_ua}:{client_addr[0]}" if isinstance(client_addr, (tuple, list)) and client_addr else short_ua
+    return {"internal": False, "label": short_ua, "session_id": sid or fallback_id}
 
 
 class BearerTokenASGI:
@@ -44,11 +59,13 @@ class BearerTokenASGI:
         tokens: Mapping[str, str],
         *,
         settings_handler: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+        mcp_clients: Any | None = None,
     ):
         if not tokens or not all(tokens.values()):
             raise ValueError("MCP bearer tokens must not be empty")
         self.app = app
         self._settings_handler = settings_handler
+        self._mcp_clients = mcp_clients
         self._expected = [(role, f"Bearer {token}".encode("utf-8")) for role, token in tokens.items()]
 
     @staticmethod
@@ -83,11 +100,14 @@ class BearerTokenASGI:
             return
         if (
             self._settings_handler is not None
-            and scope.get("path") == "/horus/settings"
-            and scope.get("method", "GET").upper() == "POST"
+            and scope.get("path") in {"/horus/settings", "/horus/autonomy"}
+            and scope.get("method", "GET").upper() in {"GET", "POST"}
         ):
             if role != MAIN_ROLE:
                 await self._send_json(send, 403, {"error": "forbidden"})
+                return
+            if scope.get("method", "GET").upper() == "GET":
+                await self._send_json(send, 200, self._settings_handler({"_action": "status"}))
                 return
             chunks: list[bytes] = []
             total = 0
@@ -114,7 +134,10 @@ class BearerTokenASGI:
                 return
             await self._send_json(send, 200, result)
             return
-        await self.app({**scope, ROLE_SCOPE_KEY: role}, receive, send)
+        client_info = _client_label_from_headers(headers, scope)
+        if not client_info["internal"] and self._mcp_clients is not None:
+            self._mcp_clients.note_request(client_info)
+        await self.app({**scope, ROLE_SCOPE_KEY: role, CLIENT_SCOPE_KEY: client_info}, receive, send)
 
 
 def _write_current_run_pointer(run_dir: Path) -> None:
@@ -138,10 +161,19 @@ def create_mcp(
     event_log: JsonlEventLog | None = None,
     image_publisher: Any = None,
     event_bus: EventBus | None = None,
+    control_mode_manager: Any = None,
 ) -> Any:
     """Build the pinned MCP SDK server and register the complete must-have tool set; each
     caller sees and calls only its role's tools (``horus.mcp_server.roles``)."""
-    mcp = create_role_gated_mcp("HORUS")
+    cs = (
+        getattr(control_mode_manager, "control_system", "classic")
+        if control_mode_manager is not None
+        else "classic"
+    )
+    mcp = create_role_gated_mcp(
+        "HORUS",
+        instructions=guidance.mcp_server_instructions(cs, config.executor.link_loss_rth_delay_s),
+    )
     ctx = ToolContext(
         mcp,
         config,
@@ -152,18 +184,91 @@ def create_mcp(
         event_log=event_log,
         image_publisher=image_publisher,
         event_bus=event_bus or EventBus(),
+        control_mode_manager=control_mode_manager,
     )
     # A call refused for its role reaches no tool, but the event log records it.
     mcp.on_refused = ctx.log_refused_call
     mcp._tool_ctx = ctx
-    for module in (guidance, flight_tools, perception_tools, scene, tasks, maps):
+    for module in (guidance, flight_tools, perception_tools, scene, tasks, maps, autonomy_tools):
         module.register(mcp, ctx)
     return mcp
 
 
 def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Apply runtime executor and perception settings to the running Drone board."""
+    """Apply runtime executor, perception, and Autonomous Vision settings to the running Drone board."""
+    action = payload.get("_action")
+    mgr = getattr(ctx, "control_mode_manager", None)
+    if action == "status":
+        status_payload = mgr.status() if mgr is not None else {"control_system": "classic"}
+        if ctx is not None and hasattr(ctx, "mcp_clients"):
+            status_payload = {**status_payload, "mcp_clients": ctx.mcp_clients.status()}
+        return status_payload
+    if action == "stop_and_hover":
+        return mgr.stop_and_hover() if mgr is not None else {"status": "stopped"}
+
     applied: list[str] = []
+
+    autonomy_patch = payload.get("autonomy") if "autonomy" in payload else payload.get("robotics")
+    if isinstance(autonomy_patch, Mapping) and mgr is not None:
+        if "environment_mode" in autonomy_patch and autonomy_patch["environment_mode"]:
+            mgr.set_environment_mode(str(autonomy_patch["environment_mode"]))
+            applied.append("autonomy.environment_mode")
+        if any(
+            k in autonomy_patch
+            for k in (
+                "local_mode",
+                "local_model_dir",
+                "local_base_url",
+                "local_model",
+                "local_coord_format",
+                "local_api_key",
+            )
+        ):
+            mgr.configure_local_vlm(
+                local_mode=autonomy_patch.get("local_mode"),
+                local_model_dir=autonomy_patch.get("local_model_dir"),
+                local_base_url=autonomy_patch.get("local_base_url"),
+                local_model=autonomy_patch.get("local_model"),
+                local_coord_format=autonomy_patch.get("local_coord_format"),
+                local_api_key=autonomy_patch.get("local_api_key"),
+            )
+            applied.append("autonomy.local_vlm")
+        if "grounding_provider" in autonomy_patch and autonomy_patch["grounding_provider"]:
+            mgr.set_grounding_provider(str(autonomy_patch["grounding_provider"]))
+            applied.append("autonomy.grounding_provider")
+        if "sam2_size" in autonomy_patch and autonomy_patch["sam2_size"]:
+            mgr.set_sam2_size(str(autonomy_patch["sam2_size"]))
+            applied.append("autonomy.sam2_size")
+        if "control_system" in autonomy_patch and autonomy_patch["control_system"]:
+            sw_res = mgr.switch_mode(str(autonomy_patch["control_system"]))
+            if not sw_res.get("ok"):
+                raise ValueError(sw_res.get("error") or "Failed to switch control_system")
+            applied.append("autonomy.control_system")
+        if autonomy_patch.get("reload_api_key"):
+            mgr.reload_api_key(autonomy_patch.get("api_key"))
+            applied.append("autonomy.api_key")
+        if any(
+            k in autonomy_patch
+            for k in ("max_calls_per_skill", "max_calls_per_mission", "verify_interval_s", "reanchor_cooldown_s")
+        ):
+            mgr.update_limits(
+                max_calls_per_skill=autonomy_patch.get("max_calls_per_skill"),
+                max_calls_per_mission=autonomy_patch.get("max_calls_per_mission"),
+                verify_interval_s=autonomy_patch.get("verify_interval_s"),
+                reanchor_cooldown_s=autonomy_patch.get("reanchor_cooldown_s"),
+            )
+            applied.append("autonomy.limits")
+
+    prompt_patch = payload.get("system_prompts")
+    if isinstance(prompt_patch, Mapping):
+        if "classic" in prompt_patch:
+            val = prompt_patch.get("classic")
+            ctx.custom_system_prompt_classic = str(val).strip() if isinstance(val, str) and val.strip() else None
+            applied.append("system_prompts.classic")
+        if "autonomy" in prompt_patch or "robotics" in prompt_patch:
+            val = prompt_patch.get("autonomy") if "autonomy" in prompt_patch else prompt_patch.get("robotics")
+            ctx.custom_system_prompt_autonomy = str(val).strip() if isinstance(val, str) and val.strip() else None
+            applied.append("system_prompts.autonomy")
 
     ex_patch = payload.get("executor")
     if isinstance(ex_patch, Mapping) and ctx.executor is not None:
@@ -212,7 +317,11 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
                 applied.append("perception.yolo_enabled")
         applied.extend(f"perception.{k}" for k in cfg_updates)
 
-    return {"ok": True, "applied": applied}
+    return {
+        "ok": True,
+        "applied": applied,
+        "autonomy": mgr.status() if mgr is not None else None,
+    }
 
 
 def create_application(mcp: Any, token: str | None = None) -> Any:
@@ -237,7 +346,8 @@ def create_application(mcp: Any, token: str | None = None) -> Any:
     app = mcp.streamable_http_app()
     ctx = getattr(mcp, "_tool_ctx", None)
     handler = (lambda payload: _apply_live_settings(ctx, payload)) if ctx is not None else None
-    return BearerTokenASGI(app, tokens, settings_handler=handler)
+    mcp_clients = ctx.mcp_clients if ctx is not None and hasattr(ctx, "mcp_clients") else None
+    return BearerTokenASGI(app, tokens, settings_handler=handler, mcp_clients=mcp_clients)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -251,6 +361,10 @@ def main(argv: list[str] | None = None) -> None:
     from horus.gimbal import MavlinkGimbal
     from horus.mcp_server.gz_image import LIVE_IMAGE_TOPIC, GazeboImagePublisher
 
+    from dotenv import load_dotenv
+
+    load_dotenv(override=False)
+
     parser = argparse.ArgumentParser(description="Run the authenticated HORUS MCP server.")
     parser.add_argument(
         "--no-perception",
@@ -261,12 +375,15 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     config = load_config()
     token = os.environ.get(config.server.auth_token_env)
+    from horus.autonomy.key_manager import resolve_gemini_key
+
+    resolved_gemini = resolve_gemini_key().api_key
     configure_logging(
         level=args.log_level,
         fmt=args.log_format,
         log_file=args.log_file,
         component="mcp",
-        extra_secrets=[token],
+        extra_secrets=[token, resolved_gemini],
     )
     install_unhandled_exception_hooks("horus.mcp_server")
     logging.getLogger(__name__).info(
@@ -348,6 +465,15 @@ def main(argv: list[str] | None = None) -> None:
 
         image_publisher = GazeboImagePublisher() if gazebo_images else None
         executor = HorusExecutor(flight, config.executor, perception, event_bus=event_bus, gimbal=gimbal)
+        from horus.autonomy.control_mode_manager import ControlModeManager
+
+        control_mode_manager = ControlModeManager(
+            flight,
+            executor=executor,
+            perception=perception,
+            event_bus=event_bus,
+            hfov_deg=config.executor.camera_horizontal_fov_deg,
+        )
         mcp = create_mcp(
             config,
             executor,
@@ -357,7 +483,17 @@ def main(argv: list[str] | None = None) -> None:
             event_log=event_log,
             image_publisher=image_publisher,
             event_bus=event_bus,
+            control_mode_manager=control_mode_manager,
         )
+        raw_pc = os.environ.get("HORUS_CUSTOM_PROMPT_CLASSIC", "").strip()
+        raw_pr = (
+            os.environ.get("HORUS_CUSTOM_PROMPT_AUTONOMY")
+            or os.environ.get("HORUS_CUSTOM_PROMPT_ROBOTICS")
+            or ""
+        ).strip()
+        if hasattr(mcp, "_tool_ctx"):
+            mcp._tool_ctx.custom_system_prompt_classic = raw_pc or None
+            mcp._tool_ctx.custom_system_prompt_autonomy = raw_pr or None
         app = create_application(mcp, token)
         uvicorn.run(
             app,
@@ -368,6 +504,8 @@ def main(argv: list[str] | None = None) -> None:
             access_log=False,
         )
     finally:
+        if "control_mode_manager" in locals() and control_mode_manager is not None:
+            control_mode_manager.close()
         if live_publisher is not None:
             live_publisher.close()
         if image_publisher is not None:

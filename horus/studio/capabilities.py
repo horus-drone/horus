@@ -333,7 +333,14 @@ def check_capabilities(
     codex_bin = shutil.which("codex")
     any_key = any(
         ai_view["secrets_configured"].get(k)
-        for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY", "CUSTOM_API_KEY")
+        for k in (
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GROQ_API_KEY",
+            "CUSTOM_API_KEY",
+        )
     )
     ai_configured = bool(ai_view["ai_status"]["configured"])
     agent_checks = [

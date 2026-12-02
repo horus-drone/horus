@@ -1,0 +1,2381 @@
+"""Autonomous grounded 20 Hz Autonomous Vision skills (Agent Vision / Spotter + DAM4SAM SAM 2.1 + Depth Anything V2)."""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import threading
+import time
+from typing import Any, Callable, Literal, Mapping, Sequence
+
+import cv2
+import numpy as np
+
+from horus.autonomy.flight_controller import (
+    AutonomyFlightController,
+    clamp_person_standoff,
+    resolve_forward_rangefinder_m,
+    resolve_obstacle_distance,
+    resolve_target_distance_bounds,
+)
+from horus.autonomy.grounding_service import (
+    GroundingProvider,
+    LocateTargetResult,
+    VerifyTargetResult,
+)
+from horus.autonomy.vision_engine import (
+    TrackedTarget,
+    VisionEngine,
+    VisionSnapshot,
+    build_compass_panorama,
+    pixel_offset_to_angles_deg,
+    project_image_point_3d,
+    render_depth_measurements_jpeg,
+    render_target_snapshot_jpeg,
+    sample_bbox_depth,
+    sample_point_depth,
+    wrap_angle_deg,
+)
+
+logger = logging.getLogger(__name__)
+
+COORD_GUIDE_TEXT = (
+    "Normalized [0.0..1.0] (X left-to-right across top/bottom rulers, Y top-to-bottom along left/right "
+    "rulers; solid lines at 0.2/0.4/0.6/0.8, dashed lines at 0.1/0.3/0.5/0.7/0.9). Bracket the center of "
+    "the target's solid body between its two nearest vertical X lines and two nearest horizontal Y lines, "
+    "interpolate [x, y], and pass point=[x, y] or bbox=[x1, y1, x2, y2] to approach_target()/"
+    "follow_target()/orbit_target() (or measure_distance() to measure Depth Anything V2 distances without "
+    "moving, or lock_target() to hold a lock without flying)."
+)
+
+# Default timeout before an out-of-view DAM4SAM track escalates to VLM re-anchor or target_lost.
+OUT_OF_VIEW_TIMEOUT_S = 6.0
+
+
+def _normalize_agent_coords(
+    point: Sequence[float] | None,
+    bbox: Sequence[float] | None,
+    frame_shape: tuple[int, ...],
+    coord_space: str = "auto",
+) -> tuple[tuple[float, float] | None, tuple[float, float, float, float] | None]:
+    """Validate and normalize agent-supplied `point=[x, y]` and/or `bbox=[x1, y1, x2, y2]` into `[0, 1]`."""
+    h, w = max(1, int(frame_shape[0])), max(1, int(frame_shape[1]))
+    space = str(coord_space or "auto").strip().lower()
+    if space not in {"auto", "norm", "0_1000", "pixels"}:
+        raise ValueError(f"coord_space must be 'auto', 'norm', '0_1000', or 'pixels', got {coord_space!r}")
+
+    p_vals: tuple[float, float] | None = None
+    b_vals: tuple[float, float, float, float] | None = None
+    all_vals: list[float] = []
+
+    if point is not None:
+        if len(point) != 2:
+            raise ValueError(f"point must have 2 coordinates [x, y], got {len(point)}")
+        px, py = float(point[0]), float(point[1])
+        if not (math.isfinite(px) and math.isfinite(py)):
+            raise ValueError("point coordinates must be finite numbers")
+        p_vals = (px, py)
+        all_vals.extend((px, py))
+
+    if bbox is not None:
+        if len(bbox) != 4:
+            raise ValueError(f"bbox must have 4 coordinates [x1, y1, x2, y2], got {len(bbox)}")
+        bx1, by1, bx2, by2 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+        if not all(math.isfinite(v) for v in (bx1, by1, bx2, by2)):
+            raise ValueError("bbox coordinates must be finite numbers")
+        b_vals = (bx1, by1, bx2, by2)
+        all_vals.extend((bx1, by1, bx2, by2))
+
+    if not all_vals:
+        return None, None
+
+    if space == "auto":
+        max_v = max(abs(v) for v in all_vals)
+        if max_v <= 1.05:
+            space = "norm"
+        else:
+            x_candidates = ([p_vals[0]] if p_vals is not None else []) + ([b_vals[0], b_vals[2]] if b_vals is not None else [])
+            y_candidates = ([p_vals[1]] if p_vals is not None else []) + ([b_vals[1], b_vals[3]] if b_vals is not None else [])
+            max_x = max(x_candidates) if x_candidates else 0.0
+            max_y = max(y_candidates) if y_candidates else 0.0
+            if max_v <= 1000.0 and (max_x > float(w) or max_y > float(h)):
+                space = "0_1000"
+            else:
+                space = "pixels"
+
+    def _scale_xy(xv: float, yv: float) -> tuple[float, float]:
+        if space == "norm":
+            return max(0.0, min(1.0, xv)), max(0.0, min(1.0, yv))
+        if space == "0_1000":
+            return max(0.0, min(1.0, xv / 1000.0)), max(0.0, min(1.0, yv / 1000.0))
+        return max(0.0, min(1.0, xv / float(w))), max(0.0, min(1.0, yv / float(h)))
+
+    norm_pt = _scale_xy(p_vals[0], p_vals[1]) if p_vals is not None else None
+    norm_box: tuple[float, float, float, float] | None = None
+    if b_vals is not None:
+        nx1, ny1 = _scale_xy(b_vals[0], b_vals[1])
+        nx2, ny2 = _scale_xy(b_vals[2], b_vals[3])
+        if nx1 > nx2:
+            nx1, nx2 = nx2, nx1
+        if ny1 > ny2:
+            ny1, ny2 = ny2, ny1
+        if (nx2 - nx1) < 0.02:
+            cx = 0.5 * (nx1 + nx2)
+            nx1 = max(0.0, min(0.98, cx - 0.01))
+            nx2 = min(1.0, nx1 + 0.02)
+        if (ny2 - ny1) < 0.02:
+            cy = 0.5 * (ny1 + ny2)
+            ny1 = max(0.0, min(0.98, cy - 0.01))
+            ny2 = min(1.0, ny1 + 0.02)
+        norm_box = (nx1, ny1, nx2, ny2)
+
+    return norm_pt, norm_box
+
+
+def _crop_candidate_jpeg(bgr: np.ndarray, bbox_xyxy: Sequence[float], pad_frac: float = 0.15) -> bytes:
+    h, w = bgr.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in bbox_xyxy)
+    bw, bh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+    px1 = max(0, int(round(x1 - bw * pad_frac)))
+    py1 = max(0, int(round(y1 - bh * pad_frac)))
+    px2 = min(w, int(round(x2 + bw * pad_frac)))
+    py2 = min(h, int(round(y2 + bh * pad_frac)))
+    crop = bgr[py1:py2, px1:px2]
+    if crop.size == 0:
+        crop = bgr
+    ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return buf.tobytes() if ok else b""
+
+
+def _raw_jpeg(bgr: np.ndarray) -> bytes:
+    ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    return buf.tobytes() if ok else b""
+
+
+def _result(
+    status: str,
+    message: str,
+    *,
+    lock: dict[str, Any] | None = None,
+    snapshot_jpeg: bytes | None = None,
+    cloud_calls: int = 0,
+    error_kind: str | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "status": status,
+        "message": message,
+        "lock": lock,
+        "cloud_calls": int(cloud_calls),
+        "gemini_calls": int(cloud_calls),
+    }
+    if error_kind:
+        out["error_kind"] = error_kind
+    if snapshot_jpeg is not None:
+        out["snapshot_jpeg"] = snapshot_jpeg
+    if extra:
+        out.update(extra)
+    return out
+
+
+class AutonomySkills:
+    """Single-active-skill autonomous execution layer for Autonomous Vision Mode."""
+
+    def __init__(
+        self,
+        vision: VisionEngine,
+        grounding: GroundingProvider,
+        controller: AutonomyFlightController,
+        *,
+        executor: Any | None = None,
+        gimbal: Any | None = None,
+        hfov_deg: float = 101.4,
+        event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
+        verify_interval_s: float | None = None,
+        reanchor_cooldown_s: float | None = None,
+        out_of_view_timeout_s: float | None = None,
+    ) -> None:
+        self.vision = vision
+        self.grounding = grounding
+        self.controller = controller
+        self.executor = executor
+        self.gimbal = gimbal if gimbal is not None else (getattr(executor, "gimbal", None) if executor is not None else None)
+        self._hfov_deg = float(hfov_deg)
+        self._event_callback = event_callback
+        self._verify_interval_s = (
+            float(verify_interval_s)
+            if verify_interval_s is not None
+            else float(os.environ.get("HORUS_VERIFY_INTERVAL_S", "10.0"))
+        )
+        self._reanchor_cooldown_s = (
+            float(reanchor_cooldown_s)
+            if reanchor_cooldown_s is not None
+            else float(os.environ.get("HORUS_REANCHOR_COOLDOWN_S", "6.0"))
+        )
+        self._out_of_view_timeout_s = max(
+            0.5,
+            float(
+                out_of_view_timeout_s
+                if out_of_view_timeout_s is not None
+                else os.environ.get("HORUS_OUT_OF_VIEW_TIMEOUT_S", str(OUT_OF_VIEW_TIMEOUT_S))
+            ),
+        )
+        self._skill_lock = threading.Lock()
+        self._active_cancel: threading.Event | None = None
+        self._active_thread_id: int | None = None
+        self._active_skill_name: str | None = None
+        self._active_description: str | None = None
+        self._lock_info: dict[str, Any] | None = None
+        self._gimbal_last_cmd: tuple[float, float] | None = None
+        self._state_lock = threading.RLock()
+
+    def _use_agent_coord_grid(self) -> bool:
+        return str(getattr(self.grounding, "provider_name", "") or "").strip().lower() == "agent"
+
+    def set_verify_interval(self, interval_s: float) -> None:
+        with self._state_lock:
+            self._verify_interval_s = max(0.0, float(interval_s))
+
+    def set_reanchor_cooldown(self, cooldown_s: float) -> None:
+        with self._state_lock:
+            self._reanchor_cooldown_s = max(1.0, float(cooldown_s))
+
+    def active_skill(self) -> str | None:
+        with self._state_lock:
+            return self._active_skill_name
+
+    def lock_info(self) -> dict[str, Any] | None:
+        with self._state_lock:
+            cur = self.vision.locked_target()
+            if cur is not None and self._lock_info is not None:
+                info = dict(self._lock_info)
+                info.update({
+                    "track_id": cur.track_id,
+                    "tracker_state": cur.tracker_state,
+                    "bbox_norm": [round(float(v), 4) for v in cur.bbox_norm],
+                    "center_norm": [round(float(cur.center_norm[0]), 4), round(float(cur.center_norm[1]), 4)],
+                    "distance_m": None if cur.distance_m is None else round(cur.distance_m, 2),
+                    "bearing_deg": round(cur.bearing_deg, 1),
+                    "tracking_score": round(cur.tracking_score, 3),
+                    "health": cur.health,
+                })
+                return info
+            return dict(self._lock_info) if self._lock_info else None
+
+    def notify_reid_switch(self) -> None:
+        """Kept for event-hook compatibility."""
+        return None
+
+    def _emit(self, kind: str, summary: str, data: dict[str, Any] | None = None) -> None:
+        if self._event_callback is None:
+            return
+        try:
+            self._event_callback(kind, summary, dict(data or {}))
+        except Exception:
+            pass
+
+    def _begin_skill(
+        self,
+        skill_name: str,
+        environment: Literal["indoor", "outdoor"] | None,
+    ) -> threading.Event:
+        """Cancel any active skill cleanly and acquire exclusive skill token."""
+        with self._skill_lock:
+            prev_cancel = self._active_cancel
+            if prev_cancel is not None:
+                prev_cancel.set()
+            self.controller.stop_and_hover()
+
+            deadline = time.monotonic() + 1.5
+            while self._active_thread_id is not None and time.monotonic() < deadline:
+                time.sleep(0.02)
+
+            if environment is not None:
+                self.vision.set_environment_mode(environment)
+                self.controller.set_environment_mode(environment)
+
+            cancel = threading.Event()
+            self._active_cancel = cancel
+            self._active_thread_id = threading.get_ident()
+            with self._state_lock:
+                self._active_skill_name = skill_name
+                self._gimbal_last_cmd = None
+            if hasattr(self.grounding, "begin_skill"):
+                self.grounding.begin_skill()
+            else:
+                self.grounding.reset_skill_budget()
+            self._emit("skill_started", f"Started {skill_name}", {"skill": skill_name})
+            return cancel
+
+    def _end_skill(self, cancel: threading.Event, skill_name: str, status: str) -> None:
+        self.controller.stop_and_hover()
+        with self._state_lock:
+            if self._active_skill_name == skill_name:
+                self._active_skill_name = None
+        if self._active_cancel is cancel:
+            self._active_thread_id = None
+        self._emit("skill_finished", f"Finished {skill_name}: {status}", {"skill": skill_name, "status": status})
+
+    def stop_and_hover(self, *, clear_lock: bool = False) -> dict[str, Any]:
+        """Cancel any active skill immediately and command zero velocity hover."""
+        cancel = self._active_cancel
+        if cancel is not None:
+            cancel.set()
+        self.controller.stop_and_hover()
+        with self._state_lock:
+            self._active_skill_name = None
+            self._gimbal_last_cmd = None
+            if clear_lock:
+                self._lock_info = None
+                self._active_description = None
+        if clear_lock:
+            self.vision.clear_lock()
+            self.vision.set_hud_state("idle")
+        else:
+            locked = self.vision.locked_target()
+            if locked is not None:
+                self.vision.set_hud_state("locked", locked.description)
+            else:
+                self.vision.set_hud_state("idle")
+        return _result("stopped", "Active skill cancelled; hovering in place.")
+
+    def clear_target_lock(self) -> dict[str, Any]:
+        """Explicitly drop the current DAM4SAM (SAM 2.1) target lock and return HUD to idle."""
+        with self._state_lock:
+            self._lock_info = None
+            self._active_description = None
+        self.vision.clear_lock()
+        self.vision.set_hud_state("idle")
+        self._emit("target_lock_cleared", "Visual target lock cleared.", {})
+        return _result("cleared", "Target lock cleared.")
+
+    def _current_heading_deg(self) -> float:
+        telem = self.controller.flight.telemetry()
+        pose = getattr(telem, "pose", None)
+        if pose is None:
+            return 0.0
+        yaw = getattr(pose, "yaw_deg", None)
+        return float(yaw) % 360.0 if yaw is not None else 0.0
+
+    def _current_gimbal_angles(self) -> tuple[float, float] | None:
+        if self.gimbal is None:
+            return None
+        try:
+            att = self.gimbal.attitude()
+        except Exception:
+            return None
+        if att is None:
+            return None
+        return float(att.pitch_deg), float(att.yaw_deg)
+
+    def _gimbal_limits(self) -> tuple[float, float, float]:
+        """(pitch_min, pitch_max, yaw_limit) of the mounted gimbal, in degrees."""
+        settings = getattr(self.gimbal, "settings", None)
+        return (
+            float(getattr(settings, "pitch_min_deg", -90.0)),
+            float(getattr(settings, "pitch_max_deg", 45.0)),
+            float(getattr(settings, "yaw_limit_deg", 160.0)),
+        )
+
+    def _point_gimbal_smooth(
+        self,
+        pitch_deg: float,
+        yaw_deg: float,
+        *,
+        speed_deg_s: float = 55.0,
+        min_delta_deg: float = 0.4,
+        immediate: bool = False,
+    ) -> tuple[float, float] | None:
+        """Command gimbal to clamped `(pitch_deg, yaw_deg)` if available and unlocked."""
+        if self.gimbal is None:
+            return None
+        try:
+            if self.gimbal.attitude() is None:
+                return None
+        except Exception:
+            return None
+        if self.executor is not None and hasattr(self.executor, "get_state"):
+            try:
+                st = self.executor.get_state()
+                pl = st.get("precision_landing") if isinstance(st, Mapping) else None
+                if (
+                    st.get("pilot_override")
+                    or st.get("operator_lock")
+                    or (isinstance(pl, Mapping) and pl.get("camera_lock"))
+                ):
+                    return None
+            except Exception:
+                pass
+        p_min, p_max, y_lim = self._gimbal_limits()
+        pitch = max(p_min, min(p_max, float(pitch_deg)))
+        yaw = max(-y_lim, min(y_lim, float(yaw_deg)))
+
+        last = self._gimbal_last_cmd
+        if (
+            min_delta_deg > 0.0
+            and last is not None
+            and abs(pitch - last[0]) < min_delta_deg
+            and abs(yaw - last[1]) < min_delta_deg
+        ):
+            return last
+
+        self._gimbal_last_cmd = (pitch, yaw)
+        if self.executor is not None and hasattr(self.executor, "_look_pitch_deg"):
+            try:
+                with self.executor._lock:
+                    self.executor._look_pitch_deg = pitch
+                    self.executor._look_yaw_deg = yaw
+            except Exception:
+                pass
+        try:
+            if immediate:
+                self.gimbal.point(pitch, yaw, immediate=True)
+            else:
+                self.gimbal.point(pitch, yaw, speed_deg_s=speed_deg_s)
+        except TypeError:
+            try:
+                self.gimbal.point(pitch, yaw, speed_deg_s=speed_deg_s)
+            except TypeError:
+                try:
+                    self.gimbal.point(pitch, yaw)
+                except Exception:
+                    return None
+            except Exception:
+                return None
+        except Exception:
+            return None
+        return (pitch, yaw)
+
+    def _hold_gimbal_current(self) -> None:
+        """Cancel any pending gimbal slew by holding the current measured attitude."""
+        is_slewing = getattr(self.gimbal, "is_slewing", None) if self.gimbal is not None else None
+        if not callable(is_slewing):
+            return
+        try:
+            if not is_slewing():
+                return
+        except Exception:
+            return
+        cur = self._current_gimbal_angles()
+        if cur is not None:
+            self._gimbal_last_cmd = None
+            self._point_gimbal_smooth(cur[0], cur[1], immediate=True, min_delta_deg=0.0)
+
+    def _prepare_airborne_flight(self, cancel: threading.Event) -> dict[str, Any] | None:
+        """Wait for any running executor `take_off` task and verify vehicle is ready to fly."""
+        if self.executor is not None and hasattr(self.executor, "get_state"):
+            deadline = time.monotonic() + 35.0
+            while not cancel.is_set() and time.monotonic() < deadline:
+                try:
+                    st = self.executor.get_state()
+                except Exception:
+                    break
+                if st.get("active_skill") != "take_off":
+                    break
+                cancel.wait(timeout=0.1)
+            if cancel.is_set():
+                return _result("stopped", "Skill cancelled while waiting for takeoff.")
+
+        telem = self.controller.flight.telemetry()
+        pose = getattr(telem, "pose", None)
+        up_m = float(getattr(pose, "up_m", 0.0)) if pose is not None else 0.0
+        if not getattr(telem, "armed", False) and (pose is None or up_m < 0.25):
+            return _result(
+                "not_airborne",
+                "Vehicle is disarmed on the ground. Call take_off and wait_for_task until airborne first.",
+                error_kind="not_airborne",
+            )
+        return None
+
+    def _wait_snapshot(self, cancel: threading.Event, timeout_s: float = 1.5) -> VisionSnapshot | None:
+        deadline = time.monotonic() + timeout_s
+        while not cancel.is_set():
+            snap = self.vision.latest_snapshot()
+            if snap is not None and (time.monotonic() - snap.timestamp) <= 1.0:
+                return snap
+            if time.monotonic() >= deadline:
+                return self.vision.latest_snapshot()
+            cancel.wait(timeout=0.03)
+        return None
+
+    def _apply_env_and_standoff(
+        self,
+        distance_m: float,
+        description: str | None,
+        base_classes: Sequence[str] | None,
+    ) -> tuple[float, bool]:
+        env = self.controller.environment_mode
+        return clamp_person_standoff(
+            distance_m,
+            environment=env,
+            description=description,
+            base_classes=base_classes,
+            locked_class_name=None,
+        )
+
+    def _apply_env_and_bounds(
+        self,
+        distance_m: float,
+        max_distance_m: float | None,
+        description: str | None,
+        base_classes: Sequence[str] | None,
+    ) -> tuple[float, float, bool]:
+        env = self.controller.environment_mode
+        return resolve_target_distance_bounds(
+            distance_m,
+            max_distance_m=max_distance_m,
+            environment=env,
+            description=description,
+            base_classes=base_classes,
+        )
+
+    def _yaw_step(self, cancel: threading.Event, step_deg: float) -> str | None:
+        """Rotate smoothly by `step_deg` degrees; return `pilot_override`/`stopped` on interruption."""
+        yaw_rate = min(self.controller.profile.max_yaw_rate_deg_s, 30.0)
+        signed_rate = yaw_rate if step_deg >= 0 else -yaw_rate
+        duration_s = abs(float(step_deg)) / max(5.0, yaw_rate)
+        self.controller.begin_streaming(require_perception=False)
+        t_end = time.monotonic() + duration_s
+        while time.monotonic() < t_end and not cancel.is_set():
+            if self.controller.pilot_override_triggered:
+                return "pilot_override"
+            self.controller.set_command(0.0, 0.0, 0.0, signed_rate)
+            cancel.wait(timeout=0.04)
+        self.controller.stop_and_hover()
+        if cancel.is_set():
+            return "stopped"
+        cancel.wait(timeout=0.12)
+        return None
+
+    def _summarize_compass_views(
+        self,
+        raw_views: Sequence[tuple[float, float, np.ndarray, float | None]],
+    ) -> tuple[bytes | None, list[dict[str, Any]], float | None]:
+        """Downsample to up to 4 evenly spaced views, render 2x2 panorama JPEG, and find best open heading."""
+        if not raw_views:
+            return None, [], None
+        if len(raw_views) > 4:
+            idxs = [0, len(raw_views) // 4, len(raw_views) // 2, (3 * len(raw_views)) // 4]
+            chosen = [raw_views[i] for i in idxs]
+        else:
+            chosen = list(raw_views)
+
+        panorama = build_compass_panorama(chosen)
+        summary: list[dict[str, Any]] = []
+        best_heading: float | None = None
+        best_clear = -1.0
+        for hdg, rel, _, clr in chosen:
+            summary.append({
+                "heading_deg": round(hdg, 1),
+                "relative_deg": round(rel, 1),
+                "clearance_m": None if clr is None else round(clr, 2),
+            })
+            if clr is not None and clr > best_clear:
+                best_clear = clr
+                best_heading = round(hdg, 1)
+        return panorama, summary, best_heading
+
+    def look_around(
+        self,
+        num_views: int = 4,
+        pitch_deg: float = -15.0,
+        environment: Literal["indoor", "outdoor"] | None = None,
+    ) -> dict[str, Any]:
+        """Capture an annotated 2x2 compass panorama (0 cloud spotter calls) with Depth Anything V2 clearances."""
+        cancel = self._begin_skill("look_around", environment)
+        try:
+            not_ready = self._prepare_airborne_flight(cancel)
+            if not_ready is not None:
+                return not_ready
+
+            n = max(1, min(4, int(num_views)))
+            self.vision.set_hud_state("scanning", f"{n}-view look around")
+            self._point_gimbal_smooth(float(pitch_deg), 0.0, speed_deg_s=60.0)
+
+            views: list[tuple[float, float, np.ndarray, float | None]] = []
+            start_hdg = self._current_heading_deg()
+            step_deg = 360.0 / float(n)
+
+            for i in range(n):
+                if cancel.is_set():
+                    return _result("stopped", "look_around cancelled.")
+                if self.controller.pilot_override_triggered:
+                    return _result("pilot_override", "Pilot override active; yielded control.")
+                snap = self._wait_snapshot(cancel, timeout_s=1.2)
+                if snap is None:
+                    return _result("error", "No camera frames available from VisionEngine.")
+                hdg = self._current_heading_deg()
+                rel = round(i * step_deg, 1)
+                if hdg == start_hdg and i > 0:
+                    hdg = (start_hdg + rel) % 360.0
+                views.append((hdg, rel, snap.bgr_frame.copy(), snap.clearance_m))
+                if i + 1 < n:
+                    err = self._yaw_step(cancel, step_deg)
+                    if err == "pilot_override":
+                        return _result("pilot_override", "Pilot override active; yielded control.")
+                    if err == "stopped":
+                        return _result("stopped", "look_around cancelled.")
+
+            # Rotate final step back near original heading when n == 4 (complete 360 sweep)
+            if n > 1:
+                self._yaw_step(cancel, step_deg)
+
+            panorama, view_summary, best_heading = self._summarize_compass_views(views)
+            self._emit(
+                "look_around_complete",
+                f"Captured {len(views)}-view compass panorama (best open heading: {best_heading})",
+                {"views": view_summary, "best_open_heading_deg": best_heading},
+            )
+            return _result(
+                "success",
+                f"Captured {len(views)}-view 360 compass panorama (0 cloud calls). Best open heading: {best_heading} deg.",
+                snapshot_jpeg=panorama,
+                cloud_calls=0,
+                extra={
+                    "views": view_summary,
+                    "best_open_heading_deg": best_heading,
+                },
+            )
+        finally:
+            self.vision.set_hud_state("idle")
+            self._end_skill(cancel, "look_around", "done")
+
+    def _lock_from_locate_result(
+        self,
+        res: LocateTargetResult,
+        raw_bgr: np.ndarray,
+        description: str,
+        *,
+        hud_phase: str = "locked",
+        init_frame_bgr: np.ndarray | None = None,
+        coord_grid: bool = False,
+        aim_gimbal: bool = True,
+    ) -> tuple[TrackedTarget, dict[str, Any], bytes]:
+        if res.bbox_norm is None and res.point_norm is None:
+            raise ValueError("LocateTargetResult has neither bbox_norm nor point_norm")
+        lock_kwargs: dict[str, Any] = {
+            "point_norm": res.point_norm,
+            "bbox_norm": res.bbox_norm,
+            "bgr_frame": raw_bgr,
+        }
+        if init_frame_bgr is not None:
+            lock_kwargs["init_frame_bgr"] = init_frame_bgr
+        target = self.vision.lock_target(description, **lock_kwargs)
+        self.vision.set_hud_state(hud_phase)
+        cur_g = self._current_gimbal_angles() if aim_gimbal else None
+        if cur_g is not None and target.visible:
+            h, w = raw_bgr.shape[:2]
+            dx_deg, dy_deg = pixel_offset_to_angles_deg(
+                target.center_norm[0] - 0.5,
+                target.center_norm[1] - 0.5,
+                self._hfov_deg,
+                w,
+                h,
+            )
+            p_min, p_max, y_lim = self._gimbal_limits()
+            self._point_gimbal_smooth(
+                max(p_min, min(p_max, cur_g[0] - dy_deg)),
+                max(-y_lim, min(y_lim, cur_g[1] + dx_deg)),
+                speed_deg_s=55.0,
+                min_delta_deg=0.5,
+            )
+        lock = {
+            "lock_kind": "track",
+            "track_id": target.track_id,
+            "description": description,
+            "provider": res.provider,
+            "tracker_state": target.tracker_state,
+            "bbox_norm": [round(float(v), 4) for v in target.bbox_norm],
+            "point_norm": [round(float(v), 4) for v in res.point_norm] if res.point_norm else None,
+            "distance_m": None if target.distance_m is None else round(target.distance_m, 2),
+            "bearing_deg": round(target.bearing_deg, 1),
+            "tracking_score": round(target.tracking_score, 3),
+            "confidence": round(res.confidence, 3),
+            "used_point_fallback": res.used_point_fallback,
+            "reason": res.reason,
+            "identity_unverified": False,
+        }
+        with self._state_lock:
+            self._lock_info = lock
+            self._active_description = description
+        snap_jpeg = render_target_snapshot_jpeg(raw_bgr, target, phase=hud_phase, coord_grid=coord_grid)
+        return target, lock, snap_jpeg
+
+    def _seed_agent_lock(
+        self,
+        snap: VisionSnapshot,
+        *,
+        point: Sequence[float] | None,
+        bbox: Sequence[float] | None,
+        description: str,
+        box_size: float | None = None,
+        coord_space: str = "auto",
+        frame_id: int | None = None,
+        init_frame_bgr: np.ndarray | None = None,
+        hud_phase: str = "locked",
+        coord_grid: bool = True,
+        aim_gimbal: bool = True,
+    ) -> tuple[TrackedTarget, dict[str, Any], bytes]:
+        desc = str(description or "target").strip() or "target"
+        init_frame_bgr = None
+        if frame_id is not None and int(frame_id) != int(snap.frame_id) and hasattr(self.vision, "get_frame_by_id"):
+            found = self.vision.get_frame_by_id(int(frame_id))
+            if found is not None:
+                init_frame_bgr, _hist_depth = found
+
+        coord_frame = init_frame_bgr if init_frame_bgr is not None else snap.bgr_frame
+        norm_pt, norm_box = _normalize_agent_coords(point, bbox, coord_frame.shape, coord_space=coord_space)
+        if norm_box is None and norm_pt is not None and box_size is not None and math.isfinite(float(box_size)):
+            half = max(0.04, min(0.80, float(box_size))) * 0.5
+            x1 = max(0.0, min(0.96, norm_pt[0] - half))
+            y1 = max(0.0, min(0.96, norm_pt[1] - half))
+            norm_box = (x1, y1, max(x1 + 0.03, min(1.0, norm_pt[0] + half)), max(y1 + 0.03, min(1.0, norm_pt[1] + half)))
+
+        if norm_pt is None and norm_box is not None:
+            norm_pt = (0.5 * (norm_box[0] + norm_box[2]), 0.5 * (norm_box[1] + norm_box[3]))
+
+        res = LocateTargetResult(
+            found=True,
+            bbox_norm=norm_box,
+            point_norm=norm_pt,
+            confidence=1.0,
+            reason=f"Agent coordinate lock for {desc}",
+            provider="agent",
+            used_point_fallback=(norm_box is None),
+        )
+        return self._lock_from_locate_result(
+            res,
+            snap.bgr_frame,
+            desc,
+            hud_phase=hud_phase,
+            init_frame_bgr=init_frame_bgr,
+            coord_grid=coord_grid and self._use_agent_coord_grid(),
+            aim_gimbal=aim_gimbal,
+        )
+
+    def lock_target(
+        self,
+        point: Sequence[float] | None = None,
+        bbox: Sequence[float] | None = None,
+        description: str = "target",
+        box_size: float | None = None,
+        coord_space: str = "auto",
+        frame_id: int | None = None,
+        environment: Literal["indoor", "outdoor"] | None = None,
+    ) -> dict[str, Any]:
+        """Directly seed DAM4SAM (SAM 2.1) + Depth Anything V2 from agent-supplied `[x, y]` or `[x1, y1, x2, y2]`."""
+        cancel = self._begin_skill("lock_target", environment)
+        locked_ok = False
+        try:
+            if point is None and bbox is None:
+                return _result(
+                    "error",
+                    "Provide `point=[x, y]` or `bbox=[x1, y1, x2, y2]` in normalized [0.0..1.0] coordinates.",
+                )
+            snap = self._wait_snapshot(cancel, timeout_s=1.2)
+            if snap is None:
+                return _result("error", "No camera frames available from VisionEngine.")
+            h, w = snap.bgr_frame.shape[:2]
+            desc = str(description or "target").strip() or "target"
+            try:
+                target, lock, confirm_jpeg = self._seed_agent_lock(
+                    snap,
+                    point=point,
+                    bbox=bbox,
+                    description=desc,
+                    box_size=box_size,
+                    coord_space=coord_space,
+                    frame_id=frame_id,
+                    hud_phase="locked",
+                    coord_grid=True,
+                )
+            except ValueError as exc:
+                return _result("error", str(exc))
+
+            locked_ok = True
+            self._emit(
+                "target_locked",
+                f"Agent locked #{target.track_id} ({desc})",
+                lock,
+            )
+            dist_txt = f"{target.distance_m:.2f}m" if target.distance_m is not None else "unknown depth"
+            telem = self.controller.flight.telemetry()
+            pose = getattr(telem, "pose", None)
+            up_m = float(getattr(pose, "up_m", 0.0)) if pose is not None else 0.0
+            airborne = bool(getattr(telem, "armed", False) or (pose is not None and up_m >= 0.35))
+            msg = (
+                f"Locked `{desc}` (#{target.track_id}) at {dist_txt}, bearing {target.bearing_deg:+.1f} deg. "
+                + (
+                    "Call `approach_target()`, `follow_target()`, or `orbit_target()`."
+                    if airborne
+                    else "Vehicle is still disarmed on the ground; call `take_off()` and `wait_for_task()` before calling `approach_target()`."
+                )
+            )
+            return _result(
+                "success",
+                msg,
+                lock=lock,
+                snapshot_jpeg=confirm_jpeg,
+                cloud_calls=0,
+                extra={
+                    "airborne": airborne,
+                    "image_size": [w, h],
+                    "frame_id": snap.frame_id,
+                    "coord_guide": COORD_GUIDE_TEXT,
+                },
+            )
+        finally:
+            if not locked_ok:
+                self.vision.set_hud_state("idle")
+            self._end_skill(cancel, "lock_target", "done")
+
+    def locate_and_lock(
+        self,
+        description: str,
+        base_classes: Sequence[str] | None = None,
+        scan_360: bool = True,
+        environment: Literal["indoor", "outdoor"] | None = None,
+    ) -> dict[str, Any]:
+        """Locate `description` via Visual Spotter on raw frames and lock DAM4SAM (SAM 2.1)."""
+        cancel = self._begin_skill("locate_and_lock", environment)
+        calls = 0
+        locked_ok = False
+        try:
+            if getattr(self.grounding, "provider_name", "") == "agent":
+                snap = self._wait_snapshot(cancel, timeout_s=1.2)
+                if snap is None:
+                    return _result("error", "No camera frames available from VisionEngine.")
+                h, w = snap.bgr_frame.shape[:2]
+                return _result(
+                    "needs_agent_point",
+                    (
+                        "Direct Agent Vision mode is active (no external Visual Spotter). "
+                        f"Inspect the attached coordinate-grid frame for {description!r}, read one "
+                        f"`point=[x, y]`, and call `approach_target(point=[x, y], "
+                        f"description={description!r}, stop_distance_m=...)` to fly to it in one call "
+                        f"(or `lock_target(...)` with frame_id={snap.frame_id} to hold a lock without "
+                        "flying). If it is not in view, call `look_around()` / `yaw_and_scan()`."
+                    ),
+                    snapshot_jpeg=render_target_snapshot_jpeg(
+                        snap.bgr_frame, snap.locked_target, phase="idle", coord_grid=True
+                    ),
+                    cloud_calls=0,
+                    extra={
+                        "image_size": [w, h],
+                        "frame_id": snap.frame_id,
+                        "coord_guide": COORD_GUIDE_TEXT,
+                    },
+                )
+
+            if not self.grounding.is_available():
+                self._emit(
+                    "grounding_unavailable",
+                    "Visual Spotter API key missing; cannot run locate_and_lock",
+                    {"error_kind": "auth"},
+                )
+                return _result(
+                    "grounding_unavailable",
+                    "Visual Spotter API key is not configured. Add a Moondream or Gemini key in Settings -> Flight Control Engine.",
+                    error_kind="auth",
+                )
+
+            if scan_360:
+                not_ready = self._prepare_airborne_flight(cancel)
+                if not_ready is not None:
+                    return not_ready
+                cur_g = self._current_gimbal_angles()
+                if cur_g is not None and abs(cur_g[1]) > 2.0:
+                    self._point_gimbal_smooth(cur_g[0], 0.0, speed_deg_s=60.0)
+
+            sector_steps = 6 if scan_360 else 1
+            step_yaw_deg = 60.0
+            views: list[tuple[float, float, np.ndarray, float | None]] = []
+            start_hdg = self._current_heading_deg()
+
+            for step in range(sector_steps):
+                if cancel.is_set():
+                    return _result("stopped", "locate_and_lock cancelled.", cloud_calls=calls)
+                if self.controller.pilot_override_triggered:
+                    return _result("pilot_override", "Pilot override active; yielded control.", cloud_calls=calls)
+
+                snap = self._wait_snapshot(cancel, timeout_s=1.2)
+                if snap is None:
+                    return _result("error", "No camera frames available from VisionEngine.", cloud_calls=calls)
+
+                rel = step * step_yaw_deg
+                hdg = self._current_heading_deg()
+                if step > 0 and hdg == start_hdg:
+                    hdg = (start_hdg + rel) % 360.0
+                views.append((hdg, rel, snap.bgr_frame.copy(), snap.clearance_m))
+
+                # Skip calling the cloud spotter if facing a close blank wall outdoors
+                if (
+                    scan_360
+                    and step > 0
+                    and self.controller.environment_mode == "outdoor"
+                    and snap.clearance_m is not None
+                    and snap.clearance_m < 1.5
+                ):
+                    self._emit(
+                        "wall_skip",
+                        f"Skipped cloud spotter on close wall (clearance {snap.clearance_m:.2f}m)",
+                        {"step": step, "clearance_m": snap.clearance_m},
+                    )
+                else:
+                    self.vision.set_hud_state("spotting" if step == 0 else "scanning", f"sector {step + 1}/{sector_steps}")
+                    raw_jpeg = _raw_jpeg(snap.bgr_frame)
+                    res = self.grounding.locate_target(raw_jpeg, description)
+                    if not res.cached:
+                        calls += 1
+
+                    if res.error_kind is not None:
+                        self.controller.stop_and_hover()
+                        self._emit("grounding_unavailable", res.error_message or res.reason, {"error_kind": res.error_kind})
+                        return _result(
+                            "grounding_unavailable",
+                            res.error_message or res.reason,
+                            snapshot_jpeg=raw_jpeg,
+                            cloud_calls=calls,
+                            error_kind=res.error_kind,
+                        )
+
+                    if res.found and res.bbox_norm is not None:
+                        self.controller.stop_and_hover()
+                        target, lock, confirm_jpeg = self._lock_from_locate_result(
+                            res, snap.bgr_frame, description, hud_phase="locked"
+                        )
+                        locked_ok = True
+                        self._emit(
+                            "target_locked",
+                            f"Locked #{target.track_id} ({description}): {res.reason}",
+                            lock,
+                        )
+                        return _result(
+                            "success",
+                            f"Locked `{description}` (#{target.track_id}). {res.reason}",
+                            lock=lock,
+                            snapshot_jpeg=confirm_jpeg,
+                            cloud_calls=calls,
+                        )
+
+                if step + 1 < sector_steps:
+                    self.vision.set_hud_state("scanning", f"rotating {(step + 1) * int(step_yaw_deg)} deg")
+                    err = self._yaw_step(cancel, step_yaw_deg)
+                    if err == "pilot_override":
+                        return _result("pilot_override", "Pilot override active; yielded control.", cloud_calls=calls)
+                    if err == "stopped":
+                        return _result("stopped", "locate_and_lock cancelled.", cloud_calls=calls)
+
+            self.controller.stop_and_hover()
+            panorama, view_summary, best_heading = self._summarize_compass_views(views)
+            self._emit("target_lost", f"No match found for: {description}", {"best_open_heading_deg": best_heading})
+            return _result(
+                "not_found",
+                (
+                    f"Target matching {description!r} not visible across {sector_steps} sector(s). "
+                    f"Best open heading: {best_heading} deg. Review the 2x2 compass panorama and use "
+                    "move/goto/turn/look to explore further."
+                ),
+                snapshot_jpeg=panorama,
+                cloud_calls=calls,
+                extra={
+                    "views": view_summary,
+                    "best_open_heading_deg": best_heading,
+                },
+            )
+        finally:
+            if not locked_ok:
+                self.vision.set_hud_state("idle")
+            self._end_skill(cancel, "locate_and_lock", "done")
+
+    def _run_pid_loop(
+        self,
+        *,
+        skill_name: str,
+        cancel: threading.Event,
+        description: str | None,
+        target_distance_m: float,
+        duration_s: float,
+        mode: Literal["approach", "follow", "orbit"],
+        orbit_direction: Literal["cw", "ccw"] = "cw",
+        base_classes: Sequence[str] | None = None,
+        initial_standoff_clamped: bool = False,
+        max_distance_m: float | None = None,
+        max_travel_m: float | None = None,
+    ) -> dict[str, Any]:
+        calls = 0
+        now0 = time.monotonic()
+        last_verify_ts = now0
+        last_cloud_call_ts = now0
+        arrived_since: float | None = None
+        blocked_since: float | None = None
+        unblocked_since: float | None = None
+        stall_window_start: float | None = None
+        stall_start_dist: float | None = None
+        stall_start_pose: tuple[float, float] | None = None
+        travel_start_ne: tuple[float, float] | None = None
+        last_traveled_m: float | None = None
+        last_dist_m: float | None = None
+        last_horiz_dist_m: float | None = None
+        eff_max_travel_m = (
+            float(max_travel_m)
+            if max_travel_m is not None
+            and not isinstance(max_travel_m, bool)
+            and math.isfinite(float(max_travel_m))
+            and float(max_travel_m) > 0.0
+            else None
+        )
+        oov_since: float | None = None
+        reanchor_tried = False
+        use_grid = self._use_agent_coord_grid()
+
+        last_vision_frame_id: int | None = None
+        est_world_yaw: float | None = None
+        est_nose_yaw: float | None = None
+        est_pitch: float | None = None
+        cur_hdg_f: float | None = None
+        cmd_world_yaw: float | None = None
+        vel_world_yaw = 0.0
+        cmd_g_p: float | None = None
+        cmd_g_y: float | None = None
+        vel_g_p = 0.0
+        vel_g_y = 0.0
+        prev_gimbal_ts: float | None = None
+        parallax_anchor: tuple[float, float, float, float] | None = None
+
+        err_x_f: float | None = None
+        err_y_f: float | None = None
+        dist_f: float | None = None
+        prev_bearing: float | None = None
+        prev_bearing_ts: float | None = None
+        d_bearing_f = 0.0
+        int_bearing = 0.0
+        started_ts = now0
+        active_phase = {"approach": "approaching", "follow": "following", "orbit": "orbiting"}[mode]
+
+        self.vision.set_hud_state(active_phase)
+        self.controller.begin_streaming(require_perception=True)
+        init_snap = self.vision.latest_snapshot()
+        if init_snap is not None:
+            self.controller.update_perception(time.monotonic(), init_snap.advisory_obstacle_m)
+
+        try:
+          while not cancel.is_set():
+            now = time.monotonic()
+            if self.controller.pilot_override_triggered:
+                self.vision.set_hud_state("override")
+                return _result("pilot_override", "Pilot RC override detected; yielded control.", cloud_calls=calls)
+
+            snap = self.vision.latest_snapshot()
+            target = (
+                snap.locked_target
+                if (snap is not None and snap.locked_target is not None)
+                else self.vision.locked_target()
+            )
+
+            if (now - started_ts) >= duration_s:
+                if mode == "approach":
+                    self.controller.stop_and_hover()
+                jpeg = (
+                    render_target_snapshot_jpeg(
+                        snap.bgr_frame,
+                        target,
+                        phase="arrived" if mode in {"follow", "orbit"} else active_phase,
+                        coord_grid=(use_grid and mode == "approach"),
+                    )
+                    if snap is not None
+                    else None
+                )
+                if mode in {"follow", "orbit"}:
+                    return _result(
+                        "success",
+                        f"Completed {mode} duration ({duration_s:.0f}s).",
+                        lock=self.lock_info(),
+                        snapshot_jpeg=jpeg,
+                        cloud_calls=calls,
+                    )
+                timeout_extra: dict[str, Any] = {
+                    "traveled_m": None if last_traveled_m is None else round(last_traveled_m, 2),
+                    "distance_m": None if last_dist_m is None else round(last_dist_m, 2),
+                    "horizontal_distance_m": (
+                        None if last_horiz_dist_m is None else round(last_horiz_dist_m, 2)
+                    ),
+                }
+                if snap is not None:
+                    h_to, w_to = snap.bgr_frame.shape[:2]
+                    timeout_extra["image_size"] = [w_to, h_to]
+                    timeout_extra["frame_id"] = snap.frame_id
+                    if use_grid:
+                        timeout_extra["coord_guide"] = COORD_GUIDE_TEXT
+                return _result(
+                    "timeout",
+                    f"{skill_name} timed out after {duration_s:.0f}s.",
+                    lock=self.lock_info(),
+                    snapshot_jpeg=jpeg,
+                    cloud_calls=calls,
+                    extra=timeout_extra,
+                )
+
+            if snap is None:
+                cancel.wait(timeout=0.05)
+                continue
+
+            if target is None:
+                self.controller.stop_and_hover()
+                self.vision.set_hud_state("idle")
+                return _result(
+                    "target_lost",
+                    "No active DAM4SAM lock; run locate_and_lock or lock_target first.",
+                    snapshot_jpeg=_raw_jpeg(snap.bgr_frame),
+                    cloud_calls=calls,
+                )
+
+            with self._state_lock:
+                interval_s = self._verify_interval_s
+                cooldown_s = self._reanchor_cooldown_s
+
+            # 1. DAM4SAM out-of-view gate: hold hover + freeze gimbal and let SAM 2.1 memory
+            # re-acquire automatically if the target returns anywhere in frame (0 VLM calls).
+            # Escalate only after _out_of_view_timeout_s.
+            is_oov = (
+                getattr(target, "tracker_state", "tracking") == "out_of_view"
+                or not getattr(target, "visible", True)
+                or getattr(target, "health", "healthy") == "out_of_view"
+            )
+            if is_oov:
+                if oov_since is None:
+                    oov_since = float(getattr(target, "out_of_view_since", None) or now)
+                    reanchor_tried = False
+                    prev_bearing = None
+                    prev_bearing_ts = None
+                    d_bearing_f = 0.0
+                    int_bearing = 0.0
+                    err_x_f = None
+                    err_y_f = None
+                    dist_f = None
+                    est_world_yaw = None
+                    est_nose_yaw = None
+                    est_pitch = None
+                    cmd_g_p = None
+                    cmd_g_y = None
+                    vel_g_p = 0.0
+                    vel_g_y = 0.0
+                    prev_gimbal_ts = None
+                    parallax_anchor = None
+                    stall_start_pose = None
+                    last_vision_frame_id = None
+                    self._hold_gimbal_current()
+                    self.vision.set_hud_state("out_of_view", "Waiting")
+                    self._emit(
+                        "target_out_of_view",
+                        f"DAM4SAM target `{target.description}` out of view; holding while waiting",
+                        {
+                            "object_score_logit": round(
+                                float(getattr(target, "object_score_logit", 0.0)), 3
+                            )
+                        },
+                    )
+                self.controller.set_command(
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    perception_ts=snap.timestamp,
+                    advisory_depth_m=snap.advisory_obstacle_m,
+                )
+                desc_lbl = description or target.description
+                elapsed_oov = max(0.0, now - oov_since)
+                if elapsed_oov >= self._out_of_view_timeout_s:
+                    if desc_lbl and self.grounding.is_available() and not reanchor_tried:
+                        reanchor_tried = True
+                        re_res = self.grounding.locate_target(_raw_jpeg(snap.bgr_frame), desc_lbl)
+                        last_cloud_call_ts = time.monotonic()
+                        last_verify_ts = last_cloud_call_ts
+                        if not re_res.cached:
+                            calls += 1
+                        if re_res.error_kind is not None:
+                            self._emit(
+                                "grounding_unavailable",
+                                re_res.error_message or re_res.reason,
+                                {"error_kind": re_res.error_kind},
+                            )
+                            return _result(
+                                "grounding_unavailable",
+                                re_res.error_message or re_res.reason,
+                                snapshot_jpeg=render_target_snapshot_jpeg(
+                                    snap.bgr_frame, target, phase="out_of_view"
+                                ),
+                                cloud_calls=calls,
+                                error_kind=re_res.error_kind,
+                            )
+                        if re_res.found and (
+                            re_res.bbox_norm is not None or re_res.point_norm is not None
+                        ):
+                            target, _, _ = self._lock_from_locate_result(
+                                re_res, snap.bgr_frame, desc_lbl, hud_phase=active_phase
+                            )
+                            oov_since = None
+                            reanchor_tried = False
+                            stall_window_start = None
+                            self._emit(
+                                "reanchor_success",
+                                f"Re-anchored `{desc_lbl}` (#{target.track_id})",
+                                self.lock_info(),
+                            )
+                            cancel.wait(timeout=0.05)
+                            continue
+
+                    self.controller.stop_and_hover()
+                    self.vision.clear_lock()
+                    self.vision.set_hud_state("idle")
+                    h_f, w_f = snap.bgr_frame.shape[:2]
+                    self._emit(
+                        "target_lost",
+                        f"DAM4SAM target `{desc_lbl}` remained out of view",
+                        {},
+                    )
+                    lost_msg = (
+                        f"DAM4SAM target `{desc_lbl}` remained out of view for "
+                        f"{self._out_of_view_timeout_s:g} s. The vehicle is holding."
+                    )
+                    lost_extra: dict[str, Any] = {
+                        "image_size": [w_f, h_f],
+                        "frame_id": snap.frame_id,
+                    }
+                    if use_grid:
+                        lost_msg += (
+                            f" Inspect the attached coordinate-grid frame (frame {snap.frame_id}) and, "
+                            "if the target is still there, pass its `point=[x, y]` to `approach_target(...)` again."
+                        )
+                        lost_extra["coord_guide"] = COORD_GUIDE_TEXT
+                    return _result(
+                        "target_lost",
+                        lost_msg,
+                        snapshot_jpeg=render_target_snapshot_jpeg(
+                            snap.bgr_frame, None, phase="idle", coord_grid=use_grid
+                        ),
+                        cloud_calls=calls,
+                        extra=lost_extra,
+                    )
+                cancel.wait(timeout=0.05)
+                continue
+
+            if oov_since is not None:
+                oov_since = None
+                reanchor_tried = False
+                self.vision.set_hud_state(active_phase)
+                self._emit(
+                    "target_reacquired",
+                    f"DAM4SAM re-acquired `{target.description}` (#{target.track_id})",
+                    self.lock_info(),
+                )
+
+            # 2. Periodic accuracy verify during active motion
+            if (
+                interval_s > 0.0
+                and (now - last_verify_ts) >= interval_s
+                and (now - last_cloud_call_ts) >= cooldown_s
+                and description
+                and self.grounding.is_available()
+            ):
+                crop = _crop_candidate_jpeg(snap.bgr_frame, target.bbox_xyxy, pad_frac=0.25)
+                vres: VerifyTargetResult = self.grounding.verify_target(
+                    crop,
+                    description,
+                    full_frame_jpeg_bytes=_raw_jpeg(snap.bgr_frame),
+                    bbox_norm=target.bbox_norm,
+                )
+                last_verify_ts = time.monotonic()
+                last_cloud_call_ts = last_verify_ts
+                if not vres.cached:
+                    calls += 1
+                if vres.error_kind is not None:
+                    self.controller.stop_and_hover()
+                    self._emit("grounding_unavailable", vres.error_message or vres.reason, {"error_kind": vres.error_kind})
+                    return _result(
+                        "grounding_unavailable",
+                        vres.error_message or vres.reason,
+                        snapshot_jpeg=render_target_snapshot_jpeg(snap.bgr_frame, target, phase=active_phase),
+                        cloud_calls=calls,
+                        error_kind=vres.error_kind,
+                    )
+                if vres.match is False:
+                    self.controller.stop_and_hover()
+                    self.vision.set_hud_state("reanchoring", "verify mismatch")
+                    re_res = self.grounding.locate_target(_raw_jpeg(snap.bgr_frame), description)
+                    last_cloud_call_ts = time.monotonic()
+                    last_verify_ts = last_cloud_call_ts
+                    if not re_res.cached:
+                        calls += 1
+                    if re_res.found and (re_res.bbox_norm is not None or re_res.point_norm is not None):
+                        target, _, _ = self._lock_from_locate_result(
+                            re_res, snap.bgr_frame, description, hud_phase=active_phase
+                        )
+                        stall_window_start = None
+                        self.controller.begin_streaming(require_perception=True)
+                    else:
+                        self.vision.clear_lock()
+                        self.vision.set_hud_state("idle")
+                        return _result(
+                            "target_lost",
+                            f"Mid-flight verification rejected track for `{description}` and re-anchoring found no matching target.",
+                            snapshot_jpeg=_raw_jpeg(snap.bgr_frame),
+                            cloud_calls=calls,
+                        )
+
+            effective_stop_m, effective_max_m, clamped = self._apply_env_and_bounds(
+                target_distance_m, max_distance_m, description or target.description, base_classes
+            )
+            effective_min_m = max(1.0, effective_stop_m - 0.35)
+
+            # Dual-loop visual servoing: world-frame target ray estimator (gated to new frames)
+            # + critically-damped zero-shake gimbal follower + rangefinder target fusion.
+            raw_err_x = target.center_norm[0] - 0.5
+            raw_err_y = target.center_norm[1] - 0.5
+            h_px, w_px = snap.bgr_frame.shape[:2]
+            telem = self.controller.flight.telemetry()
+            cur_hdg_raw = getattr(telem, "heading_deg", None)
+            cur_hdg = (
+                float(cur_hdg_raw)
+                if isinstance(cur_hdg_raw, (int, float)) and not isinstance(cur_hdg_raw, bool)
+                else None
+            )
+            if cur_hdg is not None:
+                if cur_hdg_f is None:
+                    cur_hdg_f = cur_hdg
+                else:
+                    hdg_step = wrap_angle_deg(cur_hdg - cur_hdg_f)
+                    if abs(hdg_step) > 0.5:
+                        alpha_h = 0.65 if abs(hdg_step) > 2.0 else 0.30
+                        cur_hdg_f = wrap_angle_deg(cur_hdg_f + alpha_h * hdg_step)
+            cur_g = self._current_gimbal_angles()
+
+            on_new_frame = snap.frame_id != last_vision_frame_id
+            if on_new_frame:
+                last_vision_frame_id = snap.frame_id
+                err_x_f = raw_err_x if err_x_f is None else (0.45 * raw_err_x + 0.55 * err_x_f)
+                err_y_f = raw_err_y if err_y_f is None else (0.45 * raw_err_y + 0.55 * err_y_f)
+
+                dx_deg, dy_deg = pixel_offset_to_angles_deg(
+                    raw_err_x, raw_err_y, self._hfov_deg, w_px, h_px
+                )
+                eff_dx = 0.0 if abs(dx_deg) < 2.0 else dx_deg
+                eff_dy = 0.0 if abs(dy_deg) < 2.0 else dy_deg
+
+                cap_hdg = getattr(snap, "capture_heading_deg", None)
+                if cap_hdg is None:
+                    cap_hdg = cur_hdg
+                cap_gp = getattr(snap, "capture_gimbal_pitch_deg", None)
+                cap_gy = getattr(snap, "capture_gimbal_yaw_deg", None)
+                if cap_gp is None and cur_g is not None:
+                    cap_gp = cur_g[0]
+                if cap_gy is None and cur_g is not None:
+                    cap_gy = cur_g[1]
+                base_cap_gy = float(cap_gy) if cap_gy is not None else 0.0
+
+                if cap_hdg is not None:
+                    meas_wy = wrap_angle_deg(float(cap_hdg) + base_cap_gy + eff_dx)
+                    if est_world_yaw is None:
+                        est_world_yaw = wrap_angle_deg(float(cap_hdg) + base_cap_gy + dx_deg)
+                    elif eff_dx != 0.0:
+                        diff_wy = wrap_angle_deg(meas_wy - est_world_yaw)
+                        est_world_yaw = wrap_angle_deg(est_world_yaw + 0.25 * diff_wy)
+                else:
+                    meas_ny = base_cap_gy + eff_dx
+                    if est_nose_yaw is None:
+                        est_nose_yaw = base_cap_gy + dx_deg
+                    elif eff_dx != 0.0:
+                        est_nose_yaw = est_nose_yaw + 0.25 * (meas_ny - est_nose_yaw)
+
+                if cap_gp is not None:
+                    meas_p = float(cap_gp) - eff_dy
+                    if est_pitch is None:
+                        est_pitch = float(cap_gp) - dy_deg
+                    elif eff_dy != 0.0:
+                        est_pitch = est_pitch + 0.25 * (meas_p - est_pitch)
+            else:
+                if err_x_f is None:
+                    err_x_f = raw_err_x
+                if err_y_f is None:
+                    err_y_f = raw_err_y
+
+            hdg_for_gimbal = cur_hdg_f if cur_hdg_f is not None else cur_hdg
+            if est_world_yaw is not None and hdg_for_gimbal is not None:
+                total_bearing_deg = wrap_angle_deg(est_world_yaw - float(cur_hdg if cur_hdg is not None else hdg_for_gimbal))
+                gimbal_bearing_deg = wrap_angle_deg(est_world_yaw - float(hdg_for_gimbal))
+            elif est_nose_yaw is not None:
+                total_bearing_deg = float(est_nose_yaw)
+                gimbal_bearing_deg = float(est_nose_yaw)
+            else:
+                total_bearing_deg = (
+                    float(cur_g[1]) + err_x_f * self._hfov_deg
+                    if cur_g is not None
+                    else err_x_f * self._hfov_deg
+                )
+                gimbal_bearing_deg = total_bearing_deg
+
+            if cur_g is not None:
+                p_min, p_max, y_lim = self._gimbal_limits()
+                desired_g_yaw = max(-y_lim, min(y_lim, gimbal_bearing_deg))
+                desired_g_pitch = max(
+                    p_min,
+                    min(p_max, float(est_pitch) if est_pitch is not None else cur_g[0]),
+                )
+                if cmd_g_p is None or cmd_g_y is None:
+                    cmd_g_p, cmd_g_y = float(cur_g[0]), float(cur_g[1])
+                dt_g = (now - prev_gimbal_ts) if (prev_gimbal_ts is not None and (now - prev_gimbal_ts) > 1e-3) else 0.05
+                dt_g = min(0.20, dt_g)
+                prev_gimbal_ts = now
+
+                ep = desired_g_pitch - cmd_g_p
+                max_slew = 28.0
+                max_acc = 85.0
+                kp_g = 2.6
+
+                # Pitch: critically damped toward desired_g_pitch (fast slew on >12 deg acquisition).
+                large_acquire = abs(ep) > 12.0
+                if abs(ep) > 12.0:
+                    vel_g_p = 0.0
+                    cmd_g_p = desired_g_pitch
+                elif abs(ep) <= 0.6:
+                    vel_g_p = 0.0
+                else:
+                    vp_des = max(-max_slew, min(max_slew, kp_g * ep))
+                    vel_g_p += max(-max_acc * dt_g, min(max_acc * dt_g, vp_des - vel_g_p))
+                    next_p = cmd_g_p + vel_g_p * dt_g
+                    if (ep > 0 and next_p > desired_g_pitch) or (ep < 0 and next_p < desired_g_pitch):
+                        next_p = desired_g_pitch
+                        vel_g_p = 0.0
+                    cmd_g_p = max(p_min, min(p_max, next_p))
+
+                # Yaw: separate smooth world-frame ray tracking (critically damped) from
+                # instant body-yaw stabilization feed-forward so the gimbal neither shakes
+                # on quantized frames nor lags behind real drone turns.
+                if est_world_yaw is not None and hdg_for_gimbal is not None:
+                    if cmd_world_yaw is None:
+                        cmd_world_yaw = est_world_yaw
+                    e_wy = wrap_angle_deg(est_world_yaw - cmd_world_yaw)
+                    if abs(e_wy) > 12.0 or abs(desired_g_yaw - cmd_g_y) > 12.0:
+                        large_acquire = True
+                        vel_world_yaw = 0.0
+                        cmd_world_yaw = est_world_yaw
+                    elif abs(e_wy) <= 0.6:
+                        vel_world_yaw = 0.0
+                    else:
+                        vw_des = max(-max_slew, min(max_slew, kp_g * e_wy))
+                        vel_world_yaw += max(-max_acc * dt_g, min(max_acc * dt_g, vw_des - vel_world_yaw))
+                        step_wy = vel_world_yaw * dt_g
+                        if abs(step_wy) >= abs(e_wy):
+                            cmd_world_yaw = est_world_yaw
+                            vel_world_yaw = 0.0
+                        else:
+                            cmd_world_yaw = wrap_angle_deg(cmd_world_yaw + step_wy)
+                    cmd_g_y = max(-y_lim, min(y_lim, wrap_angle_deg(cmd_world_yaw - float(hdg_for_gimbal))))
+                else:
+                    ey = desired_g_yaw - cmd_g_y
+                    if abs(ey) > 12.0:
+                        large_acquire = True
+                        vel_g_y = 0.0
+                        cmd_g_y = desired_g_yaw
+                    elif abs(ey) <= 0.6:
+                        vel_g_y = 0.0
+                    else:
+                        vy_des = max(-max_slew, min(max_slew, kp_g * ey))
+                        vel_g_y += max(-max_acc * dt_g, min(max_acc * dt_g, vy_des - vel_g_y))
+                        next_y = cmd_g_y + vel_g_y * dt_g
+                        if (ey > 0 and next_y > desired_g_yaw) or (ey < 0 and next_y < desired_g_yaw):
+                            next_y = desired_g_yaw
+                            vel_g_y = 0.0
+                        cmd_g_y = max(-y_lim, min(y_lim, next_y))
+
+                self._point_gimbal_smooth(
+                    cmd_g_p,
+                    cmd_g_y,
+                    speed_deg_s=65.0,
+                    immediate=not large_acquire,
+                    min_delta_deg=0.5 if large_acquire else 0.15,
+                )
+
+            dt = (now - prev_bearing_ts) if (prev_bearing_ts is not None and (now - prev_bearing_ts) > 1e-3) else 0.05
+            if prev_bearing is not None and prev_bearing_ts is not None and (now - prev_bearing_ts) > 1e-3:
+                raw_db = (total_bearing_deg - prev_bearing) / dt
+                d_bearing_f = 0.30 * raw_db + 0.70 * d_bearing_f
+            prev_bearing = total_bearing_deg
+            prev_bearing_ts = now
+
+            if abs(total_bearing_deg) < 25.0:
+                int_bearing = max(-10.0, min(10.0, int_bearing + total_bearing_deg * dt))
+
+            max_yaw_rate = float(self.controller.profile.max_yaw_rate_deg_s)
+            yaw_rate = 0.85 * total_bearing_deg + 0.12 * int_bearing + 0.12 * d_bearing_f
+            yaw_rate = max(-max_yaw_rate, min(max_yaw_rate, yaw_rate))
+            align_scale = max(0.0, 1.0 - abs(total_bearing_deg) / 30.0)
+
+            # Online depth calibration + forward ToF target distance fusion
+            rf_center = resolve_forward_rangefinder_m(telem, direct_only=True, now=now)
+            if rf_center is not None and hasattr(self.vision, "calibrate_depth_from_rangefinder"):
+                gp_cal = cur_g[0] if cur_g is not None else 0.0
+                gy_cal = cur_g[1] if cur_g is not None else 0.0
+                self.vision.calibrate_depth_from_rangefinder(rf_center, gp_cal, gy_cal)
+
+            t_pose = getattr(telem, "pose", None)
+            raw_mono = getattr(target, "raw_distance_m", None)
+            if (
+                on_new_frame
+                and mode == "approach"
+                and t_pose is not None
+                and est_world_yaw is not None
+                and isinstance(raw_mono, (int, float))
+                and raw_mono > 0.5
+                and hasattr(self.vision, "calibrate_depth_from_motion")
+            ):
+                n_now = float(getattr(t_pose, "north_m", 0.0))
+                e_now = float(getattr(t_pose, "east_m", 0.0))
+                if parallax_anchor is None:
+                    parallax_anchor = (n_now, e_now, float(est_world_yaw), float(raw_mono))
+                else:
+                    an, ae, awy, araw = parallax_anchor
+                    ray_rad = math.radians(awy)
+                    d_along = (n_now - an) * math.cos(ray_rad) + (e_now - ae) * math.sin(ray_rad)
+                    d_raw = araw - float(raw_mono)
+                    if d_along >= 1.2 and d_raw >= 0.4:
+                        self.vision.calibrate_depth_from_motion(d_along, d_raw)
+                        parallax_anchor = (n_now, e_now, float(est_world_yaw), float(raw_mono))
+
+            rf_target = (
+                resolve_forward_rangefinder_m(
+                    telem, direct_only=(abs(total_bearing_deg) <= 18.0), now=now
+                )
+                if abs(total_bearing_deg) <= 28.0
+                else None
+            )
+            mono_dist = target.distance_m
+            if rf_target is not None:
+                raw_dist = rf_target if mono_dist is None else min(mono_dist, rf_target)
+            else:
+                raw_dist = mono_dist if mono_dist is not None else snap.advisory_obstacle_m
+            if raw_dist is not None:
+                dist_f = float(raw_dist) if dist_f is None else (0.45 * float(raw_dist) + 0.55 * dist_f)
+            dist_m = dist_f
+            ray_pitch_deg = (
+                float(est_pitch)
+                if est_pitch is not None
+                else (float(cur_g[0]) if cur_g is not None else 0.0)
+            )
+            horiz_dist_m = (
+                dist_m * math.cos(math.radians(max(-85.0, min(45.0, ray_pitch_deg))))
+                if dist_m is not None
+                else None
+            )
+            pitch_scale = (
+                max(0.0, min(1.0, (ray_pitch_deg + 55.0) / 13.0))
+                if cur_g is not None and ray_pitch_deg < -42.0
+                else 1.0
+            )
+
+            if horiz_dist_m is not None:
+                if horiz_dist_m > effective_max_m:
+                    horiz_err = horiz_dist_m - effective_stop_m
+                    v_mag = min(
+                        self.controller.profile.max_vx_m_s,
+                        0.42 * abs(horiz_err),
+                        math.sqrt(2.0 * 0.35 * abs(horiz_err)),
+                    )
+                    vx = v_mag * align_scale * pitch_scale
+                elif horiz_dist_m < max(1.0, effective_stop_m - 0.15):
+                    back_err = effective_stop_m - horiz_dist_m
+                    vx = -min(self.controller.profile.max_vx_m_s * 0.6, 0.45 * back_err)
+                elif horiz_dist_m > effective_stop_m + 0.15:
+                    vx = min(0.25, 0.30 * (horiz_dist_m - effective_stop_m)) * align_scale * pitch_scale
+                else:
+                    vx = 0.0
+            else:
+                vx = 0.0
+
+            vy = 0.0
+            if mode == "orbit":
+                sign = 1.0 if orbit_direction == "cw" else -1.0
+                vy = sign * min(0.5, self.controller.profile.max_vy_m_s * 0.6) * align_scale
+            elif (
+                abs(total_bearing_deg) < 15.0
+                and not self.controller.obstacle_braking
+                and (horiz_dist_m is None or horiz_dist_m > effective_stop_m + 0.6)
+            ):
+                vy = max(-0.20, min(0.20, 0.012 * total_bearing_deg))
+
+            alt_m = getattr(t_pose, "up_m", None) if t_pose is not None else None
+            if cur_g is not None:
+                vz = 0.0
+                safe_floor = max(
+                    self.controller.profile.min_alt_m + 0.8,
+                    1.8 if self.controller.environment_mode == "outdoor" else 1.2,
+                )
+                if (
+                    not self.controller.obstacle_braking
+                    and ray_pitch_deg < -30.0
+                    and (alt_m is None or alt_m > safe_floor)
+                ):
+                    vz = min(0.45, 0.025 * (-30.0 - ray_pitch_deg))
+                elif ray_pitch_deg > 8.0 and (alt_m is None or alt_m < self.controller.profile.max_alt_m - 0.5):
+                    vz = -0.20
+            else:
+                vz = max(-0.3, min(0.3, 0.35 * err_y_f))
+
+            self.controller.set_command(
+                vx,
+                vy,
+                vz,
+                yaw_rate,
+                perception_ts=snap.timestamp,
+                advisory_depth_m=snap.advisory_obstacle_m,
+            )
+
+            # Real-world obstacle-brake guard (> 3.0s, immune to alignment pauses or near-target stops)
+            far_from_stop = dist_m is None or dist_m > max(effective_max_m, effective_stop_m + 1.0)
+            if self.controller.obstacle_braking and far_from_stop:
+                unblocked_since = None
+                stall_window_start = None
+                stall_start_pose = None
+                if blocked_since is None:
+                    blocked_since = now
+                elif (now - blocked_since) >= 3.0:
+                    self.controller.stop_and_hover()
+                    self.vision.set_hud_state("blocked")
+                    snap_jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase="blocked")
+                    self._emit("obstacle_blocked", f"Blocked during {skill_name}", {"distance_m": dist_m})
+                    return _result(
+                        "blocked",
+                        f"Forward motion blocked by obstacle safety bubble during {skill_name}.",
+                        lock=self.lock_info(),
+                        snapshot_jpeg=snap_jpeg,
+                        cloud_calls=calls,
+                    )
+            else:
+                if unblocked_since is None:
+                    unblocked_since = now
+                elif (now - unblocked_since) >= 0.5:
+                    blocked_since = None
+
+            # Real-world forward progress stall guard (> 5.0s with NEITHER EKF motion >= 0.5m
+            # NOR visual closure >= 0.4m while commanding vx > 0.15).
+            cur_ne = (
+                (float(getattr(t_pose, "north_m", 0.0)), float(getattr(t_pose, "east_m", 0.0)))
+                if t_pose is not None
+                else None
+            )
+            if cur_ne is not None:
+                if travel_start_ne is None:
+                    travel_start_ne = cur_ne
+                last_traveled_m = math.hypot(
+                    cur_ne[0] - travel_start_ne[0], cur_ne[1] - travel_start_ne[1]
+                )
+            if dist_m is not None:
+                last_dist_m = dist_m
+            if horiz_dist_m is not None:
+                last_horiz_dist_m = horiz_dist_m
+            if mode == "approach" and vx > 0.15 and dist_m is not None and not self.controller.obstacle_braking:
+                if stall_window_start is None or stall_start_dist is None:
+                    stall_window_start = now
+                    stall_start_dist = dist_m
+                    stall_start_pose = cur_ne
+                else:
+                    closed_visual = dist_m <= stall_start_dist - 0.40
+                    moved_ekf = (
+                        cur_ne is not None
+                        and stall_start_pose is not None
+                        and math.hypot(cur_ne[0] - stall_start_pose[0], cur_ne[1] - stall_start_pose[1]) >= 0.50
+                    )
+                    if closed_visual or moved_ekf:
+                        stall_window_start = now
+                        stall_start_dist = dist_m
+                        stall_start_pose = cur_ne
+                    elif (now - stall_window_start) > 5.0:
+                        self.controller.stop_and_hover()
+                        self.vision.set_hud_state("stalled")
+                        snap_jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase="stalled")
+                        self._emit("forward_stalled", f"Forward progress stalled at {dist_m:.2f}m", {"distance_m": dist_m})
+                        return _result(
+                            "stalled",
+                            f"ArduCopter failed to close distance toward `{target.description}` (<0.5m EKF motion and <0.4m closure over 5s; currently {dist_m:.2f}m away). Inspect the snapshot and reroute.",
+                            lock=self.lock_info(),
+                            snapshot_jpeg=snap_jpeg,
+                            cloud_calls=calls,
+                        )
+            else:
+                stall_window_start = None
+                stall_start_dist = None
+                stall_start_pose = None
+
+            # Local arrival & travel-checkpoint decision for approach_target (uses horizontal ground
+            # distance so high-altitude starts stop in front rather than overflying the target).
+            in_arrival_zone = False
+            if mode == "approach" and dist_m is not None and horiz_dist_m is not None:
+                in_target_band = (effective_min_m <= horiz_dist_m <= effective_max_m) and abs(total_bearing_deg) <= 14.0
+                safe_obstacle_stop = (
+                    self.controller.obstacle_braking
+                    and effective_min_m <= horiz_dist_m <= max(effective_max_m, effective_stop_m + 1.0)
+                    and abs(total_bearing_deg) <= 20.0
+                )
+                in_arrival_zone = in_target_band or safe_obstacle_stop
+                if in_arrival_zone:
+                    if arrived_since is None:
+                        arrived_since = now
+                    elif (now - arrived_since) >= 0.6:
+                        self.controller.stop_and_hover()
+                        self.vision.set_hud_state("arrived")
+                        lock = {
+                            "lock_kind": "track",
+                            "track_id": target.track_id,
+                            "description": target.description,
+                            "distance_m": round(dist_m, 2),
+                            "horizontal_distance_m": round(horiz_dist_m, 2),
+                            "traveled_m": None if last_traveled_m is None else round(last_traveled_m, 2),
+                            "effective_stop_distance_m": round(effective_stop_m, 2),
+                            "effective_max_distance_m": round(effective_max_m, 2),
+                            "tracking_score": round(target.tracking_score, 3),
+                            "standoff_clamped": bool(initial_standoff_clamped or clamped),
+                        }
+                        with self._state_lock:
+                            self._lock_info = lock
+                        self._emit(
+                            "arrived",
+                            f"Arrived {dist_m:.2f}m from #{target.track_id} ({target.description})",
+                            lock,
+                        )
+                        confirm_jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase="arrived")
+                        msg = (
+                            f"Stopped safely at {dist_m:.2f}m near `{target.description}` (#{target.track_id}) ahead of obstacle buffer."
+                            if safe_obstacle_stop and not in_target_band
+                            else f"Arrived at {dist_m:.2f}m from `{target.description}` (#{target.track_id})."
+                        )
+                        return _result(
+                            "success",
+                            msg,
+                            lock=lock,
+                            snapshot_jpeg=confirm_jpeg,
+                            cloud_calls=calls,
+                            extra={
+                                "traveled_m": lock["traveled_m"],
+                                "distance_m": lock["distance_m"],
+                                "horizontal_distance_m": lock["horizontal_distance_m"],
+                            },
+                        )
+                else:
+                    arrived_since = None
+
+            if (
+                mode == "approach"
+                and not in_arrival_zone
+                and eff_max_travel_m is not None
+                and last_traveled_m is not None
+                and last_traveled_m >= eff_max_travel_m
+            ):
+                self.controller.stop_and_hover()
+                self.vision.set_hud_state("locked", f"Checkpoint {last_traveled_m:.1f}m")
+                h_chk, w_chk = snap.bgr_frame.shape[:2]
+                lock = {
+                    "lock_kind": "track",
+                    "track_id": target.track_id,
+                    "description": target.description,
+                    "distance_m": None if dist_m is None else round(dist_m, 2),
+                    "horizontal_distance_m": None if horiz_dist_m is None else round(horiz_dist_m, 2),
+                    "traveled_m": round(last_traveled_m, 2),
+                    "effective_stop_distance_m": round(effective_stop_m, 2),
+                    "effective_max_distance_m": round(effective_max_m, 2),
+                    "tracking_score": round(target.tracking_score, 3),
+                    "standoff_clamped": bool(initial_standoff_clamped or clamped),
+                }
+                with self._state_lock:
+                    self._lock_info = lock
+                self._emit(
+                    "travel_checkpoint",
+                    f"Checkpoint after {last_traveled_m:.2f}m toward #{target.track_id} ({target.description})",
+                    lock,
+                )
+                chk_jpeg = render_target_snapshot_jpeg(
+                    snap.bgr_frame, target, phase="locked", coord_grid=use_grid
+                )
+                chk_extra: dict[str, Any] = {
+                    "traveled_m": round(last_traveled_m, 2),
+                    "max_travel_m": round(eff_max_travel_m, 2),
+                    "distance_m": lock["distance_m"],
+                    "horizontal_distance_m": lock["horizontal_distance_m"],
+                    "image_size": [w_chk, h_chk],
+                    "frame_id": snap.frame_id,
+                }
+                if use_grid:
+                    chk_extra["coord_guide"] = COORD_GUIDE_TEXT
+                dist_note = (
+                    f" (~{dist_m:.2f}m from target)"
+                    if dist_m is not None
+                    else ""
+                )
+                msg = (
+                    f"Travel checkpoint reached after {last_traveled_m:.2f}m toward `{target.description}` "
+                    f"(#{target.track_id}){dist_note}. Hovering with lock active. Inspect the attached frame "
+                    "to verify course, call `approach_target(...)` to continue, pick a new `point=[x, y]`, or "
+                    "call `clear_target_lock()` to stop."
+                )
+                return _result(
+                    "checkpoint",
+                    msg,
+                    lock=lock,
+                    snapshot_jpeg=chk_jpeg,
+                    cloud_calls=calls,
+                    extra=chk_extra,
+                )
+
+            cancel.wait(timeout=0.05)
+
+          self.vision.set_hud_state("idle")
+          return _result("stopped", f"{skill_name} cancelled.", lock=self.lock_info(), cloud_calls=calls)
+        finally:
+          self._hold_gimbal_current()
+
+    def _ensure_lock_for_motion(
+        self,
+        *,
+        description: str | None,
+        track_id: int | None,
+        cancel: threading.Event,
+        point: Sequence[float] | None = None,
+        bbox: Sequence[float] | None = None,
+        coord_space: str = "auto",
+        frame_id: int | None = None,
+    ) -> tuple[int, dict[str, Any] | None]:
+        """Reuse healthy active DAM4SAM lock, seed from agent coords, or locate_target on raw frame."""
+        norm_desc = (description or "").strip()
+        use_grid = self._use_agent_coord_grid()
+        if point is not None or bbox is not None:
+            snap = self._wait_snapshot(cancel, timeout_s=1.2)
+            if snap is None:
+                return 0, _result("error", "No camera frames available from VisionEngine.")
+            desc = norm_desc or "target"
+            try:
+                target, lock, _ = self._seed_agent_lock(
+                    snap,
+                    point=point,
+                    bbox=bbox,
+                    description=desc,
+                    coord_space=coord_space,
+                    frame_id=frame_id,
+                    hud_phase="locked",
+                    coord_grid=True,
+                    aim_gimbal=False,
+                )
+            except ValueError as exc:
+                return 0, _result("error", str(exc))
+            self._emit("target_locked", f"Agent locked #{target.track_id} ({desc})", lock)
+            return 0, None
+
+        cur = self.vision.locked_target()
+        if cur is not None:
+            if track_id is not None and int(track_id) == cur.track_id and cur.health == "healthy":
+                return 0, None
+            if norm_desc and cur.description.strip().lower() == norm_desc.lower() and cur.health == "healthy":
+                return 0, None
+            if not norm_desc and cur.health == "healthy":
+                return 0, None
+
+        if not self.grounding.is_available():
+            snap = self._wait_snapshot(cancel, timeout_s=0.6)
+            if getattr(self.grounding, "provider_name", "") == "agent":
+                if snap is not None:
+                    h_f, w_f = snap.bgr_frame.shape[:2]
+                    return 0, _result(
+                        "no_lock",
+                        (
+                            "No active target lock. Inspect the attached coordinate-grid frame, read the "
+                            "target's `point=[x, y]`, and pass it straight to this skill: "
+                            "`approach_target(point=[x, y], description=...)`. The skill locks and flies "
+                            f"in one call (frame {snap.frame_id})."
+                        ),
+                        snapshot_jpeg=render_target_snapshot_jpeg(
+                            snap.bgr_frame, None, phase="idle", coord_grid=use_grid
+                        ),
+                        extra={
+                            "image_size": [w_f, h_f],
+                            "frame_id": snap.frame_id,
+                            "coord_guide": COORD_GUIDE_TEXT,
+                        },
+                    )
+                return 0, _result(
+                    "no_lock",
+                    "No active target lock. Call `capture_snapshot()` and pass `point=[x, y]` to `lock_target(...)`.",
+                )
+            if not norm_desc:
+                return 0, _result("error", "Provide `description` (or call `locate_and_lock` / `lock_target` first).")
+            self._emit("grounding_unavailable", "Visual Spotter API key missing for grounded skill", {"error_kind": "auth"})
+            return 0, _result(
+                "grounding_unavailable",
+                "Visual Spotter API key is not configured. Switch to AI Agent Vision or add a Moondream/Gemini key in Settings -> Flight Control Engine.",
+                error_kind="auth",
+            )
+
+        if not norm_desc:
+            return 0, _result("error", "Provide `description` (or call `locate_and_lock` / `lock_target` first).")
+
+        snap = self._wait_snapshot(cancel, timeout_s=1.2)
+        if snap is None:
+            return 0, _result("error", "No camera frames available from VisionEngine.")
+
+        self.vision.set_hud_state("spotting")
+        raw_jpeg = _raw_jpeg(snap.bgr_frame)
+        res = self.grounding.locate_target(raw_jpeg, norm_desc)
+        calls = 0 if res.cached else 1
+        if res.error_kind is not None:
+            self.vision.set_hud_state("idle")
+            self._emit("grounding_unavailable", res.error_message or res.reason, {"error_kind": res.error_kind})
+            return calls, _result(
+                "grounding_unavailable",
+                res.error_message or res.reason,
+                snapshot_jpeg=raw_jpeg,
+                cloud_calls=calls,
+                error_kind=res.error_kind,
+            )
+        if res.found and res.bbox_norm is not None:
+            target, lock, _ = self._lock_from_locate_result(
+                res, snap.bgr_frame, norm_desc, hud_phase="locked", aim_gimbal=False
+            )
+            self._emit("target_locked", f"Locked #{target.track_id} ({norm_desc})", lock)
+            return calls, None
+
+        self.vision.set_hud_state("idle")
+        return calls, _result(
+            "not_found",
+            f"Target matching {norm_desc!r} is not currently visible; call `locate_and_lock` or `look_around` to search.",
+            snapshot_jpeg=raw_jpeg,
+            cloud_calls=calls,
+        )
+
+    def approach_target(
+        self,
+        description: str | None = None,
+        track_id: int | None = None,
+        base_classes: Sequence[str] | None = None,
+        stop_distance_m: float = 3.0,
+        timeout_s: float = 45.0,
+        environment: Literal["indoor", "outdoor"] | None = None,
+        point: Sequence[float] | None = None,
+        bbox: Sequence[float] | None = None,
+        coord_space: str = "auto",
+        max_distance_m: float | None = None,
+        max_travel_m: float | None = None,
+    ) -> dict[str, Any]:
+        cancel = self._begin_skill("approach_target", environment)
+        calls = 0
+        try:
+            not_ready = self._prepare_airborne_flight(cancel)
+            if not_ready is not None:
+                return not_ready
+            eff_dist, _eff_max, initial_clamped = self._apply_env_and_bounds(
+                stop_distance_m, max_distance_m, description, base_classes
+            )
+            c, err_res = self._ensure_lock_for_motion(
+                description=description,
+                track_id=track_id,
+                cancel=cancel,
+                point=point,
+                bbox=bbox,
+                coord_space=coord_space,
+            )
+            calls += c
+            if err_res is not None:
+                return err_res
+            active_desc = (description or (self.vision.locked_target().description if self.vision.locked_target() else "") or None)
+            res = self._run_pid_loop(
+                skill_name="approach_target",
+                cancel=cancel,
+                description=active_desc,
+                target_distance_m=eff_dist,
+                duration_s=float(timeout_s),
+                mode="approach",
+                base_classes=base_classes,
+                initial_standoff_clamped=initial_clamped,
+                max_distance_m=max_distance_m,
+                max_travel_m=max_travel_m,
+            )
+            res["cloud_calls"] = calls + int(res.get("cloud_calls", 0))
+            res["gemini_calls"] = res["cloud_calls"]
+            return res
+        finally:
+            self._end_skill(cancel, "approach_target", "done")
+
+    def follow_target(
+        self,
+        description: str | None = None,
+        track_id: int | None = None,
+        base_classes: Sequence[str] | None = None,
+        follow_distance_m: float = 3.0,
+        duration_s: float = 30.0,
+        environment: Literal["indoor", "outdoor"] | None = None,
+        point: Sequence[float] | None = None,
+        bbox: Sequence[float] | None = None,
+        coord_space: str = "auto",
+    ) -> dict[str, Any]:
+        cancel = self._begin_skill("follow_target", environment)
+        calls = 0
+        try:
+            not_ready = self._prepare_airborne_flight(cancel)
+            if not_ready is not None:
+                return not_ready
+            eff_dist, _ = self._apply_env_and_standoff(follow_distance_m, description, base_classes)
+            c, err_res = self._ensure_lock_for_motion(
+                description=description,
+                track_id=track_id,
+                cancel=cancel,
+                point=point,
+                bbox=bbox,
+                coord_space=coord_space,
+            )
+            calls += c
+            if err_res is not None:
+                return err_res
+            active_desc = (description or (self.vision.locked_target().description if self.vision.locked_target() else "") or None)
+            res = self._run_pid_loop(
+                skill_name="follow_target",
+                cancel=cancel,
+                description=active_desc,
+                target_distance_m=eff_dist,
+                duration_s=float(duration_s),
+                mode="follow",
+                base_classes=base_classes,
+            )
+            res["cloud_calls"] = calls + int(res.get("cloud_calls", 0))
+            res["gemini_calls"] = res["cloud_calls"]
+            return res
+        finally:
+            self._end_skill(cancel, "follow_target", "done")
+
+    def orbit_target(
+        self,
+        description: str | None = None,
+        track_id: int | None = None,
+        base_classes: Sequence[str] | None = None,
+        orbit_radius_m: float = 3.0,
+        duration_s: float = 25.0,
+        direction: Literal["cw", "ccw"] = "cw",
+        environment: Literal["indoor", "outdoor"] | None = None,
+        point: Sequence[float] | None = None,
+        bbox: Sequence[float] | None = None,
+        coord_space: str = "auto",
+    ) -> dict[str, Any]:
+        cancel = self._begin_skill("orbit_target", environment)
+        calls = 0
+        try:
+            not_ready = self._prepare_airborne_flight(cancel)
+            if not_ready is not None:
+                return not_ready
+            eff_dist, _ = self._apply_env_and_standoff(orbit_radius_m, description, base_classes)
+            c, err_res = self._ensure_lock_for_motion(
+                description=description,
+                track_id=track_id,
+                cancel=cancel,
+                point=point,
+                bbox=bbox,
+                coord_space=coord_space,
+            )
+            calls += c
+            if err_res is not None:
+                return err_res
+            active_desc = (description or (self.vision.locked_target().description if self.vision.locked_target() else "") or None)
+            res = self._run_pid_loop(
+                skill_name="orbit_target",
+                cancel=cancel,
+                description=active_desc,
+                target_distance_m=eff_dist,
+                duration_s=float(duration_s),
+                mode="orbit",
+                orbit_direction="ccw" if str(direction).lower() == "ccw" else "cw",
+                base_classes=base_classes,
+            )
+            res["cloud_calls"] = calls + int(res.get("cloud_calls", 0))
+            res["gemini_calls"] = res["cloud_calls"]
+            return res
+        finally:
+            self._end_skill(cancel, "orbit_target", "done")
+
+    def yaw_and_scan(
+        self,
+        description: str = "",
+        delta_yaw_deg: float = 45.0,
+        environment: Literal["indoor", "outdoor"] | None = None,
+    ) -> dict[str, Any]:
+        """Smoothly yaw by `delta_yaw_deg` and capture an annotated or raw frame with Depth clearance."""
+        cancel = self._begin_skill("yaw_and_scan", environment)
+        try:
+            not_ready = self._prepare_airborne_flight(cancel)
+            if not_ready is not None:
+                return not_ready
+            self.vision.set_hud_state("scanning", f"yaw {delta_yaw_deg:+.0f} deg")
+            err = self._yaw_step(cancel, delta_yaw_deg)
+            if err == "pilot_override":
+                return _result("pilot_override", "Pilot override active; yielded control.")
+            if err == "stopped":
+                return _result("stopped", "yaw_and_scan cancelled.")
+
+            snap = self._wait_snapshot(cancel, timeout_s=1.0)
+            if snap is None:
+                return _result("error", "No camera frames available from VisionEngine.")
+            clr = None if snap.clearance_m is None else round(snap.clearance_m, 2)
+            h_f, w_f = snap.bgr_frame.shape[:2]
+            use_grid = self._use_agent_coord_grid()
+            extra_scan: dict[str, Any] = {
+                "clearance_m": clr,
+                "image_size": [w_f, h_f],
+                "frame_id": snap.frame_id,
+            }
+            if use_grid:
+                extra_scan["coord_guide"] = COORD_GUIDE_TEXT
+            return _result(
+                "success",
+                f"Yawed {delta_yaw_deg:+.0f} deg. Forward open clearance: {clr}m.",
+                snapshot_jpeg=render_target_snapshot_jpeg(
+                    snap.bgr_frame, snap.locked_target, phase="idle", coord_grid=use_grid
+                ),
+                extra=extra_scan,
+            )
+        finally:
+            self.vision.set_hud_state("idle")
+            self._end_skill(cancel, "yaw_and_scan", "done")
+
+    def scan_candidates(
+        self,
+        classes: Sequence[str] | None = None,
+        scan_if_empty: bool = False,
+        ignore_track_ids: Sequence[int] | None = None,
+        environment: Literal["indoor", "outdoor"] | None = None,
+    ) -> dict[str, Any]:
+        """Return current DAM4SAM target (if locked) + forward Depth Anything V2 clearance."""
+        cancel = self._begin_skill("scan_candidates", environment)
+        try:
+            snap = self._wait_snapshot(cancel, timeout_s=1.2)
+            if snap is None:
+                return _result("error", "No camera frames available from VisionEngine.")
+            target = snap.locked_target
+            clr = None if snap.clearance_m is None else round(snap.clearance_m, 2)
+            cands = [target.to_candidate_dict()] if target is not None else []
+            h_f, w_f = snap.bgr_frame.shape[:2]
+            use_grid = self._use_agent_coord_grid()
+            extra_cands: dict[str, Any] = {
+                "candidates": cands,
+                "clearance_m": clr,
+                "image_size": [w_f, h_f],
+                "frame_id": snap.frame_id,
+            }
+            if use_grid:
+                extra_cands["coord_guide"] = COORD_GUIDE_TEXT
+            return _result(
+                "success",
+                f"Snapshot captured (clearance: {clr}m).",
+                snapshot_jpeg=render_target_snapshot_jpeg(
+                    snap.bgr_frame,
+                    target,
+                    phase="locked" if target is not None else "idle",
+                    coord_grid=use_grid,
+                ),
+                extra=extra_cands,
+            )
+        finally:
+            self._end_skill(cancel, "scan_candidates", "done")
+
+    def measure_distance(
+        self,
+        point: Sequence[float] | None = None,
+        point_b: Sequence[float] | None = None,
+        points: Sequence[Sequence[float]] | None = None,
+        bbox: Sequence[float] | None = None,
+        coord_space: str = "auto",
+        include_image: bool = True,
+    ) -> dict[str, Any]:
+        """Measure calibrated Depth Anything V2 metric distance to point(s), a bbox, or between two points.
+
+        Purely read-only: does not move the drone or disturb any active target lock.
+        """
+        snap = self.vision.latest_snapshot()
+        if snap is None:
+            return _result("error", "Waiting for camera frame.", error_kind="no_frame")
+        if snap.depth_map_m is None:
+            return _result(
+                "depth_unavailable",
+                "Depth Anything V2 depth map is not available yet.",
+                error_kind="depth_unavailable",
+            )
+
+        h_f, w_f = snap.bgr_frame.shape[:2]
+        telem = self.controller.flight.telemetry()
+        pose = getattr(telem, "pose", None)
+        drone_pose: tuple[float, float, float] | None = None
+        if pose is not None:
+            drone_pose = (
+                float(getattr(pose, "north_m", 0.0)),
+                float(getattr(pose, "east_m", 0.0)),
+                float(getattr(pose, "up_m", 0.0)),
+            )
+
+        heading_deg = getattr(snap, "capture_heading_deg", None)
+        if heading_deg is None:
+            hdg_raw = getattr(telem, "heading_deg", None)
+            heading_deg = (
+                float(hdg_raw)
+                if isinstance(hdg_raw, (int, float)) and not isinstance(hdg_raw, bool)
+                else self._current_heading_deg()
+            )
+        cur_g = self._current_gimbal_angles()
+        gimbal_pitch_deg = getattr(snap, "capture_gimbal_pitch_deg", None)
+        if gimbal_pitch_deg is None:
+            gimbal_pitch_deg = cur_g[0] if cur_g is not None else 0.0
+        gimbal_yaw_deg = getattr(snap, "capture_gimbal_yaw_deg", None)
+        if gimbal_yaw_deg is None:
+            gimbal_yaw_deg = cur_g[1] if cur_g is not None else 0.0
+
+        norm_points: list[tuple[str, tuple[float, float]]] = []
+        norm_bbox: tuple[float, float, float, float] | None = None
+        try:
+            if point is not None:
+                npt, _ = _normalize_agent_coords(point, None, snap.bgr_frame.shape, coord_space)
+                if npt is not None:
+                    norm_points.append(("A" if point_b is not None else "P1", npt))
+            if point_b is not None:
+                npt_b, _ = _normalize_agent_coords(point_b, None, snap.bgr_frame.shape, coord_space)
+                if npt_b is not None:
+                    norm_points.append(("B", npt_b))
+            if points is not None:
+                for idx, raw_pt in enumerate(list(points)[:16]):
+                    npt_i, _ = _normalize_agent_coords(raw_pt, None, snap.bgr_frame.shape, coord_space)
+                    if npt_i is not None:
+                        norm_points.append((f"P{idx + 1}", npt_i))
+            if bbox is not None:
+                _, nbx = _normalize_agent_coords(None, bbox, snap.bgr_frame.shape, coord_space)
+                norm_bbox = nbx
+        except ValueError as exc:
+            return _result("error", str(exc), error_kind="invalid_coords")
+
+        if not norm_points and norm_bbox is None:
+            norm_points = [("center", (0.5, 0.5))]
+
+        measurements: list[dict[str, Any]] = []
+        for label, pt_norm in norm_points:
+            stats = sample_point_depth(snap.depth_map_m, pt_norm)
+            if stats is None:
+                measurements.append({
+                    "label": label,
+                    "point_norm": [round(float(pt_norm[0]), 4), round(float(pt_norm[1]), 4)],
+                    "distance_m": None,
+                    "error": "no_valid_depth",
+                })
+                continue
+            proj = project_image_point_3d(
+                pt_norm,
+                float(stats["median_m"]),
+                hfov_deg=self._hfov_deg,
+                width=w_f,
+                height=h_f,
+                drone_pose=drone_pose,
+                heading_deg=float(heading_deg),
+                gimbal_pitch_deg=float(gimbal_pitch_deg),
+                gimbal_yaw_deg=float(gimbal_yaw_deg),
+            )
+            proj["label"] = label
+            proj["min_m"] = round(float(stats["min_m"]), 2)
+            proj["max_m"] = round(float(stats["max_m"]), 2)
+            proj["samples"] = int(stats["samples"])
+            measurements.append(proj)
+
+        bbox_measurement: dict[str, Any] | None = None
+        if norm_bbox is not None:
+            bstats = sample_bbox_depth(snap.depth_map_m, norm_bbox)
+            if bstats is None:
+                bbox_measurement = {
+                    "bbox_norm": [round(float(v), 4) for v in norm_bbox],
+                    "distance_m": None,
+                    "error": "no_valid_depth",
+                }
+            else:
+                cx = 0.5 * (norm_bbox[0] + norm_bbox[2])
+                cy = 0.5 * (norm_bbox[1] + norm_bbox[3])
+                bproj = project_image_point_3d(
+                    (cx, cy),
+                    float(bstats["median_m"]),
+                    hfov_deg=self._hfov_deg,
+                    width=w_f,
+                    height=h_f,
+                    drone_pose=drone_pose,
+                    heading_deg=float(heading_deg),
+                    gimbal_pitch_deg=float(gimbal_pitch_deg),
+                    gimbal_yaw_deg=float(gimbal_yaw_deg),
+                )
+                bproj["bbox_norm"] = [round(float(v), 4) for v in norm_bbox]
+                bproj["min_m"] = round(float(bstats["min_m"]), 2)
+                bproj["max_m"] = round(float(bstats["max_m"]), 2)
+                bproj["samples"] = int(bstats["samples"])
+                bbox_measurement = bproj
+
+        between_points: dict[str, Any] | None = None
+        valid_pts = [m for m in measurements if m.get("distance_m") is not None and isinstance(m.get("camera_xyz_m"), list)]
+        if len(valid_pts) == 2:
+            m0, m1 = valid_pts[0], valid_pts[1]
+            xyz0 = tuple(float(v) for v in m0["camera_xyz_m"])
+            xyz1 = tuple(float(v) for v in m1["camera_xyz_m"])
+            between: dict[str, Any] = {
+                "from": m0["label"],
+                "to": m1["label"],
+                "distance_3d_m": round(math.dist(xyz0, xyz1), 2),
+            }
+            w0 = m0.get("world_pose")
+            w1 = m1.get("world_pose")
+            if isinstance(w0, Mapping) and isinstance(w1, Mapping):
+                dn = float(w1["north_m"]) - float(w0["north_m"])
+                de = float(w1["east_m"]) - float(w0["east_m"])
+                du = float(w1["up_m"]) - float(w0["up_m"])
+                between["horizontal_distance_m"] = round(math.hypot(dn, de), 2)
+                between["vertical_delta_m"] = round(du, 2)
+            between_points = between
+
+        parts: list[str] = []
+        for m in measurements:
+            if m.get("distance_m") is not None:
+                parts.append(f"{m['label']}={m['distance_m']:.2f}m")
+            else:
+                parts.append(f"{m['label']}=N/A")
+        if bbox_measurement is not None:
+            if bbox_measurement.get("distance_m") is not None:
+                parts.append(f"bbox={bbox_measurement['distance_m']:.2f}m")
+            else:
+                parts.append("bbox=N/A")
+        if between_points is not None:
+            parts.append(f"span({between_points['from']}->{between_points['to']})={between_points['distance_3d_m']:.2f}m")
+
+        jpeg: bytes | None = None
+        if include_image:
+            jpeg = render_depth_measurements_jpeg(
+                snap.bgr_frame,
+                measurements,
+                bbox_measurement=bbox_measurement,
+                between_points=between_points,
+                coord_grid=self._use_agent_coord_grid(),
+            )
+
+        clr = None if snap.clearance_m is None else round(float(snap.clearance_m), 2)
+        adv = None if snap.advisory_obstacle_m is None else round(float(snap.advisory_obstacle_m), 2)
+        extra: dict[str, Any] = {
+            "frame_id": snap.frame_id,
+            "image_size": [w_f, h_f],
+            "environment_mode": snap.environment_mode,
+            "depth_scale": round(float(getattr(snap, "depth_scale", 1.0)), 4),
+            "clearance_m": clr,
+            "advisory_obstacle_m": adv,
+            "measurements": measurements,
+        }
+        if bbox_measurement is not None:
+            extra["bbox_measurement"] = bbox_measurement
+        if between_points is not None:
+            extra["between_points"] = between_points
+
+        return _result(
+            "success",
+            "Depth measurements: " + (", ".join(parts) if parts else "ok") + ".",
+            snapshot_jpeg=jpeg,
+            extra=extra,
+        )

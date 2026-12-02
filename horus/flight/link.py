@@ -20,6 +20,8 @@ VELOCITY_ONLY_MASK = (1 | 2 | 4 | 64 | 128 | 256 | 1024 | 2048)
 # Velocity plus absolute yaw: ArduCopter holds its current heading for velocity-only targets, which
 # cancels a separate CONDITION_YAW, so target-facing skills send yaw in the same setpoint.
 VELOCITY_YAW_MASK = (1 | 2 | 4 | 64 | 128 | 256 | 2048)
+# Body-frame velocity plus yaw-rate: enables vx, vy, vz and yaw_rate, ignores pos/accel/abs-yaw.
+BODY_VELOCITY_YAWRATE_MASK = (1 | 2 | 4 | 64 | 128 | 256 | 1024)
 # SET_MESSAGE_INTERVAL is in autopilot time, so in SITL the wall-clock rate scales with the
 # real-time factor. Every closed-loop control decision (pose, heading, vehicle clock) uses the
 # 20 Hz control group, whose wall gap (~0.28 s at RTF 0.18, ~0.5 s at RTF 0.1) stays inside the
@@ -90,6 +92,8 @@ class Telemetry:
     prearm_ok: bool | None = None
     prearm_updated_monotonic: float | None = None
     statustext_updated_monotonic: tuple[float, ...] = ()
+    obstacle_distance_m: float | None = None
+    obstacle_distance_updated_monotonic: float | None = None
 
     def as_dict(self, now: float | None = None) -> dict[str, Any]:
         monotonic = time.monotonic() if now is None else now
@@ -137,6 +141,11 @@ class Telemetry:
                 None if self.attitude_updated_monotonic is None
                 else max(0.0, monotonic - self.attitude_updated_monotonic)
             ),
+            "obstacle_distance_m": self.obstacle_distance_m,
+            "obstacle_distance_age_s": (
+                None if self.obstacle_distance_updated_monotonic is None
+                else max(0.0, monotonic - self.obstacle_distance_updated_monotonic)
+            ),
         }
 
 
@@ -174,6 +183,10 @@ class MavlinkFlightLink:
         self._prearm_ok: bool | None = None
         self._prearm_updated_monotonic: float | None = None
         self._ground_distance: DistanceSensor | None = None
+        self._obstacle_distance_m: float | None = None
+        self._obstacle_distance_updated_monotonic: float | None = None
+        self._params: dict[str, float] = {}
+        self._param_event = threading.Event()
         self._last_received_monotonic = time.monotonic()
         self._last_observed_at = datetime.now(timezone.utc).isoformat()
 
@@ -390,6 +403,27 @@ class MavlinkFlightLink:
                     self._ground_distance = DistanceSensor(
                         orientation, current, minimum, maximum, self._last_observed_at, now
                     )
+            elif kind == "OBSTACLE_DISTANCE":
+                distances = getattr(message, "distances", None)
+                min_cm = int(getattr(message, "min_distance", 0) or 0)
+                max_cm = int(getattr(message, "max_distance", 65535) or 65535)
+                if isinstance(distances, (list, tuple)):
+                    valid = [
+                        float(d) / 100.0
+                        for d in distances
+                        if isinstance(d, (int, float)) and 0 < int(d) < 65535 and min_cm <= int(d) <= max_cm
+                    ]
+                    if valid:
+                        self._obstacle_distance_m = min(valid)
+                        self._obstacle_distance_updated_monotonic = now
+            elif kind == "PARAM_VALUE":
+                pid = getattr(message, "param_id", "")
+                if isinstance(pid, bytes):
+                    pid = pid.decode("utf-8", errors="ignore")
+                name = str(pid).rstrip("\x00").strip()
+                if name:
+                    self._params[name] = float(getattr(message, "param_value", 0.0))
+                    self._param_event.set()
             elif kind == "STATUSTEXT":
                 text = message.text
                 if isinstance(text, bytes):
@@ -438,6 +472,8 @@ class MavlinkFlightLink:
                 attitude_updated_monotonic=self._attitude_updated_monotonic,
                 time_boot_updated_monotonic=self._time_boot_updated_monotonic,
                 ground_distance=self._ground_distance,
+                obstacle_distance_m=self._obstacle_distance_m,
+                obstacle_distance_updated_monotonic=self._obstacle_distance_updated_monotonic,
             )
 
     def heartbeat_ok(self, max_age_s: float = 3.0) -> bool:
@@ -537,6 +573,69 @@ class MavlinkFlightLink:
                 yaw_rad,
                 0.0,
             )
+
+    def set_velocity_body(
+        self,
+        vx_m_s: float,
+        vy_m_s: float,
+        vz_m_s: float,
+        yaw_rate_deg_s: float = 0.0,
+    ) -> None:
+        """Guided body-frame velocity setpoint (`vx` forward, `vy` right, `vz` down, `yaw_rate` deg/s CW)."""
+        mav = self.connection.mav
+        mavutil = load_mavutil()
+        for val in (vx_m_s, vy_m_s, vz_m_s, yaw_rate_deg_s):
+            if not math.isfinite(float(val)):
+                raise ValueError("velocity and yaw_rate must be finite")
+        yaw_rate_rad = math.radians(float(yaw_rate_deg_s))
+        with self._send_lock:
+            mav.set_position_target_local_ned_send(
+                int(time.monotonic() * 1000) & 0xFFFFFFFF,
+                self.connection.target_system,
+                self.connection.target_component,
+                mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED,
+                BODY_VELOCITY_YAWRATE_MASK,
+                0.0,
+                0.0,
+                0.0,
+                float(vx_m_s),
+                float(vy_m_s),
+                float(vz_m_s),
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                yaw_rate_rad,
+            )
+
+    def read_parameters(self, names: tuple[str, ...] | list[str], timeout_s: float = 1.5) -> dict[str, float | None]:
+        """Read-only MAVLink parameter query (`PARAM_REQUEST_READ`, never writes params)."""
+        if self._connection is None:
+            return {name: None for name in names}
+        with self._lock:
+            missing = [n for n in names if n not in self._params]
+        if missing:
+            self._param_event.clear()
+            for name in missing:
+                try:
+                    with self._send_lock:
+                        self.connection.mav.param_request_read_send(
+                            self.connection.target_system,
+                            self.connection.target_component,
+                            name.encode("ascii")[:16],
+                            -1,
+                        )
+                except Exception:
+                    break
+            deadline = time.monotonic() + max(0.1, float(timeout_s))
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if all(n in self._params for n in names):
+                        break
+                self._param_event.wait(timeout=0.05)
+                self._param_event.clear()
+        with self._lock:
+            return {name: self._params.get(name) for name in names}
 
     def hold(self) -> None:
         """Remain in GUIDED, actively commanding zero velocity (safe without an RC)."""

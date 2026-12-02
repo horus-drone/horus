@@ -7,26 +7,29 @@ import {
   Moon,
   PlugZap,
   QrCode,
-  Save,
   Smartphone,
   Sun,
   Wifi,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { horusApi } from "../api";
 import { buildQrMatrix } from "../qr";
 import type {
+  AiModelOption,
   CapabilityItem,
   McpConfigsResponse,
   PhoneStatus,
+  AutonomyStatus,
   SettingsTab,
   StudioSettingsView,
   StudioStatus,
 } from "../types";
-import { GrounderSection } from "./GrounderSection";
+import { FlightControlEngineSection } from "./FlightControlEngineSection";
+import { SystemPromptSection } from "./SystemPromptSection";
 import { Button } from "./common/Button";
 import { CapabilityRequirements } from "./common/CapabilityRequirements";
 import { CopyCommand } from "./common/CopyCommand";
+import { ModelCombobox } from "./common/ModelCombobox";
 import { Field, Input, PageHeader, Section, Select, StatusBadge } from "./common/Surface";
 import { useToast } from "./common/Toast";
 
@@ -41,6 +44,7 @@ interface Props {
   focusNonce?: number;
   token: string;
   studioStatus: StudioStatus | null;
+  autonomyStatus?: AutonomyStatus | null;
   caps: CapabilityItem[];
   theme: ThemeMode;
   onChangeTheme: (theme: ThemeMode) => void;
@@ -52,6 +56,7 @@ export function SettingsView({
   focusNonce = 0,
   token,
   studioStatus,
+  autonomyStatus = null,
   caps,
   theme,
   onChangeTheme,
@@ -64,12 +69,21 @@ export function SettingsView({
   // General
   const [defaultScene, setDefaultScene] = useState("indoor_sar");
   const [prefer3dView, setPrefer3dView] = useState(false);
-  const [savingGeneral, setSavingGeneral] = useState(false);
+  const [generalSaveState, setGeneralSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const generalSavedTimerRef = useRef<number | null>(null);
+  const generalSaveSeqRef = useRef(0);
 
   // AI & Vision
   const [provider, setProvider] = useState("auto");
   const [model, setModel] = useState("");
+  const [liveModels, setLiveModels] = useState<AiModelOption[]>([]);
+  const [liveDefaultModel, setLiveDefaultModel] = useState("");
+  const [liveModelSource, setLiveModelSource] = useState<"live" | "fallback">("fallback");
+  const [liveModelError, setLiveModelError] = useState<string | null>(null);
+  const [loadingModels, setLoadingModels] = useState(false);
   const [baseUrl, setBaseUrl] = useState("");
+  const draftModelsRef = useRef<Record<string, string>>({});
+  const modelReqSeqRef = useRef(0);
   const [effort, setEffort] = useState("");
   const [ompCommand, setOmpCommand] = useState("omp");
   const [ompModel, setOmpModel] = useState("");
@@ -81,16 +95,43 @@ export function SettingsView({
   const [aiMaxTurns, setAiMaxTurns] = useState(40);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [testingAi, setTestingAi] = useState(false);
-  const [savingAi, setSavingAi] = useState(false);
+  const [aiSaveState, setAiSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const aiSaveTimerRef = useRef<number | null>(null);
+  const aiSavedTimerRef = useRef<number | null>(null);
+  const aiSaveSeqRef = useRef(0);
+  const aiDraftRef = useRef({
+    provider: "auto",
+    model: "",
+    baseUrl: "",
+    effort: "",
+    ompCommand: "omp",
+    ompModel: "",
+    ompThinking: "",
+    claudeCommand: "claude",
+    claudeEffort: "",
+    aiMaxTokens: 8000,
+    aiTimeoutS: 180,
+    aiMaxTurns: 40,
+    apiKey: "",
+  });
   const [mcpConfigs, setMcpConfigs] = useState<McpConfigsResponse | null>(null);
   const [includeMcpToken, setIncludeMcpToken] = useState(false);
   const [copiedId, setCopiedId] = useState("");
+  const [engineRefreshNonce, setEngineRefreshNonce] = useState(0);
 
   // Phone App
   const [phoneBusy, setPhoneBusy] = useState<"start" | "stop" | null>(null);
   const [phoneMode, setPhoneMode] = useState<"lan" | "tailscale">("lan");
   const [phone, setPhone] = useState<PhoneStatus | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      if (aiSaveTimerRef.current !== null) window.clearTimeout(aiSaveTimerRef.current);
+      if (aiSavedTimerRef.current !== null) window.clearTimeout(aiSavedTimerRef.current);
+      if (generalSavedTimerRef.current !== null) window.clearTimeout(generalSavedTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!focusSection || focusNonce <= 0) return;
@@ -103,20 +144,51 @@ export function SettingsView({
       .then((v) => {
         setView(v);
         const s = v.settings;
-        setDefaultScene(s.default_scene || "indoor_sar");
-        setPrefer3dView(Boolean(s.prefer_3d_view));
-        setProvider(s.ai_provider);
-        setModel(s.model);
-        setBaseUrl(s.base_url);
-        setEffort(s.reasoning_effort);
-        setOmpCommand(s.omp_command || "omp");
-        setOmpModel(s.omp_model || "");
-        setOmpThinking(s.omp_thinking || "");
-        setClaudeCommand(s.claude_command || "claude");
-        setClaudeEffort(s.claude_effort || "");
-        setAiMaxTokens(s.ai_max_tokens ?? 8000);
-        setAiTimeoutS(s.ai_timeout_s ?? 180);
-        setAiMaxTurns(s.ai_max_turns ?? 40);
+        const nextScene = s.default_scene || "indoor_sar";
+        const nextPrefer3d = Boolean(s.prefer_3d_view);
+        const nextProvider = s.ai_provider;
+        const nextModel = s.model;
+        const nextBaseUrl = s.base_url;
+        const nextEffort = s.reasoning_effort;
+        const nextOmpCommand = s.omp_command || "omp";
+        const nextOmpModel = s.omp_model || "";
+        const nextOmpThinking = s.omp_thinking || "";
+        const nextClaudeCommand = s.claude_command || "claude";
+        const nextClaudeEffort = s.claude_effort || "";
+        const nextMaxTokens = s.ai_max_tokens ?? 8000;
+        const nextTimeoutS = s.ai_timeout_s ?? 180;
+        const nextMaxTurns = s.ai_max_turns ?? 40;
+
+        setDefaultScene(nextScene);
+        setPrefer3dView(nextPrefer3d);
+        setProvider(nextProvider);
+        setModel(nextModel);
+        draftModelsRef.current[nextProvider] = nextModel;
+        setBaseUrl(nextBaseUrl);
+        setEffort(nextEffort);
+        setOmpCommand(nextOmpCommand);
+        setOmpModel(nextOmpModel);
+        setOmpThinking(nextOmpThinking);
+        setClaudeCommand(nextClaudeCommand);
+        setClaudeEffort(nextClaudeEffort);
+        setAiMaxTokens(nextMaxTokens);
+        setAiTimeoutS(nextTimeoutS);
+        setAiMaxTurns(nextMaxTurns);
+        aiDraftRef.current = {
+          provider: nextProvider,
+          model: nextModel,
+          baseUrl: nextBaseUrl,
+          effort: nextEffort,
+          ompCommand: nextOmpCommand,
+          ompModel: nextOmpModel,
+          ompThinking: nextOmpThinking,
+          claudeCommand: nextClaudeCommand,
+          claudeEffort: nextClaudeEffort,
+          aiMaxTokens: nextMaxTokens,
+          aiTimeoutS: nextTimeoutS,
+          aiMaxTurns: nextMaxTurns,
+          apiKey: "",
+        };
       })
       .catch(() => {});
 
@@ -133,66 +205,204 @@ export function SettingsView({
     horusApi.getMcpConfigs(token, includeMcpToken).then(setMcpConfigs).catch(() => {});
   }, [token, includeMcpToken, studioStatus?.mcp_url]);
 
+  const fetchProviderModels = useCallback(
+    async (targetProvider: string, customUrl?: string, unsavedApiKey?: string) => {
+      const reqId = ++modelReqSeqRef.current;
+      if (targetProvider === "omp" || targetProvider === "claude-code") {
+        setLiveModels([]);
+        setLiveDefaultModel("");
+        setLiveModelError(null);
+        setLoadingModels(false);
+        return;
+      }
+      setLoadingModels(true);
+      try {
+        const useUrl =
+          targetProvider === "custom" || targetProvider === "openai" || targetProvider === "anthropic";
+        const res = await horusApi.getAiModels(
+          token,
+          targetProvider,
+          useUrl ? customUrl?.trim() || undefined : undefined,
+          unsavedApiKey?.trim() || undefined,
+        );
+        if (reqId !== modelReqSeqRef.current) return;
+        setLiveModels(res.models || []);
+        setLiveDefaultModel(res.default_model || "");
+        setLiveModelSource(res.source);
+        setLiveModelError(res.error);
+      } catch (e: unknown) {
+        if (reqId !== modelReqSeqRef.current) return;
+        setLiveModels([]);
+        setLiveModelSource("fallback");
+        setLiveModelError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (reqId === modelReqSeqRef.current) {
+          setLoadingModels(false);
+        }
+      }
+    },
+    [token],
+  );
+
+  useEffect(() => {
+    const delayMs = apiKeyInput.trim() || baseUrl.trim() ? 350 : 0;
+    const timer = window.setTimeout(() => {
+      void fetchProviderModels(provider, baseUrl, apiKeyInput);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [provider, baseUrl, apiKeyInput, engineRefreshNonce, fetchProviderModels]);
+
   const secretKeyForProvider = (p: string): string | null => {
     if (p === "openai") return "OPENAI_API_KEY";
     if (p === "anthropic") return "ANTHROPIC_API_KEY";
     if (p === "gemini") return "GEMINI_API_KEY";
     if (p === "openrouter") return "OPENROUTER_API_KEY";
+    if (p === "groq") return "GROQ_API_KEY";
     if (p === "custom") return "CUSTOM_API_KEY";
     return null;
   };
 
-  const saveGeneral = async () => {
-    setSavingGeneral(true);
-    try {
-      const updated = await horusApi.putStudioSettings(token, {
-        default_scene: defaultScene,
-        prefer_3d_view: prefer3dView,
-        theme: theme === "light" ? "light" : "dark",
-      });
-      setView(updated);
-      onUpdated();
-      toast.success("General preferences saved");
-    } catch (e: unknown) {
-      toast.error("Failed to save general settings", e instanceof Error ? e.message : String(e));
-    } finally {
-      setSavingGeneral(false);
+  const persistGeneral = useCallback(
+    async (
+      overrides?: Partial<{ defaultScene: string; prefer3dView: boolean; theme: ThemeMode }>,
+    ) => {
+      const nextScene = overrides?.defaultScene ?? defaultScene;
+      const nextPrefer3d = overrides?.prefer3dView ?? prefer3dView;
+      const nextTheme = overrides?.theme ?? theme;
+      const seq = ++generalSaveSeqRef.current;
+      setGeneralSaveState("saving");
+      try {
+        const updated = await horusApi.putStudioSettings(token, {
+          default_scene: nextScene,
+          prefer_3d_view: nextPrefer3d,
+          theme: nextTheme === "light" ? "light" : "dark",
+        });
+        if (seq !== generalSaveSeqRef.current) return;
+        setView(updated);
+        setGeneralSaveState("saved");
+        if (generalSavedTimerRef.current !== null) {
+          window.clearTimeout(generalSavedTimerRef.current);
+        }
+        generalSavedTimerRef.current = window.setTimeout(() => {
+          setGeneralSaveState((prev) => (prev === "saved" ? "idle" : prev));
+        }, 2000);
+        onUpdated();
+      } catch (e: unknown) {
+        if (seq === generalSaveSeqRef.current) {
+          setGeneralSaveState("error");
+        }
+        toast.error("Failed to save general settings", e instanceof Error ? e.message : String(e));
+      }
+    },
+    [defaultScene, prefer3dView, theme, token, onUpdated, toast],
+  );
+
+  const persistAiSettings = useCallback(
+    async (overrides?: Partial<typeof aiDraftRef.current>) => {
+      if (aiSaveTimerRef.current !== null) {
+        window.clearTimeout(aiSaveTimerRef.current);
+        aiSaveTimerRef.current = null;
+      }
+      const next = {
+        ...aiDraftRef.current,
+        ...overrides,
+      };
+      aiDraftRef.current = next;
+      const seq = ++aiSaveSeqRef.current;
+      setAiSaveState("saving");
+      try {
+        const secrets: Record<string, string> = {};
+        const sk = secretKeyForProvider(next.provider);
+        const keyTrimmed = next.apiKey.trim();
+        if (sk && keyTrimmed) secrets[sk] = keyTrimmed;
+        const updated = await horusApi.putStudioSettings(token, {
+          ai_provider: next.provider,
+          model: next.model,
+          base_url:
+            next.provider === "custom" || next.provider === "openai" || next.provider === "anthropic"
+              ? next.baseUrl
+              : "",
+          reasoning_effort: next.effort,
+          claude_command: next.claudeCommand,
+          claude_effort: next.claudeEffort,
+          omp_command: next.ompCommand,
+          omp_model: next.ompModel,
+          omp_thinking: next.ompThinking,
+          ai_max_tokens: next.aiMaxTokens,
+          ai_timeout_s: next.aiTimeoutS,
+          ai_max_turns: next.aiMaxTurns,
+          ...(Object.keys(secrets).length ? { secrets } : {}),
+        });
+        if (seq !== aiSaveSeqRef.current) return;
+        setView(updated);
+        if (keyTrimmed && aiDraftRef.current.apiKey.trim() === keyTrimmed) {
+          aiDraftRef.current.apiKey = "";
+          setApiKeyInput("");
+          setEngineRefreshNonce((n) => n + 1);
+        }
+        setAiSaveState("saved");
+        if (aiSavedTimerRef.current !== null) window.clearTimeout(aiSavedTimerRef.current);
+        aiSavedTimerRef.current = window.setTimeout(() => {
+          setAiSaveState((prev) => (prev === "saved" ? "idle" : prev));
+        }, 2000);
+        onUpdated();
+      } catch (e: unknown) {
+        if (seq === aiSaveSeqRef.current) {
+          setAiSaveState("error");
+        }
+        toast.error("Failed to save AI settings", e instanceof Error ? e.message : String(e));
+      }
+    },
+    [token, onUpdated, toast],
+  );
+
+  const scheduleAiSave = (overrides?: Partial<typeof aiDraftRef.current>, delayMs = 550) => {
+    if (overrides) {
+      aiDraftRef.current = { ...aiDraftRef.current, ...overrides };
+    }
+    if (aiSaveTimerRef.current !== null) {
+      window.clearTimeout(aiSaveTimerRef.current);
+    }
+    aiSaveTimerRef.current = window.setTimeout(() => {
+      aiSaveTimerRef.current = null;
+      void persistAiSettings();
+    }, delayMs);
+  };
+
+  const flushAiSave = async () => {
+    if (aiSaveTimerRef.current !== null) {
+      window.clearTimeout(aiSaveTimerRef.current);
+      aiSaveTimerRef.current = null;
+      await persistAiSettings();
     }
   };
 
-  const saveAiSettings = async () => {
-    setSavingAi(true);
-    try {
-      const secrets: Record<string, string> = {};
-      const sk = secretKeyForProvider(provider);
-      if (sk && apiKeyInput.trim()) secrets[sk] = apiKeyInput.trim();
-      const updated = await horusApi.putStudioSettings(token, {
-        ai_provider: provider,
-        model,
-        base_url: baseUrl,
-        reasoning_effort: effort,
-        claude_command: claudeCommand,
-        claude_effort: claudeEffort,
-        omp_command: ompCommand,
-        omp_model: ompModel,
-        omp_thinking: ompThinking,
-        ai_max_tokens: aiMaxTokens,
-        ai_timeout_s: aiTimeoutS,
-        ai_max_turns: aiMaxTurns,
-        ...(Object.keys(secrets).length ? { secrets } : {}),
-      });
-      setView(updated);
-      setApiKeyInput("");
-      onUpdated();
-      toast.success("AI settings saved", updated.ai_status.detail);
-    } catch (e: unknown) {
-      toast.error("Failed to save AI settings", e instanceof Error ? e.message : String(e));
-    } finally {
-      setSavingAi(false);
-    }
+  const handleSelectProvider = (nextProvider: string) => {
+    draftModelsRef.current[provider] = model;
+    const nextModel = draftModelsRef.current[nextProvider] ?? "";
+    setProvider(nextProvider);
+    setModel(nextModel);
+    setApiKeyInput("");
+    setLiveModels([]);
+    setLiveDefaultModel("");
+    setLiveModelError(null);
+    aiDraftRef.current = {
+      ...aiDraftRef.current,
+      provider: nextProvider,
+      model: nextModel,
+      apiKey: "",
+    };
+    void persistAiSettings({ provider: nextProvider, model: nextModel, apiKey: "" });
+  };
+
+  const handleSelectModel = (nextModel: string) => {
+    setModel(nextModel);
+    draftModelsRef.current[provider] = nextModel;
+    scheduleAiSave({ model: nextModel }, 350);
   };
 
   const handleTestAi = async () => {
+    await flushAiSave();
     setTestingAi(true);
     try {
       const r = await horusApi.testAi(token);
@@ -246,10 +456,22 @@ export function SettingsView({
     <div className="mx-auto flex w-full max-w-4xl flex-col gap-10 px-6 py-8">
       <PageHeader
         title="Settings"
-        description="Set up the AI that flies your drone, connect your own AI tools, and tune how Studio looks."
+        description="Choose the Flight Control Engine, configure your AI Pilot, and connect external MCP agents."
       />
 
-      {/* 1. AI PILOT (main) */}
+      {/* 1. FLIGHT CONTROL ENGINE (Layer 2 + Unified Target Grounding) */}
+      <FlightControlEngineSection
+        token={token}
+        initialStatus={autonomyStatus}
+        refreshNonce={engineRefreshNonce}
+        grounderCap={grounderCap}
+        onUpdated={() => {
+          setEngineRefreshNonce((n) => n + 1);
+          onUpdated();
+        }}
+      />
+
+      {/* 2. AI PILOT (Layer 1) */}
       <div id="settings-ai" className="scroll-mt-20 flex flex-col gap-8">
         <Section
           title="AI Pilot"
@@ -272,18 +494,19 @@ export function SettingsView({
               >
                 Connect External Agents (MCP)
               </button>{" "}
-              section below and set up MCP for your agents too — then Claude Code, Codex, Cursor, or any
+              section below and set up MCP for your agents too, so Claude Code, Codex, Cursor, or any
               MCP-capable harness can fly the drone alongside the built-in pilot.
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="Provider" hint="where the AI runs">
-                <Select value={provider} onChange={(e) => setProvider(e.target.value)}>
+                <Select value={provider} onChange={(e) => handleSelectProvider(e.target.value)}>
                   <option value="auto">Auto-detect (from env or saved keys)</option>
                   <option value="openai">OpenAI</option>
                   <option value="anthropic">Anthropic</option>
                   <option value="gemini">Google Gemini</option>
                   <option value="openrouter">OpenRouter</option>
+                  <option value="groq">Groq</option>
                   <option value="custom">Ollama / Custom OpenAI URL</option>
                   <option value="omp">OMP / Pi Agent CLI</option>
                   <option value="claude-code">Claude Code CLI</option>
@@ -291,16 +514,40 @@ export function SettingsView({
               </Field>
 
               {provider !== "omp" && provider !== "claude-code" && (
-                <Field label="Model" hint="leave blank for provider default">
-                  <Input value={model} onChange={(e) => setModel(e.target.value)} placeholder="gpt-4.1 / gemini-2.5-flash" />
+                <Field
+                  label="Model"
+                  hint={
+                    liveModelSource === "live"
+                      ? `live (${liveModels.length} models)`
+                      : liveModelError || "searchable list or custom ID"
+                  }
+                >
+                  <ModelCombobox
+                    value={model}
+                    defaultModel={liveDefaultModel}
+                    options={liveModels}
+                    loading={loadingModels}
+                    onChange={handleSelectModel}
+                    onRefresh={() => void fetchProviderModels(provider, baseUrl, apiKeyInput)}
+                    statusHint={
+                      liveModelSource === "live"
+                        ? `Live ${provider} catalog (${liveModels.length} models)`
+                        : liveModelError
+                    }
+                  />
                 </Field>
               )}
 
-              {(provider === "custom" || provider === "openai" || provider === "auto") && (
+              {(provider === "custom" || provider === "openai" || provider === "anthropic") && (
                 <Field label="Server URL" hint="only for Ollama, vLLM, or proxies">
                   <Input
                     value={baseUrl}
-                    onChange={(e) => setBaseUrl(e.target.value)}
+                    onChange={(e) => {
+                      const nextUrl = e.target.value;
+                      setBaseUrl(nextUrl);
+                      scheduleAiSave({ baseUrl: nextUrl }, 550);
+                    }}
+                    onBlur={() => void flushAiSave()}
                     placeholder="http://127.0.0.1:11434/v1"
                   />
                 </Field>
@@ -308,7 +555,14 @@ export function SettingsView({
 
               {provider !== "omp" && provider !== "claude-code" && (
                 <Field label="Thinking Effort" hint="higher = slower but more careful">
-                  <Select value={effort} onChange={(e) => setEffort(e.target.value)}>
+                  <Select
+                    value={effort}
+                    onChange={(e) => {
+                      const nextEffort = e.target.value;
+                      setEffort(nextEffort);
+                      void persistAiSettings({ effort: nextEffort });
+                    }}
+                  >
                     <option value="">Default</option>
                     <option value="low">Low (faster)</option>
                     <option value="medium">Medium</option>
@@ -326,7 +580,12 @@ export function SettingsView({
                 <Input
                   type="password"
                   value={apiKeyInput}
-                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  onChange={(e) => {
+                    const nextKey = e.target.value;
+                    setApiKeyInput(nextKey);
+                    scheduleAiSave({ apiKey: nextKey }, 550);
+                  }}
+                  onBlur={() => void flushAiSave()}
                   placeholder="Paste API key to save or replace"
                 />
               </Field>
@@ -337,23 +596,61 @@ export function SettingsView({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[14px] font-medium text-primary">OMP / Pi CLI Settings</span>
                   <div className="flex gap-2">
-                    <Button size="sm" variant={ompCommand === "omp" ? "primary" : "secondary"} onClick={() => setOmpCommand("omp")}>
+                    <Button
+                      size="sm"
+                      variant={ompCommand === "omp" ? "primary" : "secondary"}
+                      onClick={() => {
+                        setOmpCommand("omp");
+                        void persistAiSettings({ ompCommand: "omp" });
+                      }}
+                    >
                       Use omp
                     </Button>
-                    <Button size="sm" variant={ompCommand === "pi" ? "primary" : "secondary"} onClick={() => setOmpCommand("pi")}>
+                    <Button
+                      size="sm"
+                      variant={ompCommand === "pi" ? "primary" : "secondary"}
+                      onClick={() => {
+                        setOmpCommand("pi");
+                        void persistAiSettings({ ompCommand: "pi" });
+                      }}
+                    >
                       Use pi
                     </Button>
                   </div>
                 </div>
                 <div className="grid gap-4 sm:grid-cols-3">
                   <Field label="Binary Command" hint="executable on PATH">
-                    <Input value={ompCommand} onChange={(e) => setOmpCommand(e.target.value)} />
+                    <Input
+                      value={ompCommand}
+                      onChange={(e) => {
+                        const nextCmd = e.target.value;
+                        setOmpCommand(nextCmd);
+                        scheduleAiSave({ ompCommand: nextCmd }, 550);
+                      }}
+                      onBlur={() => void flushAiSave()}
+                    />
                   </Field>
                   <Field label="Model Pattern" hint="optional override">
-                    <Input value={ompModel} onChange={(e) => setOmpModel(e.target.value)} placeholder="CLI default" />
+                    <Input
+                      value={ompModel}
+                      onChange={(e) => {
+                        const nextOmpModel = e.target.value;
+                        setOmpModel(nextOmpModel);
+                        scheduleAiSave({ ompModel: nextOmpModel }, 550);
+                      }}
+                      onBlur={() => void flushAiSave()}
+                      placeholder="CLI default"
+                    />
                   </Field>
                   <Field label="Thinking Level">
-                    <Select value={ompThinking} onChange={(e) => setOmpThinking(e.target.value)}>
+                    <Select
+                      value={ompThinking}
+                      onChange={(e) => {
+                        const nextThinking = e.target.value;
+                        setOmpThinking(nextThinking);
+                        void persistAiSettings({ ompThinking: nextThinking });
+                      }}
+                    >
                       <option value="">Default</option>
                       <option value="off">off</option>
                       <option value="minimal">minimal</option>
@@ -371,10 +668,25 @@ export function SettingsView({
             {provider === "claude-code" && (
               <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
                 <Field label="Claude Binary" hint="executable on PATH">
-                  <Input value={claudeCommand} onChange={(e) => setClaudeCommand(e.target.value)} />
+                  <Input
+                    value={claudeCommand}
+                    onChange={(e) => {
+                      const nextCmd = e.target.value;
+                      setClaudeCommand(nextCmd);
+                      scheduleAiSave({ claudeCommand: nextCmd }, 550);
+                    }}
+                    onBlur={() => void flushAiSave()}
+                  />
                 </Field>
                 <Field label="Effort" hint="Claude reasoning level">
-                  <Select value={claudeEffort} onChange={(e) => setClaudeEffort(e.target.value)}>
+                  <Select
+                    value={claudeEffort}
+                    onChange={(e) => {
+                      const nextClaudeEffort = e.target.value;
+                      setClaudeEffort(nextClaudeEffort);
+                      void persistAiSettings({ claudeEffort: nextClaudeEffort });
+                    }}
+                  >
                     <option value="">Default</option>
                     <option value="low">low</option>
                     <option value="medium">medium</option>
@@ -396,7 +708,12 @@ export function SettingsView({
                     min={1000}
                     max={32000}
                     value={aiMaxTokens}
-                    onChange={(e) => setAiMaxTokens(Number(e.target.value))}
+                    onChange={(e) => {
+                      const nextVal = Number(e.target.value);
+                      setAiMaxTokens(nextVal);
+                      scheduleAiSave({ aiMaxTokens: nextVal }, 550);
+                    }}
+                    onBlur={() => void flushAiSave()}
                   />
                 </Field>
                 <Field label="Turn Timeout (s)" hint="30 to 600s">
@@ -405,7 +722,12 @@ export function SettingsView({
                     min={30}
                     max={600}
                     value={aiTimeoutS}
-                    onChange={(e) => setAiTimeoutS(Number(e.target.value))}
+                    onChange={(e) => {
+                      const nextVal = Number(e.target.value);
+                      setAiTimeoutS(nextVal);
+                      scheduleAiSave({ aiTimeoutS: nextVal }, 550);
+                    }}
+                    onBlur={() => void flushAiSave()}
                   />
                 </Field>
                 <Field label="Max Agent Turns" hint="5 to 100 tool loops">
@@ -414,34 +736,51 @@ export function SettingsView({
                     min={5}
                     max={100}
                     value={aiMaxTurns}
-                    onChange={(e) => setAiMaxTurns(Number(e.target.value))}
+                    onChange={(e) => {
+                      const nextVal = Number(e.target.value);
+                      setAiMaxTurns(nextVal);
+                      scheduleAiSave({ aiMaxTurns: nextVal }, 550);
+                    }}
+                    onBlur={() => void flushAiSave()}
                   />
                 </Field>
               </div>
             </details>
 
-            <div className="flex flex-wrap justify-end gap-2 border-t border-border pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+              <span className="text-[12px] text-muted">
+                {aiSaveState === "saving"
+                  ? "Saving..."
+                  : aiSaveState === "saved"
+                    ? "Saved"
+                    : aiSaveState === "error"
+                      ? "Save failed"
+                      : ""}
+              </span>
               <Button loading={testingAi} onClick={() => void handleTestAi()}>
                 {!testingAi && <PlugZap size={14} />} {testingAi ? "Testing…" : "Test Connection"}
-              </Button>
-              <Button variant="primary" loading={savingAi} onClick={() => void saveAiSettings()}>
-                {!savingAi && <Save size={14} />} {savingAi ? "Saving…" : "Save AI Settings"}
               </Button>
             </div>
           </div>
         </Section>
 
-
-        <GrounderSection token={token} grounderCap={grounderCap} onSaved={onUpdated} />
+        <SystemPromptSection
+          token={token}
+          refreshNonce={engineRefreshNonce}
+          onSaved={() => {
+            setEngineRefreshNonce((n) => n + 1);
+            onUpdated();
+          }}
+        />
       </div>
 
-      {/* 2. EXTERNAL AI TOOLS */}
+      {/* 3. CONNECT EXTERNAL AGENTS (MCP) */}
       <div id="settings-mcp" className="scroll-mt-20 flex flex-col gap-6">
         <Section
           title="Connect External Agents (MCP)"
           description={
             mcpConfigs
-              ? `Persistent Drone board endpoint: ${mcpConfigs.mcp_url} (${hasLiveMcpSession ? "session running" : "idle · token ready"}). Add once to your harness.`
+              ? `Persistent Drone board endpoint: ${mcpConfigs.mcp_url} (${hasLiveMcpSession ? "session running" : "idle · token ready"}). External MCP agents automatically use the active Flight Control Engine selected above.`
               : "Loading MCP configurations…"
           }
           action={
@@ -497,9 +836,15 @@ export function SettingsView({
           title="Appearance & Startup"
           description="Choose the theme and what opens first when you launch a world."
           action={
-            <Button size="sm" variant="primary" loading={savingGeneral} onClick={() => void saveGeneral()}>
-              {!savingGeneral && <Save size={13} />} {savingGeneral ? "Saving…" : "Save"}
-            </Button>
+            generalSaveState !== "idle" ? (
+              <span className="text-[12px] text-muted">
+                {generalSaveState === "saving"
+                  ? "Saving..."
+                  : generalSaveState === "saved"
+                    ? "Saved"
+                    : "Save failed"}
+              </span>
+            ) : undefined
           }
         >
           <div className="flex flex-col gap-5 rounded-[10px] border border-border bg-surface p-5">
@@ -519,7 +864,10 @@ export function SettingsView({
                       key={opt.id}
                       size="sm"
                       variant={theme === opt.id ? "primary" : "secondary"}
-                      onClick={() => onChangeTheme(opt.id)}
+                      onClick={() => {
+                        onChangeTheme(opt.id);
+                        void persistGeneral({ theme: opt.id });
+                      }}
                     >
                       <Icon size={14} /> {opt.label}
                     </Button>
@@ -530,7 +878,14 @@ export function SettingsView({
 
             <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
               <Field label="Starting World" hint="the 3D world suggested first">
-                <Select value={defaultScene} onChange={(e) => setDefaultScene(e.target.value)}>
+                <Select
+                  value={defaultScene}
+                  onChange={(e) => {
+                    const nextScene = e.target.value;
+                    setDefaultScene(nextScene);
+                    void persistGeneral({ defaultScene: nextScene });
+                  }}
+                >
                   {(studioStatus?.scenes || [
                     { name: "indoor_sar", title: "Indoor SAR Room" },
                     { name: "forest_sar", title: "Forest Search & Rescue" },
@@ -547,7 +902,11 @@ export function SettingsView({
               <Field label="Starting View" hint="what you see when a world launches">
                 <Select
                   value={prefer3dView ? "3d" : "camera"}
-                  onChange={(e) => setPrefer3dView(e.target.value === "3d")}
+                  onChange={(e) => {
+                    const nextPrefer = e.target.value === "3d";
+                    setPrefer3dView(nextPrefer);
+                    void persistGeneral({ prefer3dView: nextPrefer });
+                  }}
                 >
                   <option value="camera">Drone Camera Feed</option>
                   <option value="3d">3D Spectator View (with ToF beams)</option>

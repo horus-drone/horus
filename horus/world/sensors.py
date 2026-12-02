@@ -77,6 +77,7 @@ class WorldSensors:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._booted = time.monotonic()
+        self._last_gimbal_step_ts: float | None = None
 
     def start(self) -> None:
         if self._gimbal is None and self.gimbal_connection:
@@ -102,10 +103,13 @@ class WorldSensors:
 
     def step_once(self) -> None:
         """Apply latest gimbal setpoint and send one 7-beam ToF + gimbal status tick."""
+        now = time.monotonic()
+        dt_s = 1.0 / self.rate_hz if self._last_gimbal_step_ts is None else min(0.2, max(1e-3, now - self._last_gimbal_step_ts))
+        self._last_gimbal_step_ts = now
         if self._gimbal is not None:
             target = self._gimbal.target()
             if target is not None:
-                self.world.set_gimbal(target[0], target[1])
+                self.world.step_gimbal_toward(target[0], target[1], dt_s)
             pitch_deg, yaw_deg = self.world.gimbal_angles()
             try:
                 self._gimbal.publish(pitch_deg, 0.0, yaw_deg)

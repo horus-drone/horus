@@ -20,7 +20,12 @@ SECRET_KEYS = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "GEMINI_API_KEY",
+    "GEMINI_ROBOTICS_API_KEY",
+    "MOONDREAM_API_KEY",
+    "AUTONOMY_LOCAL_API_KEY",
+    "ROBOTICS_LOCAL_API_KEY",
     "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
     "CUSTOM_API_KEY",
     "REMOTE_MCP_TOKEN",
     "HORUS_MCP_TOKEN",
@@ -28,15 +33,55 @@ SECRET_KEYS = (
 
 GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 
 DEFAULT_MODELS = {
     "openai": "gpt-4.1",
     "anthropic": "claude-sonnet-4-20250514",
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.8-flash",
     "openrouter": "openai/gpt-4.1",
+    "groq": "meta-llama/llama-4-scout-17b-16e-instruct",
     "custom": "qwen2.5:14b",
     "claude-code": "sonnet",
     "omp": "default",
+}
+
+FALLBACK_PROVIDER_MODELS: dict[str, list[dict[str, str]]] = {
+    "gemini": [
+        {"id": "gemini-3.8-flash", "label": "Gemini 3.8 Flash (recommended)"},
+        {"id": "gemini-flash-latest", "label": "Gemini Flash Latest"},
+        {"id": "gemini-3.5-flash", "label": "Gemini 3.5 Flash"},
+        {"id": "gemini-3.5-flash-lite", "label": "Gemini 3.5 Flash-Lite"},
+        {"id": "gemini-3-flash-preview", "label": "Gemini 3 Flash Preview"},
+        {"id": "gemini-3.1-pro-preview", "label": "Gemini 3.1 Pro Preview"},
+        {"id": "gemini-pro-latest", "label": "Gemini Pro Latest"},
+    ],
+    "groq": [
+        {"id": "meta-llama/llama-4-scout-17b-16e-instruct", "label": "Llama 4 Scout 17B"},
+        {"id": "meta-llama/llama-4-maverick-17b-128e-instruct", "label": "Llama 4 Maverick 17B"},
+        {"id": "qwen/qwen3-32b", "label": "Qwen 3 32B"},
+        {"id": "llama-3.3-70b-versatile", "label": "Llama 3.3 70B Versatile"},
+    ],
+    "openrouter": [
+        {"id": "openai/gpt-4.1", "label": "OpenAI GPT-4.1"},
+        {"id": "anthropic/claude-sonnet-4", "label": "Anthropic Claude Sonnet 4"},
+        {"id": "google/gemini-2.5-flash", "label": "Google Gemini 2.5 Flash"},
+    ],
+    "openai": [
+        {"id": "gpt-4.1", "label": "GPT-4.1"},
+        {"id": "gpt-4.1-mini", "label": "GPT-4.1 Mini"},
+        {"id": "gpt-4o", "label": "GPT-4o"},
+        {"id": "o3-mini", "label": "o3-mini"},
+    ],
+    "anthropic": [
+        {"id": "claude-sonnet-4-20250514", "label": "Claude Sonnet 4"},
+        {"id": "claude-3-7-sonnet-latest", "label": "Claude 3.7 Sonnet"},
+        {"id": "claude-3-5-haiku-latest", "label": "Claude 3.5 Haiku"},
+    ],
+    "custom": [
+        {"id": "qwen2.5:14b", "label": "Qwen 2.5 14B"},
+        {"id": "qwen3.5:4b", "label": "Qwen 3.5 4B"},
+    ],
 }
 
 
@@ -54,7 +99,7 @@ def mask_secret(value: str | None) -> str | None:
 class StudioSettings:
     """Operator-editable non-secret HORUS Studio preferences."""
 
-    ai_provider: str = "auto"  # auto | openai | anthropic | gemini | openrouter | custom | claude-code | omp
+    ai_provider: str = "auto"  # auto | openai | anthropic | gemini | openrouter | groq | custom | claude-code | omp
     model: str = ""
     base_url: str = ""
     reasoning_effort: str = ""  # "" | low | medium | high | xhigh | max
@@ -67,9 +112,9 @@ class StudioSettings:
     prefer_3d_view: bool = False
     theme: str = "dark"
     # Flight & Vision tuning applied to Studio-launched sessions
-    flight_speed_m_s: float = 1.2
-    vertical_speed_m_s: float = 0.5
-    turn_rate_deg_s: float = 30.0
+    flight_speed_m_s: float = 2.5
+    vertical_speed_m_s: float = 1.5
+    turn_rate_deg_s: float = 45.0
     arrival_tolerance_m: float = 0.25
     command_ttl_s: float = 30.0
     link_loss_rth_delay_s: float = 30.0
@@ -90,20 +135,39 @@ class StudioSettings:
     ai_max_turns: int = 40
     grounder_url: str = "http://127.0.0.1:8100"
     grounder_backend: str = "auto"  # auto | cloud-vlm | grounding-dino-tiny | owlv2-base-patch16-ensemble
+    # Layer 2 Flight Control Engine ("classic" | "autonomy")
+    control_system: str = "classic"
+    environment_mode: str = "indoor"
+    autonomy_grounding_provider: str = "agent"  # agent | moondream | gemini | local
+    autonomy_sam2_size: str = "sam2.1-hiera-small"  # sam2.1-hiera-tiny | sam2.1-hiera-small | sam2.1-hiera-base-plus
+    autonomy_local_mode: str = "managed"  # managed | external
+    autonomy_local_model_dir: str = "qwen3.5-4b"
+    autonomy_local_base_url: str = "http://127.0.0.1:11434/v1"
+    autonomy_local_model: str = "qwen3.5:4b"
+    autonomy_local_coord_format: str = "auto"  # auto | xyxy | yxyx
+    autonomy_max_calls_per_skill: int = 8
+    autonomy_max_calls_per_mission: int = 25
+    autonomy_reanchor_cooldown_s: float = 6.0
+    autonomy_verify_interval_s: float = 10.0
+    custom_system_prompt_classic: str | None = None
+    custom_system_prompt_autonomy: str | None = None
     recent_hardware: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "StudioSettings":
-        def _num(key: str, default: float, lo: float, hi: float) -> float:
-            raw = data.get(key, default)
+        def _pick(key: str, legacy_key: str, default: Any = None) -> Any:
+            return data[key] if key in data else data.get(legacy_key, default)
+
+        def _num(key: str, default: float, lo: float, hi: float, *, legacy_key: str | None = None) -> float:
+            raw = data[key] if key in data else (data.get(legacy_key, default) if legacy_key else default)
             try:
                 val = float(raw)
             except (TypeError, ValueError):
                 return default
             return max(lo, min(hi, val))
 
-        def _int(key: str, default: int, lo: int, hi: int) -> int:
-            raw = data.get(key, default)
+        def _int(key: str, default: int, lo: int, hi: int, *, legacy_key: str | None = None) -> int:
+            raw = data[key] if key in data else (data.get(legacy_key, default) if legacy_key else default)
             try:
                 val = int(round(float(raw)))
             except (TypeError, ValueError):
@@ -116,6 +180,30 @@ class StudioSettings:
             if raw_gb in {"auto", "cloud-vlm", "grounding-dino-tiny", "owlv2-base-patch16-ensemble"}
             else "auto"
         )
+        raw_cs = str(data.get("control_system", "classic") or "classic").strip().lower()
+        control_system = (
+            "autonomy"
+            if raw_cs in {"autonomy", "autonomous", "robotics", "gemini_robotics"}
+            else "classic"
+        )
+        raw_env = str(data.get("environment_mode", "indoor") or "indoor").strip().lower()
+        environment_mode = raw_env if raw_env in {"indoor", "outdoor"} else "indoor"
+        raw_gp = str(_pick("autonomy_grounding_provider", "robotics_grounding_provider", "agent") or "agent").strip().lower()
+        grounding_provider = raw_gp if raw_gp in {"agent", "moondream", "gemini", "local"} else "agent"
+        from horus.autonomy.models import normalize_sam2_size
+
+        sam2_size = normalize_sam2_size(_pick("autonomy_sam2_size", "robotics_sam2_size"))
+        raw_lm = str(_pick("autonomy_local_mode", "robotics_local_mode", "managed") or "managed").strip().lower()
+        local_mode = raw_lm if raw_lm in {"managed", "external"} else "managed"
+        local_model_dir = str(_pick("autonomy_local_model_dir", "robotics_local_model_dir", "qwen3.5-4b") or "qwen3.5-4b").strip()
+        local_base_url = str(_pick("autonomy_local_base_url", "robotics_local_base_url", "http://127.0.0.1:11434/v1") or "http://127.0.0.1:11434/v1").strip()
+        local_model = str(_pick("autonomy_local_model", "robotics_local_model", "qwen3.5:4b") or "qwen3.5:4b").strip()
+        raw_cf = str(_pick("autonomy_local_coord_format", "robotics_local_coord_format", "auto") or "auto").strip().lower()
+        local_coord_format = raw_cf if raw_cf in {"auto", "xyxy", "yxyx"} else "auto"
+        raw_pc = data.get("custom_system_prompt_classic")
+        prompt_classic = str(raw_pc).strip() if isinstance(raw_pc, str) and raw_pc.strip() else None
+        raw_pa = _pick("custom_system_prompt_autonomy", "custom_system_prompt_robotics")
+        prompt_autonomy = str(raw_pa).strip() if isinstance(raw_pa, str) and raw_pa.strip() else None
 
         return cls(
             ai_provider=str(data.get("ai_provider", "auto") or "auto"),
@@ -130,9 +218,9 @@ class StudioSettings:
             default_scene=str(data.get("default_scene", "indoor_sar") or "indoor_sar"),
             prefer_3d_view=bool(data.get("prefer_3d_view", False)),
             theme="light" if data.get("theme") == "light" else "dark",
-            flight_speed_m_s=_num("flight_speed_m_s", 1.2, 0.3, 12.0),
-            vertical_speed_m_s=_num("vertical_speed_m_s", 0.5, 0.2, 3.0),
-            turn_rate_deg_s=_num("turn_rate_deg_s", 30.0, 10.0, 120.0),
+            flight_speed_m_s=_num("flight_speed_m_s", 2.5, 0.3, 12.0),
+            vertical_speed_m_s=_num("vertical_speed_m_s", 1.5, 0.2, 3.0),
+            turn_rate_deg_s=_num("turn_rate_deg_s", 45.0, 10.0, 120.0),
             arrival_tolerance_m=_num("arrival_tolerance_m", 0.25, 0.1, 2.0),
             command_ttl_s=_num("command_ttl_s", 30.0, 5.0, 120.0),
             link_loss_rth_delay_s=_num("link_loss_rth_delay_s", 30.0, 3.0, 300.0),
@@ -153,6 +241,21 @@ class StudioSettings:
             ai_max_turns=_int("ai_max_turns", 40, 5, 100),
             grounder_url=str(data.get("grounder_url", "http://127.0.0.1:8100") or "").strip(),
             grounder_backend=grounder_backend,
+            control_system=control_system,
+            environment_mode=environment_mode,
+            autonomy_grounding_provider=grounding_provider,
+            autonomy_sam2_size=sam2_size,
+            autonomy_local_mode=local_mode,
+            autonomy_local_model_dir=local_model_dir,
+            autonomy_local_base_url=local_base_url,
+            autonomy_local_model=local_model,
+            autonomy_local_coord_format=local_coord_format,
+            autonomy_max_calls_per_skill=_int("autonomy_max_calls_per_skill", 8, 1, 50, legacy_key="robotics_max_calls_per_skill"),
+            autonomy_max_calls_per_mission=_int("autonomy_max_calls_per_mission", 25, 1, 200, legacy_key="robotics_max_calls_per_mission"),
+            autonomy_reanchor_cooldown_s=_num("autonomy_reanchor_cooldown_s", 6.0, 1.0, 60.0, legacy_key="robotics_reanchor_cooldown_s"),
+            autonomy_verify_interval_s=_num("autonomy_verify_interval_s", 10.0, 0.0, 120.0, legacy_key="robotics_verify_interval_s"),
+            custom_system_prompt_classic=prompt_classic,
+            custom_system_prompt_autonomy=prompt_autonomy,
             recent_hardware=list(data.get("recent_hardware") or [])[:8],
         )
 
@@ -255,6 +358,8 @@ class StudioSettingsStore:
                 provider = "gemini"
             elif self.get_secret("OPENROUTER_API_KEY"):
                 provider = "openrouter"
+            elif self.get_secret("GROQ_API_KEY"):
+                provider = "groq"
             elif shutil.which(settings.claude_command or "claude"):
                 provider = "claude-code"
             elif shutil.which(settings.omp_command or "omp") or shutil.which("pi"):
@@ -305,7 +410,7 @@ class StudioSettingsStore:
                 "provider": "gemini",
                 "effective_provider": "openai",
                 "model": model,
-                "base_url": settings.base_url.strip() or GEMINI_OPENAI_BASE_URL,
+                "base_url": GEMINI_OPENAI_BASE_URL,
                 "api_key": key,
                 "reasoning_effort": effort,
                 "detail": "Google Gemini API ready" if key else "GEMINI_API_KEY missing",
@@ -317,10 +422,22 @@ class StudioSettingsStore:
                 "provider": "openrouter",
                 "effective_provider": "openai",
                 "model": model,
-                "base_url": settings.base_url.strip() or OPENROUTER_BASE_URL,
+                "base_url": OPENROUTER_BASE_URL,
                 "api_key": key,
                 "reasoning_effort": effort,
                 "detail": "OpenRouter API ready" if key else "OPENROUTER_API_KEY missing",
+            }
+        if provider == "groq":
+            key = self.get_secret("GROQ_API_KEY")
+            return {
+                "configured": bool(key),
+                "provider": "groq",
+                "effective_provider": "openai",
+                "model": model,
+                "base_url": GROQ_BASE_URL,
+                "api_key": key,
+                "reasoning_effort": effort,
+                "detail": "Groq API ready" if key else "GROQ_API_KEY missing",
             }
         if provider == "custom":
             base_url = settings.base_url.strip() or "http://127.0.0.1:11434/v1"
@@ -409,6 +526,9 @@ class StudioSettingsStore:
 
     def public_view(self) -> dict[str, Any]:
         """Return settings + masked secret hints (never raw keys) for HTTP responses."""
+        from horus.autonomy.key_manager import get_gemini_key_status, get_moondream_key_status
+        from horus.autonomy.models import check_autonomy_readiness
+
         settings = self.load_settings()
         secrets = self.load_secrets()
         resolved = self.resolve_ai_config()
@@ -429,6 +549,36 @@ class StudioSettingsStore:
                 "effective_provider": resolved["effective_provider"],
                 "model": resolved["model"],
                 "detail": resolved["detail"],
+            },
+            "autonomy": {
+                "control_system": settings.control_system,
+                "environment_mode": settings.environment_mode,
+                "grounding_provider": settings.autonomy_grounding_provider,
+                "sam2_size": settings.autonomy_sam2_size,
+                "moondream_key": get_moondream_key_status(self),
+                "gemini_key": get_gemini_key_status(self),
+                "local_vlm": {
+                    "mode": settings.autonomy_local_mode,
+                    "model_dir": settings.autonomy_local_model_dir,
+                    "base_url": settings.autonomy_local_base_url,
+                    "model": settings.autonomy_local_model,
+                    "coord_format": settings.autonomy_local_coord_format,
+                    "api_key_configured": configured_flags.get("AUTONOMY_LOCAL_API_KEY", False) or configured_flags.get("ROBOTICS_LOCAL_API_KEY", False),
+                    "api_key_hint": hints.get("AUTONOMY_LOCAL_API_KEY") or hints.get("ROBOTICS_LOCAL_API_KEY"),
+                },
+                "readiness": check_autonomy_readiness(
+                    sam2_size=settings.autonomy_sam2_size,
+                    grounding_provider=settings.autonomy_grounding_provider,
+                    local_mode=settings.autonomy_local_mode,
+                    local_model_dir=settings.autonomy_local_model_dir,
+                    local_base_url=settings.autonomy_local_base_url,
+                ),
+                "limits": {
+                    "max_calls_per_skill": settings.autonomy_max_calls_per_skill,
+                    "max_calls_per_mission": settings.autonomy_max_calls_per_mission,
+                    "reanchor_cooldown_s": settings.autonomy_reanchor_cooldown_s,
+                    "verify_interval_s": settings.autonomy_verify_interval_s,
+                },
             },
         }
 
@@ -475,3 +625,140 @@ def test_ai_connection(
 
 
 test_ai_connection.__test__ = False  # type: ignore[attr-defined]
+
+
+def list_ai_provider_models(
+    store: StudioSettingsStore,
+    provider: str | None = None,
+    *,
+    base_url_override: str | None = None,
+    api_key_override: str | None = None,
+    http_client: httpx.Client | None = None,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Fetch live model catalog for the requested (or active) AI Pilot provider with graceful fallback."""
+    settings = store.load_settings()
+    raw_provider = (provider or settings.ai_provider or "auto").strip().lower()
+    if raw_provider == "auto":
+        eff_provider = str(store.resolve_ai_config().get("provider") or "unconfigured")
+    else:
+        eff_provider = raw_provider
+
+    default_model = DEFAULT_MODELS.get(eff_provider, "")
+    fallback_models = list(FALLBACK_PROVIDER_MODELS.get(eff_provider, ()))
+
+    if eff_provider in {"claude-code", "omp", "unconfigured"}:
+        return {
+            "ok": eff_provider != "unconfigured",
+            "provider": eff_provider,
+            "models": [],
+            "default_model": default_model,
+            "source": "fallback",
+            "error": None if eff_provider != "unconfigured" else "No active AI provider configured.",
+        }
+
+    custom_url = (
+        (base_url_override if base_url_override is not None else settings.base_url).strip()
+        if eff_provider in {"openai", "anthropic", "custom"}
+        else ""
+    )
+    secret_map = {
+        "openai": "OPENAI_API_KEY",
+        "anthropic": "ANTHROPIC_API_KEY",
+        "gemini": "GEMINI_API_KEY",
+        "openrouter": "OPENROUTER_API_KEY",
+        "groq": "GROQ_API_KEY",
+        "custom": "CUSTOM_API_KEY",
+    }
+    secret_name = secret_map.get(eff_provider)
+    api_key = (api_key_override or "").strip() or (store.get_secret(secret_name) if secret_name else None) or ""
+
+    if eff_provider not in {"openrouter", "custom"} and not api_key:
+        return {
+            "ok": False,
+            "provider": eff_provider,
+            "models": fallback_models,
+            "default_model": default_model,
+            "source": "fallback",
+            "error": f"Save {secret_name} to load live {eff_provider} models.",
+        }
+
+    headers: dict[str, str] = {}
+    if eff_provider == "anthropic":
+        url = f"{(custom_url or 'https://api.anthropic.com').rstrip('/')}/v1/models"
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+    else:
+        default_urls = {
+            "openai": "https://api.openai.com/v1",
+            "gemini": GEMINI_OPENAI_BASE_URL.rstrip("/"),
+            "openrouter": OPENROUTER_BASE_URL,
+            "groq": GROQ_BASE_URL,
+            "custom": "http://127.0.0.1:11434/v1",
+        }
+        root = (custom_url or default_urls.get(eff_provider, "https://api.openai.com/v1")).rstrip("/")
+        url = f"{root}/models"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+    owns = http_client is None
+    client = http_client or httpx.Client(timeout=timeout_s, follow_redirects=True)
+    try:
+        resp = client.get(url, headers=headers, timeout=timeout_s)
+        if not (200 <= resp.status_code < 300):
+            return {
+                "ok": False,
+                "provider": eff_provider,
+                "models": fallback_models,
+                "default_model": default_model,
+                "source": "fallback",
+                "error": f"HTTP {resp.status_code} from {eff_provider} /models",
+            }
+        body = resp.json()
+        raw_items = body.get("data") if isinstance(body, Mapping) else None
+        if not isinstance(raw_items, list) and isinstance(body, Mapping):
+            raw_items = body.get("models")
+        if not isinstance(raw_items, list):
+            raw_items = []
+
+        non_chat_tokens = ("whisper", "tts", "embedding", "moderation", "dall-e", "playai-tts", "orpheus")
+        seen: set[str] = set()
+        models: list[dict[str, str]] = []
+        for item in raw_items:
+            if not isinstance(item, Mapping):
+                continue
+            mid = str(item.get("id") or item.get("name") or "").strip()
+            if not mid:
+                continue
+            if eff_provider == "gemini" and mid.startswith("models/"):
+                mid = mid[len("models/") :]
+            mid_low = mid.lower()
+            if any(tok in mid_low for tok in non_chat_tokens):
+                continue
+            if mid in seen:
+                continue
+            seen.add(mid)
+            disp = str(item.get("display_name") or item.get("name") or "").strip()
+            label = f"{disp} ({mid})" if disp and disp != mid else mid
+            models.append({"id": mid, "label": label})
+
+        models.sort(key=lambda m: (m["id"].lower() != default_model.lower(), m["id"].lower()))
+        return {
+            "ok": True,
+            "provider": eff_provider,
+            "models": models,
+            "default_model": default_model,
+            "source": "live",
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "provider": eff_provider,
+            "models": fallback_models,
+            "default_model": default_model,
+            "source": "fallback",
+            "error": f"Could not fetch live models: {exc}",
+        }
+    finally:
+        if owns:
+            client.close()

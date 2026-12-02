@@ -6,18 +6,24 @@ import {
   Eye,
   Loader2,
   Sparkles,
+  Square,
   Wrench,
 } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { crewMember, eventText, shortTool } from "../feed";
-import type { AIStatus, SettingsTab, TimelineEvent } from "../types";
+import type { AIStatus, McpClientsStatus, SettingsTab, TimelineEvent } from "../types";
 
 interface Props {
   events: TimelineEvent[];
   missionText: string;
   onMissionTextChange: (next: string) => void;
   onSendMission: (text: string) => Promise<void> | void;
+  onStopMission?: () => Promise<void> | void;
   sendingMission: boolean;
+  stoppingMission?: boolean;
+  activeAutonomySkill?: string | null;
+  mcpClients?: McpClientsStatus | null;
+  mcpUrl?: string | null;
   running: boolean;
   prompts: string[];
   aiStatus?: AIStatus;
@@ -73,6 +79,42 @@ function extractMessageText(ev: TimelineEvent): string {
   return eventText(ev).trim();
 }
 
+function formatStatusDetail(detail: string): { summary: string; raw?: string } {
+  const trimmed = detail.trim();
+  if (!trimmed) return { summary: "" };
+  const msgMatch = trimmed.match(/['"]message['"]\s*:\s*(['"])((?:\\.|(?!\1).)+)\1/);
+  const codeMatch = trimmed.match(/Error code:\s*(\d{3})/i);
+  if (msgMatch && msgMatch[2]) {
+    const cleanMsg = msgMatch[2].replace(/\\'/g, "'").replace(/\\"/g, '"').replace(/\\n/g, "\n");
+    const prefix = codeMatch ? `HTTP ${codeMatch[1]}: ` : "";
+    return {
+      summary: `${prefix}${cleanMsg}`,
+      raw: trimmed !== `${prefix}${cleanMsg}` ? trimmed : undefined,
+    };
+  }
+  return { summary: trimmed };
+}
+
+function isTurnInFlight(events: TimelineEvent[]): boolean {
+  let active = false;
+  for (const ev of events) {
+    if (ev.kind === "task_accepted") {
+      active = true;
+    } else if (
+      ev.kind === "task_completed" ||
+      ev.kind === "task_stopped" ||
+      ev.kind === "task_error" ||
+      ev.kind === "final_result" ||
+      ev.kind === "emergency" ||
+      ev.kind === "session_reset_requested" ||
+      ev.kind === "session_reset"
+    ) {
+      active = false;
+    }
+  }
+  return active;
+}
+
 function buildChatItems(events: TimelineEvent[]): ChatItem[] {
   const items: ChatItem[] = [];
   let lastAssistantTextByMember = new Map<string, string>();
@@ -99,6 +141,21 @@ function buildChatItems(events: TimelineEvent[]): ChatItem[] {
       } else {
         items.push({ kind: "assistant", id: ev.id, text: chunk, member, streaming: true, time: ev.time });
       }
+      continue;
+    }
+
+    if (ev.kind === "task_stopped") {
+      const prev = items[items.length - 1];
+      if (prev && prev.kind === "assistant" && prev.streaming) {
+        prev.streaming = false;
+      }
+      items.push({
+        kind: "status",
+        id: ev.id,
+        tone: "neutral",
+        label: "Stopped",
+        detail: String(ev.summary || "AI response stopped by operator; drone hovering."),
+      });
       continue;
     }
 
@@ -132,18 +189,32 @@ function buildChatItems(events: TimelineEvent[]): ChatItem[] {
       continue;
     }
 
-    if (ev.kind === "tool_use" || ev.kind === "tool_result") {
-      const label =
-        ev.kind === "tool_use"
-          ? shortTool(ev.tool) || "tool"
-          : String(ev.summary || shortTool(ev.tool) || "result");
-      const isError = Boolean(ev.is_error);
+    if (
+      ev.kind === "tool_use" ||
+      ev.kind === "tool_result" ||
+      ev.kind === "mcp_tool_start" ||
+      ev.kind === "mcp_tool_result"
+    ) {
+      const data = (ev.data || {}) as Record<string, unknown>;
+      const isExt = ev.kind === "mcp_tool_start" || ev.kind === "mcp_tool_result";
+      const isStart = ev.kind === "tool_use" || ev.kind === "mcp_tool_start";
+      const toolName = String(isExt ? data.tool || "" : ev.tool || "");
+      const extClient = isExt ? String(data.client || "external-mcp") : "";
+      const stepMember = isExt ? `External MCP (${extClient})` : member;
+      const latSuffix =
+        isExt && !isStart && typeof data.latency_ms === "number"
+          ? ` (${Math.round(data.latency_ms)} ms)`
+          : "";
+      const label = isStart
+        ? shortTool(toolName) || "tool"
+        : `${String(ev.summary || shortTool(toolName) || "result")}${latSuffix}`;
+      const isError = Boolean(isExt ? data.is_error : ev.is_error);
       const step = { id: ev.id, label, isError, raw: ev };
       const prev = items[items.length - 1];
-      if (prev && prev.kind === "tools" && prev.member === member) {
+      if (prev && prev.kind === "tools" && prev.member === stepMember) {
         prev.steps.push(step);
       } else {
-        items.push({ kind: "tools", id: ev.id, member, steps: [step] });
+        items.push({ kind: "tools", id: ev.id, member: stepMember, steps: [step] });
       }
       continue;
     }
@@ -187,7 +258,12 @@ export function MissionChatPanel({
   missionText,
   onMissionTextChange,
   onSendMission,
+  onStopMission,
   sendingMission,
+  stoppingMission = false,
+  activeAutonomySkill = null,
+  mcpClients = null,
+  mcpUrl = null,
   running,
   prompts,
   aiStatus,
@@ -202,10 +278,13 @@ export function MissionChatPanel({
   const [showSuggestions, setShowSuggestions] = useState(false);
 
   const chatItems = useMemo(() => buildChatItems(events.slice(-160)), [events]);
+  const turnActive = useMemo(() => isTurnInFlight(events.slice(-160)), [events]);
+  const canStop = Boolean(onStopMission && (turnActive || sendingMission || Boolean(activeAutonomySkill)));
   const lastItem = chatItems[chatItems.length - 1];
+  const isStreamingBubble = Boolean(lastItem && lastItem.kind === "assistant" && lastItem.streaming);
   const lastSignature = `${chatItems.length}:${lastItem?.id ?? 0}:${
     lastItem && "text" in lastItem ? lastItem.text.length : 0
-  }`;
+  }:${turnActive ? 1 : 0}`;
 
   useEffect(() => {
     if (typeof CSS === "undefined" || !CSS.supports("scroll-initial-target", "nearest")) {
@@ -251,6 +330,37 @@ export function MissionChatPanel({
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col bg-surface">
+      {/* Live MCP Status Bar */}
+      {running && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-canvas/70 px-4 py-1.5 text-[11.5px]">
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                mcpClients?.external_active
+                  ? "animate-pulse bg-emerald-500"
+                  : mcpClients?.external_connected
+                    ? "bg-emerald-500"
+                    : "bg-muted/60"
+              }`}
+            />
+            <span className="truncate font-mono text-secondary">
+              {mcpClients?.external_active
+                ? `External MCP Active | ${mcpClients.active_client || "external-mcp"} | ${mcpClients.active_tool || "running"}`
+                : mcpClients?.external_connected
+                  ? `External MCP Connected | ${mcpClients.clients?.[0]?.client || "external-mcp"} (${mcpClients.total_external_calls} call${mcpClients.total_external_calls === 1 ? "" : "s"})`
+                  : `MCP Ready${mcpUrl ? ` | ${mcpUrl}` : ""}`}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onOpenSettings("mcp")}
+            className="shrink-0 font-medium text-muted hover:text-primary cursor-pointer"
+          >
+            Connect MCP
+          </button>
+        </div>
+      )}
+
       {/* Scrollable chat thread (chronological: oldest top -> newest bottom) */}
       <div
         ref={scrollRef}
@@ -337,8 +447,11 @@ export function MissionChatPanel({
               const toolNames = Array.from(
                 new Set(
                   item.steps
-                    .filter((s) => s.raw.kind === "tool_use")
-                    .map((s) => shortTool(s.raw.tool))
+                    .filter((s) => s.raw.kind === "tool_use" || s.raw.kind === "mcp_tool_start")
+                    .map((s) => {
+                      const d = (s.raw.data || {}) as Record<string, unknown>;
+                      return shortTool(String(s.raw.kind === "mcp_tool_start" ? d.tool || "" : s.raw.tool || ""));
+                    })
                     .filter(Boolean),
                 ),
               );
@@ -363,7 +476,9 @@ export function MissionChatPanel({
                         <details key={step.id} className="px-3 py-1.5">
                           <summary className="cursor-pointer font-mono text-[11.5px] text-secondary">
                             <span className={step.isError ? "text-danger" : ""}>
-                              {step.raw.kind === "tool_use" ? `→ ${step.label}` : `← ${step.label}`}
+                              {step.raw.kind === "tool_use" || step.raw.kind === "mcp_tool_start"
+                                ? `→ ${step.label}`
+                                : `← ${step.label}`}
                             </span>
                           </summary>
                           <pre className="mt-1.5 overflow-x-auto rounded-[6px] bg-surface p-2 font-mono text-[11px] text-muted">
@@ -394,24 +509,69 @@ export function MissionChatPanel({
               );
             }
 
+            if (item.tone === "danger" || item.tone === "warn") {
+              const formatted = formatStatusDetail(item.detail);
+              const isDanger = item.tone === "danger";
+              return (
+                <div key={item.id} className="px-1">
+                  <div
+                    className={`rounded-[10px] border px-3.5 py-2.5 text-[13px] leading-relaxed shadow-xs ${
+                      isDanger
+                        ? "border-red-500/40 bg-red-500/10 text-red-900 dark:border-red-400/35 dark:bg-red-500/15 dark:text-red-100"
+                        : "border-amber-500/40 bg-amber-500/10 text-amber-950 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-100"
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle
+                        size={15}
+                        className={`mt-0.5 shrink-0 ${
+                          isDanger
+                            ? "text-red-600 dark:text-red-300"
+                            : "text-amber-600 dark:text-amber-300"
+                        }`}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold capitalize">{item.label}</div>
+                        {formatted.summary && (
+                          <p className="mt-1 whitespace-pre-wrap break-words text-[12.5px] leading-relaxed">
+                            {formatted.summary}
+                          </p>
+                        )}
+                        {formatted.raw && (
+                          <details className="mt-2">
+                            <summary className="cursor-pointer select-none text-[11.5px] font-medium opacity-80 hover:opacity-100">
+                              Technical details
+                            </summary>
+                            <pre className="mt-1.5 overflow-x-auto rounded-[6px] border border-border bg-canvas/80 p-2 font-mono text-[11px] whitespace-pre-wrap break-all text-primary">
+                              {formatted.raw}
+                            </pre>
+                          </details>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
             return (
               <div key={item.id} className="flex justify-center px-2">
-                <div
-                  className={`inline-flex max-w-full items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] ${
-                    item.tone === "danger"
-                      ? "border-danger/30 bg-danger/10 text-danger"
-                      : item.tone === "warn"
-                        ? "border-warning/30 bg-warning/10 text-warning"
-                        : "border-border bg-canvas text-muted"
-                  }`}
-                >
-                  {item.tone !== "neutral" && <AlertTriangle size={12} className="shrink-0" />}
+                <div className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-[10px] border border-border bg-canvas px-3 py-1.5 text-[12px] text-secondary">
                   <span className="font-medium capitalize">{item.label}</span>
-                  {item.detail && <span className="truncate opacity-85">· {item.detail}</span>}
+                  {item.detail && (
+                    <span className="whitespace-pre-wrap break-words opacity-85">{item.detail}</span>
+                  )}
                 </div>
               </div>
             );
           })
+        )}
+
+        {turnActive && !isStreamingBubble && (
+          <div className="flex items-center gap-2 px-1 text-[12.5px] text-secondary">
+            <Loader2 size={14} className="animate-spin text-accent" />
+            <span>HORUS AI is working on your request…</span>
+          </div>
         )}
 
         <div ref={anchorRef} className="chat-bottom-anchor h-px w-full shrink-0" />
@@ -454,6 +614,12 @@ export function MissionChatPanel({
           </div>
         )}
 
+        {mcpClients?.external_active && (
+          <div className="mb-2 rounded-[8px] border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-300">
+            External MCP ({mcpClients.active_client || "external-mcp"}) is executing{" "}
+            <code className="font-mono">{mcpClients.active_tool}</code>. Sending a prompt will take control.
+          </div>
+        )}
         <form
           ref={formRef}
           onSubmit={handleSubmit}
@@ -495,14 +661,31 @@ export function MissionChatPanel({
                 </button>
               )}
             </div>
-            <button
-              type="submit"
-              aria-label="Send mission"
-              disabled={!missionText.trim() || !running || sendingMission}
-              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
-            >
-              {sendingMission ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={15} />}
-            </button>
+            {canStop ? (
+              <button
+                type="button"
+                aria-label="Stop AI"
+                title="Stop AI and hover drone"
+                disabled={stoppingMission}
+                onClick={() => void onStopMission?.()}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-danger text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+              >
+                {stoppingMission ? (
+                  <Loader2 size={14} className="animate-spin" />
+                ) : (
+                  <Square size={11} fill="currentColor" strokeWidth={2} />
+                )}
+              </button>
+            ) : (
+              <button
+                type="submit"
+                aria-label="Send mission"
+                disabled={!missionText.trim() || !running || sendingMission}
+                className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-35 cursor-pointer"
+              >
+                {sendingMission ? <Loader2 size={14} className="animate-spin" /> : <ArrowUp size={15} />}
+              </button>
+            )}
           </div>
         </form>
       </div>
