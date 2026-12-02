@@ -94,12 +94,16 @@ jobs:
           mkdir -p /tmp/win-pkg
           cp build/sitl/bin/arducopter.exe /tmp/win-pkg/ArduCopter.exe
           cp Tools/autotest/default_params/copter.parm /tmp/win-pkg/copter-default.parm
-          cp /usr/bin/cygwin1.dll /usr/bin/cyggcc_s-seh-1.dll /usr/bin/cygstdc++-6.dll /tmp/win-pkg/
+          # cygstdc++-6.dll imports cygiconv-2.dll and cygintl-8.dll (issue #48).
+          cp /usr/bin/cygwin1.dll /usr/bin/cyggcc_s-seh-1.dll /usr/bin/cygstdc++-6.dll \
+            /usr/bin/cygiconv-2.dll /usr/bin/cygintl-8.dll /tmp/win-pkg/
       - name: Smoke-test standalone ArduCopter.exe and create zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          $help = & C:\cygwin\tmp\win-pkg\ArduCopter.exe --help 2>&1
+          # Drop Cygwin from PATH so a DLL missing from the package fails here, not on users' machines.
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'cygwin' }) -join ';'
+          $help =& C:\cygwin\tmp\win-pkg\ArduCopter.exe --help 2>&1
           if ($LASTEXITCODE -ne 0) { throw "ArduCopter.exe --help failed" }
           Compress-Archive -Path C:\cygwin\tmp\win-pkg\* -DestinationPath out\arducopter-4.7.1-windows-x86_64.zip -Force
       - uses: actions/upload-artifact@v4
