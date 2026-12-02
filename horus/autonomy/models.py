@@ -203,8 +203,10 @@ def load_depth_model_offline(
     return model, max_depth
 
 
-def cuda_vram_mb() -> dict[str, float]:
+def cuda_vram_mb(*, enabled: bool = True) -> dict[str, float]:
     """Return current and peak CUDA VRAM metrics in MiB (zeros when CUDA is unavailable)."""
+    if not enabled:
+        return {"allocated_mb": 0.0, "reserved_mb": 0.0, "peak_mb": 0.0, "total_mb": 0.0}
     try:
         import torch
 
@@ -222,20 +224,7 @@ def cuda_vram_mb() -> dict[str, float]:
         return {"allocated_mb": 0.0, "reserved_mb": 0.0, "peak_mb": 0.0, "total_mb": 0.0}
 
 
-def check_autonomy_readiness(
-    models_dir: Path | str | None = None,
-    *,
-    sam2_size: str | None = None,
-    grounding_provider: str | None = None,
-    local_mode: str | None = None,
-    local_model_dir: str | None = None,
-    local_base_url: str | None = None,
-) -> dict[str, Any]:
-    """Inspect local CUDA GPU, DAM4SAM (SAM 2.1), Depth Anything V2, and optional Local VLM availability."""
-    base = resolve_autonomy_models_dir(models_dir)
-    items: list[dict[str, Any]] = []
-
-    # 1. CUDA GPU (for DAM4SAM SAM 2.1 + Depth Anything V2 Metric Small)
+def _cuda_readiness() -> dict[str, Any]:
     cuda_ok = False
     cuda_detail = "PyTorch CUDA unavailable"
     try:
@@ -248,34 +237,17 @@ def check_autonomy_readiness(
             cuda_detail = f"{name} ({total_gb:.1f} GB VRAM)"
     except Exception as exc:
         cuda_detail = f"PyTorch unavailable ({type(exc).__name__})"
-    items.append({
+    return {
         "id": "cuda",
         "label": "CUDA GPU",
         "ok": cuda_ok,
         "detail": cuda_detail,
         "fix_hint": "Install CUDA-enabled PyTorch and NVIDIA drivers.",
-    })
+    }
 
-    # 2. DAM4SAM (SAM 2.1 Video Model in ./models/sam2.1-hiera-*/)
-    eff_sam2_size = normalize_sam2_size(sam2_size)
-    sam2_path = resolve_sam2_model_path(eff_sam2_size, base)
-    sam2_api_ok, sam2_api_detail = check_sam2_available()
-    sam2_files_ok = (sam2_path / "config.json").is_file() and (
-        (sam2_path / "model.safetensors").is_file() or (sam2_path / "pytorch_model.bin").is_file()
-    )
-    items.append({
-        "id": "sam2",
-        "label": "DAM4SAM (SAM 2.1)",
-        "ok": sam2_files_ok and sam2_api_ok,
-        "detail": (
-            f"{sam2_path.name} ({sam2_api_detail})"
-            if sam2_files_ok and sam2_api_ok
-            else (sam2_api_detail if not sam2_api_ok else f"Missing weights at {sam2_path}")
-        ),
-        "fix_hint": f"Run `horus setup --sam2-size {eff_sam2_size}` or place {eff_sam2_size} in {base}.",
-    })
 
-    # 3. Depth Indoor & Outdoor
+def _depth_readiness(base: Path) -> list[dict[str, Any]]:
+    items = []
     for env_name, label in (("indoor", "Indoor depth model"), ("outdoor", "Outdoor depth model")):
         dpath = resolve_depth_model_path(env_name, base)  # type: ignore[arg-type]
         d_ok = dpath is not None and dpath.exists()
@@ -286,8 +258,37 @@ def check_autonomy_readiness(
             "detail": dpath.name if d_ok and dpath is not None else f"Missing in {base}",
             "fix_hint": f"Run `horus setup` or place Depth-Anything-V2-Metric-{env_name.capitalize()}-Small-hf in {base}",
         })
+    return items
 
-    # 4. Optional Local VLM checks when grounding_provider == "local"
+
+def _oracle_depth_ready(depth_items: list[dict[str, Any]]) -> bool:
+    if not all(item["ok"] for item in depth_items) or not _cuda_readiness()["ok"]:
+        return False
+    try:
+        from transformers import DepthAnythingConfig, DepthAnythingForDepthEstimation  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def check_autonomy_readiness(
+    models_dir: Path | str | None = None,
+    *,
+    sam2_size: str | None = None,
+    grounding_provider: str | None = None,
+    local_mode: str | None = None,
+    local_model_dir: str | None = None,
+    local_base_url: str | None = None,
+    oracle: bool = False,
+) -> dict[str, Any]:
+    """Check tracking and spotter requirements. Depth is optional with GTA game truth."""
+    base = resolve_autonomy_models_dir(models_dir)
+    depth_items = _depth_readiness(base)
+    items = [
+        {"id": "oracle", "label": "Game truth (GTA)", "ok": True, "detail": "Uses GTA's visible objects"}
+    ] if oracle else [_cuda_readiness(), _sam2_readiness(base, sam2_size), *depth_items]
+
+    # Optional Local VLM checks when grounding_provider == "local"
     if str(grounding_provider or "").strip().lower() == "local":
         from horus.autonomy.local_models import discover_local_vlm_models, find_llama_server_binary
 
@@ -330,11 +331,31 @@ def check_autonomy_readiness(
                 "fix_hint": "Run `horus setup --local-vlm qwen3.5-4b` or install llama.cpp.",
             })
 
-    all_ok = all(item["ok"] for item in items)
     return {
-        "ready": all_ok,
+        "ready": all(item["ok"] for item in items),
         "models_dir": str(base),
         "items": items,
+        **({"depth_ready": _oracle_depth_ready(depth_items)} if oracle else {}),
+    }
+
+
+def _sam2_readiness(base: Path, sam2_size: str | None) -> dict[str, Any]:
+    eff_sam2_size = normalize_sam2_size(sam2_size)
+    sam2_path = resolve_sam2_model_path(eff_sam2_size, base)
+    sam2_api_ok, sam2_api_detail = check_sam2_available()
+    sam2_files_ok = (sam2_path / "config.json").is_file() and (
+        (sam2_path / "model.safetensors").is_file() or (sam2_path / "pytorch_model.bin").is_file()
+    )
+    return {
+        "id": "sam2",
+        "label": "DAM4SAM (SAM 2.1)",
+        "ok": sam2_files_ok and sam2_api_ok,
+        "detail": (
+            f"{sam2_path.name} ({sam2_api_detail})"
+            if sam2_files_ok and sam2_api_ok
+            else (sam2_api_detail if not sam2_api_ok else f"Missing weights at {sam2_path}")
+        ),
+        "fix_hint": f"Run `horus setup --sam2-size {eff_sam2_size}` or place {eff_sam2_size} in {base}.",
     }
 
 

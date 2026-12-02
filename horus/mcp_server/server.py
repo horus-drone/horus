@@ -200,6 +200,8 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
     mgr = getattr(ctx, "control_mode_manager", None)
     if action == "status":
         status_payload = mgr.status() if mgr is not None else {"control_system": "classic"}
+        if status_payload.get("tracker") == "oracle":
+            status_payload["readiness"] = mgr.readiness()
         if ctx is not None and hasattr(ctx, "mcp_clients"):
             status_payload = {**status_payload, "mcp_clients": ctx.mcp_clients.status()}
         return status_payload

@@ -38,8 +38,8 @@ _STATS_WINDOW = 30
 
 class PerceptionSystem:
     """Public perception facade for processing frames and serving tracker-ID observations.
-
-    Construct with a detector exposing ``detect(image)``, a ``PersistentTracker``, and
+    Construct with a detector exposing ``detect(image)`` (or ``detect_frame(frame)``, which is
+    called synchronously with the whole frame, e.g. the GTA oracle), a ``PersistentTracker``, and
     optionally an OpenCV camera. Camera/model dependencies remain lazy until first use.
     """
 
@@ -58,7 +58,11 @@ class PerceptionSystem:
         ignore_regions: Sequence[Sequence[float]] = (),
         yolo_detector: Any = None,
         detector_max_fps: float | None = None,
+        oracle_feed: Any = None,
     ) -> None:
+        # The GTA oracle's detection feed (horus.perception.oracle.OracleFeed), shared with
+        # Autonomous Vision Mode; None when perception.detector_model is not "oracle".
+        self.oracle_feed = oracle_feed
         self.detector = detector
         self._enabled_detector = yolo_detector if yolo_detector is not None else (
             None if type(detector).__name__ == "_NullDetector" else detector
@@ -113,10 +117,13 @@ class PerceptionSystem:
         )
         self._stats_lock = threading.Lock()
         self._frame_stats: deque[_FrameStats] = deque(maxlen=_STATS_WINDOW)
-        self._raw_frame_callback: Callable[[int, float, Any], None] | None = None
+        self._raw_frame_callback: Callable[[int, float, Any, int | None], None] | None = None
 
-    def set_raw_frame_callback(self, callback: Callable[[int, float, Any], None] | None) -> None:
-        """Attach or detach an external zero-lag raw-frame consumer (used by Autonomous Vision Mode)."""
+    def set_raw_frame_callback(self, callback: Callable[[int, float, Any, int | None], None] | None) -> None:
+        """Attach or detach an external zero-lag raw-frame consumer (used by Autonomous Vision Mode).
+
+        It is called with the frame id, capture timestamp, image and GTA game frame (None outside GTA).
+        """
         self._raw_frame_callback = callback
 
     @staticmethod
@@ -141,7 +148,7 @@ class PerceptionSystem:
         cb = self._raw_frame_callback
         if cb is not None:
             try:
-                cb(frame.frame_id, float(frame.timestamp), frame.image)
+                cb(frame.frame_id, float(frame.timestamp), frame.image, frame.game_frame)
             except Exception:
                 pass
         with self._lock:
@@ -151,12 +158,19 @@ class PerceptionSystem:
                 timestamp=frame.timestamp,
                 image=image,
                 pose=frame.pose,
+                game_frame=frame.game_frame,
             )
             detector_ms = 0.0
             detected_count = 0
-            if self._detector_max_fps is None:
+            detect_frame = getattr(self.detector, "detect_frame", None)
+            if self._detector_max_fps is None or detect_frame is not None:
                 started = time.perf_counter()
-                detections = self.detector.detect(image) if self.mode == "active" else ()
+                if self.mode != "active":
+                    detections = ()
+                elif detect_frame is not None:
+                    detections = detect_frame(processed)
+                else:
+                    detections = self.detector.detect(image)
                 detected_count = len(detections)
                 detections = self._filter_ignored(detections, image)
                 detector_ms = (time.perf_counter() - started) * 1000.0
@@ -283,7 +297,12 @@ class PerceptionSystem:
         return self.mode
 
     def set_yolo_enabled(self, enabled: bool) -> bool:
-        """Toggle YOLO object detection live between the configured detector and a no-op detector."""
+        """Toggle YOLO object detection live between the configured detector and a no-op detector.
+
+        GTA game truth (``oracle_feed``) is not YOLO, so the toggle leaves it on and returns False.
+        """
+        if self.oracle_feed is not None:
+            return False
         with self._lock:
             if enabled:
                 if self._enabled_detector is not None:
@@ -352,6 +371,8 @@ class PerceptionSystem:
             if self._detector_executor is not None:
                 self._detector_executor.shutdown(wait=False, cancel_futures=True)
                 self._detector_executor = None
+        if self.oracle_feed is not None:
+            self.oracle_feed.close()
 
     def camera_status(self) -> dict[str, Any]:
         """Return capture state and monotonic age of the latest camera frame."""

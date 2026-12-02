@@ -127,6 +127,7 @@ export interface AutonomyStatus {
   control_system: ControlSystemMode;
   environment_mode: EnvironmentMode;
   grounding_provider?: GroundingProviderName;
+  tracker?: string;
   sam2_size?: Sam2ModelSize;
   active?: boolean;
   ready?: boolean;
@@ -301,6 +302,8 @@ export interface Candidate {
   confidence?: number;
   distance_m?: number;
   bearing_deg?: number;
+  bbox?: [number, number, number, number];
+  bbox_norm?: [number, number, number, number];
 }
 
 export interface CameraFrame {

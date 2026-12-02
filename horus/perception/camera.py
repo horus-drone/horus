@@ -143,7 +143,10 @@ class OpenCVCameraReader:
             return None
         self._frame_id += 1
         pose = self.pose_provider(timestamp) if self.pose_provider is not None else None
-        return Frame(frame_id=self._frame_id, timestamp=timestamp, image=image, pose=pose)
+        # GTA frames carry the game frame they were rendered at (the oracle's detections key).
+        header = getattr(self._capture, "last_header", None)
+        game_frame = None if header is None else header.game_frame
+        return Frame(frame_id=self._frame_id, timestamp=timestamp, image=image, pose=pose, game_frame=game_frame)
 
     def release(self) -> None:
         """Release the native capture resource; safe to call repeatedly."""

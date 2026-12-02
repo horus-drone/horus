@@ -64,6 +64,7 @@ export function ManualFlightPanel({
   const activeGroundingProvider =
     autonomyStatus?.grounding?.provider || autonomyStatus?.grounding_provider || "agent";
   const isAgentVision = isAutonomy && activeGroundingProvider === "agent";
+  const trackerLabel = autonomyStatus?.tracker === "oracle" ? "Game truth (GTA)" : "DAM4SAM (SAM 2.1)";
 
   const spotterSummary = (() => {
     const p = activeGroundingProvider;
@@ -127,7 +128,7 @@ export function ManualFlightPanel({
           const dist = typeof lock.distance_m === "number" ? `${lock.distance_m.toFixed(1)} m` : "? m";
           const msg = `Locked "${String(lock.description || desc)}" at [${px}, ${py}] (${dist})`;
           setSpotNote({ ok: true, text: msg });
-          toast.success("DAM4SAM locked point", msg);
+          toast.success("Target locked", msg);
         } else {
           const reason = String(payload.message || payload.status || "Lock failed");
           setSpotNote({ ok: false, text: reason });
@@ -141,7 +142,7 @@ export function ManualFlightPanel({
       const payload = (res.result || {}) as Record<string, unknown>;
       if (isAutonomy) {
         if (clear) {
-          setSpotNote({ ok: true, text: "DAM4SAM lock cleared." });
+          setSpotNote({ ok: true, text: "Target lock cleared." });
           toast.info("Cleared target lock");
         } else if (payload.status === "success") {
           const lock = (payload.lock || {}) as Record<string, unknown>;
@@ -304,7 +305,7 @@ export function ManualFlightPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[12.5px] font-medium text-secondary">
               {isAgentVision
-                ? "Lock DAM4SAM (SAM 2.1) by Point (x, y)"
+                ? `Lock by point (x, y) · ${trackerLabel}`
                 : isAutonomy
                   ? "Test Visual Spotter (Open-Vocab)"
                   : "Tracked Target Labels (Open-Vocab)"}
@@ -366,7 +367,7 @@ export function ManualFlightPanel({
           {isAutonomy ? (
             <>
               <div className="flex items-center gap-2">
-                <span className="font-medium text-primary">DAM4SAM (SAM 2.1) Lock</span>
+                <span className="font-medium text-primary">{trackerLabel} Lock</span>
                 <StatusBadge
                   tone={autonomyStatus?.locked_target ? "ok" : "neutral"}
                   className="!py-0.5 !text-[11.5px]"

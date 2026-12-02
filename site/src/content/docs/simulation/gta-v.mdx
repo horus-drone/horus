@@ -40,3 +40,11 @@ For real-world or non-GTA coordinates, set `map.provider: osm` and fetch a cache
 ## Attaching from HORUS Studio
 
 In **HORUS Studio**, open **Settings → Hardware & External Sim → GTA**, enter the running **Drone board** URL and bearer token, and connect.
+
+## Game truth detection (`detector_model: oracle`)
+
+- `HorusGta.dll` checks people, vehicles, animals and objects within `[oracle] range_m` (120 m). One counts as seen when its model box lands in the camera image and a ray from the camera reaches it (`occlusion=1`).
+- Each frame's list goes out as JSON on UDP 5616 with boxes, entity ID, class, distance and `game_frame`. HORUS pairs it with the image of the same `game_frame`, never with a newer one.
+- **Camera vision** uses it in place of YOLO; each game entity keeps one track ID. Turning YOLO off in Studio leaves it on.
+- **Autonomous Vision Mode** lists every seen entity as a candidate, locks by point, box or `candidate_id`, follows that entity and reads its distance from the game. No CUDA, SAM 2 or depth weights are needed.
+- `draw_rays=1` draws a line in game from just in front of the camera to each seen entity (green people, blue vehicles, orange animals, magenta objects). The lines are part of the camera image; set `draw_rays=0` for a clean feed.

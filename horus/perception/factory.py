@@ -15,6 +15,7 @@ from .detector import DetectorConfig, YOLODetector
 from .embedders import ColorHistogramEmbedder, ONNXReIDEmbedder
 from .frame_buffer import FrameBuffer
 from .grounding import GrounderConfig
+from .oracle import DEFAULT_PORT as ORACLE_PORT, OracleDetector, OracleFeed
 from .pipeline import PerceptionSystem
 from .tracker import PersistentTracker
 from .tracks import TrackerConfig
@@ -57,7 +58,13 @@ def create_perception_system(
     )
     detector: Any
     yolo_detector: Any = None
-    if settings.detector_model.strip().lower() == "none":
+    oracle_feed: OracleFeed | None = None
+    detector_choice = settings.detector_model.strip().lower()
+    if detector_choice == "oracle":
+        # GTA V game truth (HorusGta.ini [oracle]); no learned detector is loaded.
+        oracle_feed = OracleFeed(port=ORACLE_PORT)
+        detector = OracleDetector(oracle_feed)
+    elif detector_choice == "none":
         detector = _NullDetector()
         try:
             from horus.bootstrap import resolve_model_paths
@@ -108,6 +115,9 @@ def create_perception_system(
         from horus.grounder.client import GrounderClient
 
         grounder = GrounderClient(settings.grounder_url)
+    if oracle_feed is not None:
+        # Bound last, so a failure building the rest leaves no socket open.
+        oracle_feed.start()
     return PerceptionSystem(
         detector,
         tracker,
@@ -121,6 +131,7 @@ def create_perception_system(
         ignore_regions=settings.ignore_regions,
         yolo_detector=yolo_detector,
         detector_max_fps=settings.detector_max_fps,
+        oracle_feed=oracle_feed,
     )
 
 

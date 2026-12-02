@@ -29,7 +29,7 @@ from horus.autonomy.local_models import discover_local_vlm_models
 from horus.autonomy.local_vlm_server import LocalVlmServerManager
 from horus.autonomy.models import check_autonomy_readiness, cuda_vram_mb, normalize_sam2_size
 from horus.autonomy.skills import AutonomySkills
-from horus.autonomy.vision_engine import VisionEngine, render_target_snapshot_jpeg
+from horus.autonomy.vision_engine import VisionEngine, VisionSnapshot, render_target_snapshot_jpeg
 
 logger = logging.getLogger(__name__)
 
@@ -408,7 +408,7 @@ class ControlModeManager:
         return res
 
     def clear_target_lock(self) -> dict[str, Any]:
-        """Explicitly clear any active DAM4SAM (SAM 2.1) target lock without disrupting hover."""
+        """Clear the active target lock without disrupting hover."""
         skills = self.skills
         if skills is not None:
             return skills.clear_target_lock()
@@ -416,6 +416,17 @@ class ControlModeManager:
             self._vision.clear_lock()
             self._vision.set_hud_state("idle")
         return {"status": "cleared", "message": "Target lock cleared."}
+
+    def readiness(self) -> dict[str, Any]:
+        with self._lock:
+            return check_autonomy_readiness(
+                sam2_size=self._sam2_size,
+                grounding_provider=self._grounding_provider_name if self._injected_grounding is None else None,
+                local_mode=self._local_mode,
+                local_model_dir=self._local_model_dir,
+                local_base_url=self._local_base_url,
+                oracle=getattr(self.perception, "oracle_feed", None) is not None,
+            )
 
     def switch_mode(self, target_mode: str) -> dict[str, Any]:
         """Safely switch between `classic` and `autonomy`, hovering first and managing CUDA VRAM."""
@@ -429,6 +440,7 @@ class ControlModeManager:
             raise ValueError(f"control_system must be 'classic' or 'autonomy', got {target_mode!r}")
 
         with self._lock:
+            oracle_feed = getattr(self.perception, "oracle_feed", None)
             self.stop_and_hover(clear_lock=(mode_norm == "classic"))
             if self.executor is not None and hasattr(self.executor, "hold"):
                 try:
@@ -451,13 +463,14 @@ class ControlModeManager:
                     self._vision = None
                 self._skills = None
                 gc.collect()
-                try:
-                    import torch
+                if oracle_feed is None:
+                    try:
+                        import torch
 
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
                 self._control_system = "classic"
                 self._last_error = None
                 return {
@@ -465,16 +478,10 @@ class ControlModeManager:
                     "control_system": "classic",
                     "vram_before_mb": vram_drop["vram_before_mb"],
                     "vram_after_mb": vram_drop["vram_after_mb"],
-                    "vram": cuda_vram_mb(),
+                    "vram": cuda_vram_mb(enabled=oracle_feed is None),
                 }
 
-            readiness = check_autonomy_readiness(
-                sam2_size=self._sam2_size,
-                grounding_provider=self._grounding_provider_name if self._injected_grounding is None else None,
-                local_mode=self._local_mode,
-                local_model_dir=self._local_model_dir,
-                local_base_url=self._local_base_url,
-            )
+            readiness = self.readiness()
             if not readiness["ready"]:
                 missing = [i["label"] for i in readiness["items"] if not i["ok"]]
                 msg = f"Autonomous Vision Mode prerequisites missing: {', '.join(missing)}"
@@ -504,11 +511,15 @@ class ControlModeManager:
                     }
 
             if self._vision is None:
+                tracker_kwargs: dict[str, Any] = {}
+                if oracle_feed is not None:
+                    tracker_kwargs = {"oracle_feed": oracle_feed, "load_depth": readiness.get("depth_ready", False)}
                 if self._vision_factory is not None:
                     vf_kwargs: dict[str, Any] = {
                         "environment_mode": self._environment_mode,
                         "hfov_deg": self._hfov_deg,
                         "event_callback": self._on_vision_event,
+                        **tracker_kwargs,
                     }
                     try:
                         sig = inspect.signature(self._vision_factory)
@@ -532,6 +543,7 @@ class ControlModeManager:
                         event_callback=self._on_vision_event,
                         attitude_provider=self._sample_capture_attitude,
                         pose_provider=self._sample_capture_pose,
+                        **tracker_kwargs,
                     )
                 try:
                     vision.start()
@@ -579,11 +591,12 @@ class ControlModeManager:
                 "control_system": "autonomy",
                 "environment_mode": self._environment_mode,
                 "grounding_provider": self._grounding_provider_name,
+                "tracker": "oracle" if oracle_feed is not None else f"DAM4SAM ({self._sam2_size})",
                 "sam2_size": self._sam2_size,
                 "moondream_key": get_moondream_key_status(self.settings_store),
                 "gemini_key": get_gemini_key_status(self.settings_store),
                 "readiness": readiness,
-                "vram": cuda_vram_mb(),
+                "vram": cuda_vram_mb(enabled=oracle_feed is None or self._vision.depth_residency_mode != "disabled"),
             }
 
     def set_environment_mode(self, mode: str) -> Literal["indoor", "outdoor"]:
@@ -637,12 +650,14 @@ class ControlModeManager:
                 if reanchor_cooldown_s is not None and hasattr(self._skills, "set_reanchor_cooldown"):
                     self._skills.set_reanchor_cooldown(self._reanchor_cooldown_s)
 
-    def render_latest_frame(self, *, hud: bool = True) -> tuple[bytes, dict[str, Any]] | None:
+    def render_latest_frame(
+        self, *, hud: bool = True, snapshot: VisionSnapshot | None = None,
+    ) -> tuple[bytes, dict[str, Any]] | None:
         """Return `(jpeg_bytes, metadata)` from System 1 VisionEngine when active."""
         with self._lock:
             if self._control_system != "autonomy" or self._vision is None:
                 return None
-            snap = self._vision.latest_snapshot()
+            snap = snapshot if snapshot is not None else self._vision.latest_snapshot()
             if snap is None:
                 return None
             if hud:
@@ -651,9 +666,9 @@ class ControlModeManager:
                     if self._grounding_provider_name == "local"
                     else ""
                 )
-                jpeg = self._vision.render_hud_snapshot_jpeg(spotter_label=spotter_badge)
+                jpeg = self._vision.render_hud_snapshot_jpeg(spotter_label=spotter_badge, snapshot=snap)
             else:
-                # For AI inspection: show DAM4SAM overlay when locked, or raw frame when idle
+                # For AI inspection, show the lock when active or a clean image when idle.
                 phase = "locked" if snap.locked_target is not None else "idle"
                 jpeg = render_target_snapshot_jpeg(snap.bgr_frame, snap.locked_target, phase=phase)
             if jpeg is None:
@@ -668,13 +683,19 @@ class ControlModeManager:
             "height": int(snap.bgr_frame.shape[0]),
             "clearance_m": None if snap.clearance_m is None else round(snap.clearance_m, 2),
             "locked_target": target.to_dict() if target is not None else None,
-            "candidates": [target.to_candidate_dict()] if target is not None else [],
+            "candidates": snap.candidate_dicts(),
+            **({"game_frame": snap.game_frame} if snap.oracle_candidates is not None else {}),
         }
         return jpeg, meta
 
     def status(self) -> dict[str, Any]:
         with self._lock:
             v_stats = self._vision.stats() if self._vision is not None else {}
+            uses_oracle = getattr(self.perception, "oracle_feed", None) is not None
+            vram = (
+                {"allocated_mb": v_stats.get("vram_mb", 0.0), "peak_mb": v_stats.get("vram_peak_mb", 0.0)}
+                if uses_oracle else cuda_vram_mb()
+            )
             c_status = self._controller.status() if self._controller is not None else {}
             g_stats = self._grounding.stats() if self._grounding is not None else {}
             lock = self._skills.lock_info() if self._skills is not None else None
@@ -697,6 +718,7 @@ class ControlModeManager:
                 except Exception:
                     gimbal_att = None
             return {
+                "tracker": "oracle" if uses_oracle else f"DAM4SAM ({self._sam2_size})",
                 "control_system": self._control_system,
                 "environment_mode": self._environment_mode,
                 "grounding_provider": self._grounding_provider_name,
@@ -708,8 +730,8 @@ class ControlModeManager:
                 "depth_fps": v_stats.get("depth_fps", 0.0),
                 "perception_latency_ms": v_stats.get("perception_latency_ms", 0.0),
                 "loop_hz": c_status.get("loop_hz", 0.0),
-                "vram_mb": cuda_vram_mb().get("allocated_mb", 0.0),
-                "vram_peak_mb": cuda_vram_mb().get("peak_mb", 0.0),
+                "vram_mb": vram.get("allocated_mb", 0.0),
+                "vram_peak_mb": vram.get("peak_mb", 0.0),
                 "depth_residency_mode": v_stats.get("depth_residency_mode", "unloaded"),
                 "depth_scale": v_stats.get("depth_scale", 1.0),
                 "active_skill": active_skill,

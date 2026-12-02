@@ -172,6 +172,7 @@ class _DummyExecutor:
 
 
 def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(ControlModeManager, "readiness", lambda self: {"ready": True})
     store = StudioSettingsStore(tmp_path)
     flight = FakeFlight(mode="GUIDED", armed=True)
     bus = EventBus()

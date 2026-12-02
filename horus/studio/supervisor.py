@@ -102,6 +102,7 @@ class StudioSupervisor:
             mcp_url=mcp_gateway.public_url if (mcp_gateway is not None and getattr(mcp_gateway, "running", False)) else None
         )
         self._active_mcp_token: str | None = None
+        self._oracle_autonomy_status: dict[str, Any] | None = None
         self._last_start_params: dict[str, Any] | None = None
         self._bootstrap_task: asyncio.Task[Any] | None = None
         self._http_client = httpx.AsyncClient(timeout=3.0)
@@ -149,14 +150,13 @@ class StudioSupervisor:
             }
             for name, st in raw_assets.items()
         }
-        ai_public = self.settings_store.public_view()["ai_status"]
-        autonomy_public = self.settings_store.public_view()["autonomy"]
+        public = self.settings_store.public_view(board_autonomy=self._oracle_autonomy_status)
         return {
             **asdict(self._state),
             "assets": assets,
             "assets_ready": assets_ready(raw_assets),
-            "ai_status": ai_public,
-            "autonomy": autonomy_public,
+            "ai_status": public["ai_status"],
+            "autonomy": public["autonomy"],
             "link_shaper": self.link_shaper.to_dict(),
             "scenes": [
                 {
@@ -348,6 +348,7 @@ class StudioSupervisor:
             await asyncio.to_thread(self._procs.stop_all)
         self._active_mcp_token = None
         self._backend_mcp_url = None
+        self._oracle_autonomy_status = None
         if self._gateway_paused_for_external and self._mcp_gateway is not None:
             self._gateway_paused_for_external = False
             try:
@@ -768,7 +769,7 @@ class StudioSupervisor:
                     backend.settings = new_cs
             except Exception as exc:
                 logger.debug("commander live settings note: %s", exc)
-        return self.settings_store.public_view()
+        return self.settings_store.public_view(board_autonomy=self._oracle_autonomy_status)
 
     async def apply_live_settings(self) -> dict[str, Any] | None:
         """Push updated executor & perception tuning to the active Drone board without restarting."""
@@ -1073,7 +1074,8 @@ class StudioSupervisor:
         if target_env not in {"indoor", "outdoor"}:
             raise ValueError("environment_mode must be 'indoor' or 'outdoor'")
 
-        if target_cs == "autonomy":
+        board = await self._read_board_autonomy() if target_cs == "autonomy" else None
+        if target_cs == "autonomy" and (board or {}).get("tracker") != "oracle":
             from horus.autonomy.models import check_autonomy_readiness
 
             readiness = check_autonomy_readiness(
@@ -1127,23 +1129,28 @@ class StudioSupervisor:
             "autonomy": live_autonomy or updated.get("autonomy"),
         }
 
-    async def autonomy_status(self) -> dict[str, Any]:
-        public = self.settings_store.public_view()["autonomy"]
+    async def _read_board_autonomy(self) -> dict[str, Any] | None:
         internal_url = self._internal_mcp_url()
-        if self._state.lifecycle == "running" and internal_url and self._active_mcp_token:
-            base = internal_url.rstrip("/")
-            url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/autonomy"
-            try:
-                resp = await self._http_client.get(
-                    url,
-                    headers={"Authorization": f"Bearer {self._active_mcp_token}"},
-                    timeout=2.0,
-                )
-                if resp.status_code == 200:
-                    live = resp.json()
-                    return {**public, **live, "readiness": public["readiness"], "limits": public["limits"]}
-            except Exception:
-                pass
+        token = self._active_mcp_token
+        if self._state.lifecycle != "running" or not internal_url or not token:
+            return None
+        base = internal_url.rstrip("/")
+        url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/autonomy"
+        try:
+            resp = await self._http_client.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=2.0)
+            if resp.status_code == 200 and self._active_mcp_token == token and self._internal_mcp_url() == internal_url:
+                live = resp.json()
+                self._oracle_autonomy_status = live if live.get("tracker") == "oracle" else None
+                return live
+        except Exception:
+            pass
+        return None
+
+    async def autonomy_status(self) -> dict[str, Any]:
+        live = await self._read_board_autonomy()
+        public = self.settings_store.public_view(board_autonomy=self._oracle_autonomy_status)["autonomy"]
+        if live is not None:
+            return {**public, **live, "readiness": public["readiness"], "limits": public["limits"]}
         return {
             **public,
             "active": False,

@@ -38,7 +38,7 @@ def _synthetic_scene(cx: int, cy: int, radius: int = 24, color=(30, 50, 220)) ->
     return img
 
 
-def test_eroded_mask_depth_sampling_clearance_and_readiness() -> None:
+def test_eroded_mask_depth_sampling_and_clearance() -> None:
     h, w = 200, 200
     depth = np.full((h, w), 12.0, dtype=np.float32)
     # Interior of the target is at 2.4m; its 1-pixel rim bleeds background (12.0m).
@@ -55,10 +55,26 @@ def test_eroded_mask_depth_sampling_clearance_and_readiness() -> None:
     assert abs((compute_advisory_corridor_depth(depth) or 0.0) - 2.4) < 1e-4
     assert abs((estimate_clearance_m(depth) or 0.0) - 2.4) < 1e-4
 
-    readiness = check_autonomy_readiness()
-    assert readiness["ready"] is True
+
+def test_classic_autonomy_readiness_still_requires_sam_cuda_and_depth(tmp_path, monkeypatch) -> None:
+    monkeypatch.delenv("HORUS_SAM2_MODEL", raising=False)
+    monkeypatch.setenv("HORUS_SAM2_SIZE", "small")
+    monkeypatch.setattr("horus.autonomy.models._cuda_readiness", lambda: {"id": "cuda", "ok": True})
+    monkeypatch.setattr("horus.autonomy.models.check_sam2_available", lambda: (True, "available"))
+    assert not check_autonomy_readiness(tmp_path)["ready"]
+    sam = tmp_path / "sam2.1-hiera-small"
+    sam.mkdir()
+    (sam / "config.json").touch()
+    (sam / "model.safetensors").touch()
+    assert not check_autonomy_readiness(tmp_path)["ready"]
+    for environment in ("indoor", "outdoor"):
+        (tmp_path / f"depth-anything-{environment}.safetensors").touch()
+    readiness = check_autonomy_readiness(tmp_path)
+    assert readiness["ready"]
     ids = {i["id"] for i in readiness["items"]}
     assert ids == {"cuda", "sam2", "depth_indoor", "depth_outdoor"}
+    monkeypatch.setattr("horus.autonomy.models._cuda_readiness", lambda: {"id": "cuda", "ok": False})
+    assert not check_autonomy_readiness(tmp_path)["ready"]
 
 
 def test_dam4sam_memory_manager_ram_drm_scale_growth_and_oov_isolation() -> None:

@@ -293,6 +293,10 @@ Built-in local VLM mode runs exclusively via managed `llama.cpp` (`llama-server`
 2. In **Classic Agent Mode**, ask the AI Pilot or an external MCP client to take off and inspect candidates step-by-step.
 3. Switch **Settings -> Flight Control Engine** to **Autonomous Vision Mode**, verify all Readiness Checklist items are green, then send a natural-language prompt such as *"Take off and approach the person in the red shirt, stopping 3 meters away."*
 
+### GTA V Game Truth (no YOLO, no SAM 2)
+
+In the GTA V Test world, `config/horus_gta.yaml` sets `perception.detector_model: oracle`. `HorusGta.dll` reports every person, vehicle, animal and object within 120 m that sits in the camera image and that a ray from the camera reaches, as JSON on UDP 5616, tagged with the frame it belongs to. HORUS pairs each image with its own report (`game_frame`), so boxes, entity IDs and distances are exact. Autonomous Vision Mode uses the same data there (Studio shows **Game truth (GTA)**): candidates, locks and follows stay on one game entity and need no GPU. The mod also draws each ray in game (`[oracle] draw_rays=1`); see `gta/horus_mod/README.md` ("Oracle") for every setting.
+
 ## License & Credits
 
 HORUS is released under the **MIT License**. Third-party AI vision checkpoints (such as `Kalray/yolov8` under **AGPL-3.0** and `OSNet` under **MIT**), map datasets (OpenStreetMap **ODbL**), and Gazebo Fuel 3D simulation assets carry their own upstream licenses and attributions; see **[Credits & Licenses](https://horus-drone.github.io/horus/reference/credits-and-licenses/)** for full details.

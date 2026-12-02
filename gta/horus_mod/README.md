@@ -17,6 +17,7 @@ SITL (JSON) <--UDP 9002: servo frames / JSON state--> HorusGta.dll (quad + camer
 HorusGta.dll --UDP 5612: range sweeps--> horus.tof_bridge.gta --MAVLink tcp:5763--> SITL
 HORUS gimbal device --UDP 5613: HGIM setpoints--> HorusGta.dll --UDP 5614: HGAT attitude--> HORUS gimbal device
 GTA renders --> horus_capture.asi --TCP 5610--> HORUS
+HorusGta.dll --UDP 5616: oracle detections (JSON)--> HORUS perception (detector_model: oracle)
 ```
 
 Pose mode was removed on 2026-11-02, so that no session starts GTA without collisions: SITL flew
@@ -335,6 +336,43 @@ flight repeated with `horus-mcp`. It took off to 20 m, flew to (12.4, −5) head
 - **`PRX_FILT 0`** (`avoid2.txt`): the front beam read 3.57 m and ArduPilot braked, backed off
   once, and held the drone 1.02–1.05 m from the face (front_right beam) until the `goto`
   expired. HorusGta logged no contact besides take-off and touchdown.
+
+## Oracle
+
+On a drone-camera tick, HorusGta works out from the game itself what the camera sees and sends it
+to HORUS. This is game truth, so HORUS loads no YOLO or SAM 2 (`Core/Oracle.cs`,
+`horus/perception/oracle.py`; `[oracle]` in `HorusGta.ini`).
+
+- **Candidates**: `World.GetNearbyPeds`, `GetNearbyVehicles` and `GetNearbyProps` within
+  `range_m` (120 m) of the camera. Peds with `GET_PED_TYPE` 28 are animals; the rest are people.
+  Invisible and attached entities (a ped's phone or weapon) and the drone prop are skipped.
+  `classes` picks among person, vehicle, animal and object.
+- **Render area**: the 8 corners of the entity's model box (`GET_MODEL_DIMENSIONS`, cached per
+  model) are placed with the entity's position and axes and projected through the drone camera,
+  using the pose and vertical FOV given to `SET_CAM_ROT`/`SET_CAM_FOV` that tick at the screen
+  size. Box edges that cross the 5 cm near plane are clipped, and the box is clipped to the frame.
+  An entity whose box keeps no area in the frame is not in the render area.
+- **Ray**: with `occlusion=1`, a ray is cast from the camera to the middle of the box, then to
+  85 % and 15 % of its height. It is blocked by the map, vehicles, peds and objects, not by glass
+  or foliage, and ignores the player's ped and the drone prop. The entity is detected when one ray
+  reaches it: the ray hits nothing, hits the entity itself, or stops within 0.3 m of the point.
+  Entities are tried nearest first. A frame keeps at most `max_objects` (64) detections and casts
+  rays for at most twice that many entities.
+- **Drawn rays**: with `draw_rays=1`, each detection's ray is drawn with `DRAW_LINE`, so GTA
+  renders it into the frame that HORUS captures. It runs from the visible point to just in front
+  of the camera at the bottom centre of the frame. A line ending in the camera itself would show
+  as a single point. Colours: people green, vehicles blue, animals amber, objects magenta.
+- **Datagram**: one UDP datagram to `target` per drone tick, JSON
+  `{"v":1,"game_frame":..,"pose_seq":..,"width":..,"height":..,"objects":[{"id":..,"class":..,"model":..,"bbox":[x1,y1,x2,y2],"distance_m":..}]}`.
+  `id` is the entity handle and stays the same while the entity exists. `bbox` is in pixels of a
+  `width` × `height` frame, and `distance_m` runs from the camera to the box middle.
+  `game_frame` and `pose_seq` are the values the camera block gives that frame, so HORUS pairs
+  each captured frame with exactly its own detections. A frame with no datagram has none.
+- **HORUS side**: `perception.detector_model: oracle` (as in `config/horus_gta.yaml`) listens on
+  udp 5616. The board's camera tracks keep one ID per entity. Autonomous Vision Mode locks onto and
+  follows the entity under the picked point or box, instead of running SAM 2.
+- **Log**: an `oracle: ... -> udp 127.0.0.1:5616` line at start (or `oracle: off`), then oracle
+  frames/s and detections per frame in the 5 s physics line.
 
 ## Survey
 

@@ -254,6 +254,7 @@ export function FlightControlEngineSection({
         ? status?.moondream_key
         : undefined;
   const badge = keySourceBadge(activeKeyStatus, spotter);
+  const usesGameTruth = status?.tracker === "oracle";
 
   const sam2Size: Sam2ModelSize =
     status?.sam2_size === "sam2.1-hiera-tiny" || status?.sam2_size === "sam2.1-hiera-base-plus"
@@ -622,22 +623,30 @@ export function FlightControlEngineSection({
                 </StatusBadge>
               </div>
               <p className="text-[13px] leading-relaxed text-secondary">
-                One-shot target spotting and click-to-fly travel backed by a 20 Hz ArduCopter GUIDED
-                flight and safety loop. Spot a target or landmark once and HORUS tracks it on GPU
-                with DAM4SAM (SAM 2.1), fuses periodic Depth Anything V2 with 20 Hz ToF rangefinding,
-                stabilizes the gimbal in world frame, and flies `approach_target`, `follow_target`,
-                or `orbit_target` smoothly.
+                {usesGameTruth ? (
+                  <>Find and follow targets using GTA's visible objects and their distances. Range sensors help avoid obstacles.</>
+                ) : (
+                  <>
+                    One-shot target spotting and click-to-fly travel backed by a 20 Hz ArduCopter GUIDED
+                    flight and safety loop. Spot a target or landmark once and HORUS tracks it on GPU
+                    with DAM4SAM (SAM 2.1), fuses periodic Depth Anything V2 with 20 Hz ToF rangefinding,
+                    stabilizes the gimbal in world frame, and flies `approach_target`, `follow_target`,
+                    or `orbit_target` smoothly.
+                  </>
+                )}
               </p>
               <div className="flex flex-wrap gap-1.5 pt-1">
                 <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
                   20 Hz Flight Loop
                 </span>
                 <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
-                  SAM 2.1 + Depth V2
+                  {usesGameTruth ? "Game truth (GTA)" : "SAM 2.1 + Depth V2"}
                 </span>
-                <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                  &lt; 3 GB VRAM (GPU)
-                </span>
+                {!usesGameTruth && (
+                  <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                    &lt; 3 GB VRAM (GPU)
+                  </span>
+                )}
               </div>
               <div className="text-[11.5px] text-muted">
                 Best for smooth obstacle-aware approaches, continuous target tracking, and natural-language exploration.
@@ -691,7 +700,7 @@ export function FlightControlEngineSection({
                   </Field>
                   <div className="flex items-end pb-1 text-[12.5px] text-secondary">
                     {spotter === "agent"
-                      ? "Your multimodal AI Pilot or external MCP agent inspects 0.0..1.0 coordinate-ruler frames and locks DAM4SAM (SAM 2.1) + Depth Anything V2 directly via lock_target()."
+                      ? "Your multimodal AI Pilot or external MCP agent can lock a target using coordinates from a camera snapshot."
                       : spotter === "moondream"
                         ? "Uses Moondream Cloud (moondream3.1-9B-A2B) for 756px tiled /detect, /point fallback, and spatial-ref verify."
                         : spotter === "gemini"
@@ -700,30 +709,36 @@ export function FlightControlEngineSection({
                   </div>
                 </div>
 
-                <div className="grid gap-4 md:grid-cols-[260px_1fr]">
-                  <Field label="SAM 2.1 Tracker Model">
-                    <Select
-                      value={sam2Size}
-                      disabled={switchingSam2}
-                      onChange={(e) => {
-                        const v = e.target.value;
-                        void handleSelectSam2Size(
-                          v === "sam2.1-hiera-tiny" || v === "sam2.1-hiera-base-plus"
-                            ? v
-                            : "sam2.1-hiera-small",
-                        );
-                      }}
-                    >
-                      <option value="sam2.1-hiera-tiny">sam2.1-hiera-tiny (Fastest)</option>
-                      <option value="sam2.1-hiera-small">sam2.1-hiera-small (Recommended Default)</option>
-                      <option value="sam2.1-hiera-base-plus">sam2.1-hiera-base-plus (Highest Accuracy)</option>
-                    </Select>
+                {usesGameTruth ? (
+                  <Field label="Target Tracker">
+                    <p className="text-[13px] font-medium text-primary">Game truth (GTA)</p>
                   </Field>
-                  <div className="flex items-end pb-1 text-[12.5px] text-secondary">
-                    DAM4SAM runs SAM 2.1 mask propagation with Distractor-Aware and Recent Appearance
-                    memory and pauses cleanly when a target leaves the camera view.
+                ) : (
+                  <div className="grid gap-4 md:grid-cols-[260px_1fr]">
+                    <Field label="SAM 2.1 Tracker Model">
+                      <Select
+                        value={sam2Size}
+                        disabled={switchingSam2}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          void handleSelectSam2Size(
+                            v === "sam2.1-hiera-tiny" || v === "sam2.1-hiera-base-plus"
+                              ? v
+                              : "sam2.1-hiera-small",
+                          );
+                        }}
+                      >
+                        <option value="sam2.1-hiera-tiny">sam2.1-hiera-tiny (Fastest)</option>
+                        <option value="sam2.1-hiera-small">sam2.1-hiera-small (Recommended Default)</option>
+                        <option value="sam2.1-hiera-base-plus">sam2.1-hiera-base-plus (Highest Accuracy)</option>
+                      </Select>
+                    </Field>
+                    <div className="flex items-end pb-1 text-[12.5px] text-secondary">
+                      DAM4SAM runs SAM 2.1 mask propagation with Distractor-Aware and Recent Appearance
+                      memory and pauses cleanly when a target leaves the camera view.
+                    </div>
                   </div>
-                </div>
+                )}
 
                 {spotter === "agent" ? (
                   <div className="flex flex-col gap-2 rounded-[8px] border border-border bg-canvas px-4 py-3 text-[12.5px] text-secondary">
@@ -735,9 +750,8 @@ export function FlightControlEngineSection({
                       <code className="font-mono text-primary">0.0..1.0</code> coordinate ruler grid. Your AI
                       agent calls <code className="font-mono text-primary">lock_target(point=[x, y])</code>{" "}
                       (or passes <code className="font-mono text-primary">point</code> directly to{" "}
-                      <code className="font-mono text-primary">approach_target</code>), DAM4SAM (SAM 2.1)
-                      segments and tracks the mask across view changes while Depth Anything V2 samples
-                      metric distance inside the eroded mask.
+                      <code className="font-mono text-primary">approach_target</code>) to track the target.
+                      {usesGameTruth && " You can also lock using a candidate ID from the snapshot."}
                     </p>
                   </div>
                 ) : spotter === "local" ? (

@@ -18,6 +18,8 @@ class Frame:
     image: Any
     pose: Any = None
     candidates: tuple["Candidate", ...] = ()
+    # GTA V game frame the image was rendered at (the capture header's game_frame); None elsewhere.
+    game_frame: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

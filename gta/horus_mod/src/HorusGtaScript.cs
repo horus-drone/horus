@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.IO.MemoryMappedFiles;
@@ -89,6 +90,19 @@ namespace HorusGta
         RangeSensors sensors;
         bool sensorSendFailed;
         long sensorRaysLogged;
+        // The oracle (README "Oracle"): game-truth detections of the drone camera's frame, one
+        // datagram per drone tick to [oracle] target, each detection's ray drawn toward the camera.
+        readonly Socket oracleSocket;
+        readonly IPEndPoint oracleTarget;
+        readonly List<OracleEntity> oracleEntities = new List<OracleEntity>();
+        readonly Dictionary<int, (Vec3 Min, Vec3 Max)> modelBoxes = new Dictionary<int, (Vec3, Vec3)>();
+        readonly StringBuilder oracleText = new StringBuilder(4096);
+        bool oracleSendFailed;
+        long oracleFrames, oracleDetections;
+        // Map, vehicles, peds and objects block the oracle's rays; glass and foliage do not.
+        const IntersectFlags OracleBlockers = IntersectFlags.Map | IntersectFlags.Vehicles | IntersectFlags.Peds | IntersectFlags.Objects;
+        // GET_PED_TYPE of animals.
+        const int PedTypeAnimal = 28;
         // The camera gimbal (README "Gimbal"): HORUS's setpoints arrive on [gimbal] bind:port, the
         // attitude the motors hold goes to [gimbal] target on the physics clock.
         readonly GimbalChannel gimbalChannel;
@@ -242,6 +256,26 @@ namespace HorusGta
                 }
             }
             else Log("range sensors: off");
+
+            if (cfg.Oracle.Enabled)
+            {
+                try
+                {
+                    oracleTarget = new IPEndPoint(IPAddress.Parse(cfg.Oracle.Host), cfg.Oracle.Port);
+                    oracleSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { Blocking = false };
+                    Log(string.Format(CultureInfo.InvariantCulture,
+                        "oracle: people {0}, vehicles {1}, animals {2}, objects {3} within {4:g} m, at most {5} per frame, occlusion {6}, rays drawn {7} -> udp {8}",
+                        cfg.Oracle.People, cfg.Oracle.Vehicles, cfg.Oracle.Animals, cfg.Oracle.Objects, cfg.Oracle.RangeM,
+                        cfg.Oracle.MaxObjects, cfg.Oracle.Occlusion, cfg.Oracle.DrawRays, cfg.Oracle.Target));
+                }
+                catch (Exception e)
+                {
+                    oracleSocket?.Close();
+                    oracleSocket = null;
+                    Log($"oracle: off (cannot open a udp socket to {cfg.Oracle.Target}: {e.Message})");
+                }
+            }
+            else Log("oracle: off");
 
             try
             {
@@ -414,6 +448,97 @@ namespace HorusGta
             Trace(now, droneTick);
             // Frames rendered from the outside view (or, in the shared view, from the player's camera) are not the drone camera's.
             appliedThisTick = droneTick && !outsideView;
+            if (appliedThisTick) OracleTick(worldCamPose);
+        }
+
+        /// <summary>
+        /// The oracle on a drone-camera tick: gather the entities around the camera, keep those in
+        /// its frame that a ray from reaches it, draw those rays and send the detections stamped
+        /// with the game frame and pose seq the camera block gives this frame.
+        /// </summary>
+        void OracleTick(GtaCameraPose pose)
+        {
+            if (oracleSocket == null) return;
+            var resolution = Screen.Resolution;
+            var view = OracleCamera.From(pose, resolution.Width, resolution.Height);
+            var o = cfg.Oracle;
+            oracleEntities.Clear();
+            Vector3 eye = V3(view.Eye);
+            float range = (float)o.RangeM;
+            if (o.People || o.Animals)
+                foreach (Ped p in World.GetNearbyPeds(eye, range))
+                {
+                    bool animal = Function.Call<int>(Hash.GET_PED_TYPE, p.Handle) == PedTypeAnimal;
+                    AddOracleEntity(p, animal ? OracleClass.Animal : OracleClass.Person);
+                }
+            if (o.Vehicles) foreach (Vehicle v in World.GetNearbyVehicles(eye, range)) AddOracleEntity(v, OracleClass.Vehicle);
+            if (o.Objects)
+                foreach (Prop p in World.GetNearbyProps(eye, range))
+                    if (drone == null || p.Handle != drone.Handle) AddOracleEntity(p, OracleClass.Object);
+            var found = OracleScan.Run(view, oracleEntities, o, OracleRay);
+            if (o.DrawRays)
+            {
+                Vector3 anchor = V3(view.RayAnchor());
+                foreach (var d in found)
+                {
+                    OracleColor(d.Class, out int r, out int g, out int b);
+                    Vector3 from = V3(d.RayFrom);
+                    Function.Call(Hash.DRAW_LINE, from.X, from.Y, from.Z, anchor.X, anchor.Y, anchor.Z, r, g, b, 255);
+                }
+            }
+            byte[] datagram = OracleProtocol.Encode(oracleText, (ulong)Game.FrameCount, appliedSeq, resolution.Width, resolution.Height, found);
+            try { oracleSocket.SendTo(datagram, SocketFlags.None, oracleTarget); }
+            catch (Exception e)
+            {
+                if (!oracleSendFailed)
+                    Log($"oracle: udp send to {o.Target} failed ({(e is SocketException se ? se.SocketErrorCode.ToString() : e.Message)}); further failures are not logged");
+                oracleSendFailed = true;
+            }
+            oracleFrames++;
+            oracleDetections += found.Count;
+        }
+
+        void AddOracleEntity(Entity e, OracleClass c)
+        {
+            if (e == null || !e.Exists() || !e.IsVisible || e.IsAttached()) return;
+            int model = e.Model.Hash;
+            if (!modelBoxes.TryGetValue(model, out var box))
+            {
+                var min = new OutputArgument();
+                var max = new OutputArgument();
+                Function.Call(Hash.GET_MODEL_DIMENSIONS, model, min, max);
+                Vector3 lo = min.GetResult<Vector3>(), hi = max.GetResult<Vector3>();
+                box = (new Vec3(lo.X, lo.Y, lo.Z), new Vec3(hi.X, hi.Y, hi.Z));
+                modelBoxes[model] = box;
+            }
+            if (!(box.Max.Z > box.Min.Z)) return;
+            Vector3 p = e.Position, r = e.RightVector, f = e.ForwardVector, u = e.UpVector;
+            oracleEntities.Add(new OracleEntity
+            {
+                Id = e.Handle, Class = c, Model = unchecked((uint)model),
+                Position = new Vec3(p.X, p.Y, p.Z), Right = new Vec3(r.X, r.Y, r.Z), Forward = new Vec3(f.X, f.Y, f.Z), Up = new Vec3(u.X, u.Y, u.Z),
+                Min = box.Min, Max = box.Max,
+            });
+        }
+
+        OracleHit? OracleRay(Vec3 a, Vec3 b)
+        {
+            var hit = Cast(V3(a), V3(b), OracleBlockers);
+            if (!hit.DidHit) return null;
+            var p = hit.HitPosition;
+            return new OracleHit { Entity = hit.HitEntity != null && hit.HitEntity.Exists() ? hit.HitEntity.Handle : 0, Position = new Vec3(p.X, p.Y, p.Z) };
+        }
+
+        /// <summary>Ray colours: people green, vehicles blue, animals amber, objects magenta.</summary>
+        static void OracleColor(OracleClass c, out int r, out int g, out int b)
+        {
+            switch (c)
+            {
+                case OracleClass.Person: r = 0; g = 255; b = 0; break;
+                case OracleClass.Vehicle: r = 0; g = 160; b = 255; break;
+                case OracleClass.Animal: r = 255; g = 190; b = 0; break;
+                default: r = 255; g = 0; b = 255; break;
+            }
         }
 
         static Vector3 V3(Vec3 v) => new Vector3((float)v.X, (float)v.Y, (float)v.Z);
@@ -600,11 +725,21 @@ namespace HorusGta
                 p.X, p.Y, p.Z, roll * 180 / Math.PI, pitch * 180 / Math.PI, yaw * 180 / Math.PI, physics.Gimbal.TiltDeg,
                 body.Rpm[0], body.Rpm[1], body.Rpm[2], body.Rpm[3],
                 body.InContact ? (body.LastContact.Value.Normal.Z > 0.7 ? ", on ground" : ", against a wall") : "", (probe.Rays - probeRaysLogged) / real,
-                DroneRayCheck(body), physics.Gimbal.RollDeg, physics.Gimbal.PanDeg, SensorStats(real), ViewStats(), GimbalStats()));
+                DroneRayCheck(body), physics.Gimbal.RollDeg, physics.Gimbal.PanDeg, SensorStats(real), ViewStats(), GimbalStats() + OracleStats(real)));
             physicsLogRealS = now; physicsLogSimS = physics.SimTimeS; physicsLogSteps = physics.TotalSteps;
             physicsBudgetHits = 0; physicsTimeouts = 0; probeRaysLogged = probe.Rays;
             if (sensors != null) sensorRaysLogged = sensors.Rays;
             nextPhysicsLogS = now + ProgressLogIntervalS;
+        }
+
+        /// <summary>For the 5 s log: oracle datagrams per second and detections per datagram since the last log.</summary>
+        string OracleStats(double realS)
+        {
+            if (oracleSocket == null) return "";
+            string s = string.Format(CultureInfo.InvariantCulture, "; oracle {0:F1} frames/s, {1:F1} detections each",
+                oracleFrames / realS, oracleFrames > 0 ? (double)oracleDetections / oracleFrames : 0);
+            oracleFrames = 0; oracleDetections = 0;
+            return s;
         }
 
         /// <summary>For the 5 s log: sensor rays/s over <paramref name="realS"/> and the latest smallest horizontal range.</summary>
@@ -1350,6 +1485,7 @@ namespace HorusGta
             try { camera?.Dispose(); } catch { }
             try { physicsSocket?.Close(); } catch { }
             try { sensorSocket?.Close(); } catch { }
+            try { oracleSocket?.Close(); } catch { }
             try { gimbalChannel?.Dispose(); } catch { }
             try { log?.Dispose(); } catch { }
         }

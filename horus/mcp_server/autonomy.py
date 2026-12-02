@@ -94,13 +94,14 @@ async def lock_target(
     coord_space: Literal["auto", "norm", "0_1000", "pixels"] = "auto",
     frame_id: int | None = None,
     environment: Literal["indoor", "outdoor"] | None = None,
+    candidate_id: int | None = None,
 ) -> list[Any]:
-    """Hold a DAM4SAM (SAM 2.1) + Depth Anything V2 lock on a spotted target, without flying.
+    """Hold a target lock without flying.
 
     Pass normalized `[0.0..1.0]` coordinates read from `capture_snapshot` (x: 0=left..1=right,
-    y: 0=top..1=bottom), or `coord_space="0_1000"` / `"pixels"`. SAM 2.1 segments the exact target
-    mask from `point=[x, y]` or `bbox=[x1, y1, x2, y2]`, and Depth Anything V2 measures metric
-    distance inside the eroded mask.
+    y: 0=top..1=bottom), or choose `coord_space="0_1000"` / `"pixels"`. In GTA, you can pass
+    `candidate_id` from the snapshot or `scan_candidates` instead. Include that image's `frame_id`
+    when using coordinates or an id from an earlier image.
 
     Usually you do not need this call: to fly to a target, pass the same `point` (or `bbox`) straight
     to `approach_target`, `follow_target` or `orbit_target` and the skill locks, flies and re-acquires
@@ -118,6 +119,7 @@ async def lock_target(
         coord_space,
         frame_id,
         environment,
+        candidate_id,
     )
     return _format_skill_result(res)
 
@@ -129,7 +131,7 @@ async def locate_and_lock(
     scan_360: bool = True,
     environment: Literal["indoor", "outdoor"] | None = None,
 ) -> list[Any]:
-    """Locate a target matching `description` via the active Visual Spotter and lock DAM4SAM (SAM 2.1).
+    """Find a target matching `description` with the active Visual Spotter and hold a lock.
 
     Pass the full natural-language target description in `description` (e.g. "person in red shirt").
     On miss during 360 search, returns `status == "not_found"` with a 2x2 compass panorama JPEG and
@@ -213,12 +215,13 @@ async def follow_target(
     point: list[float] | None = None,
     bbox: list[float] | None = None,
     coord_space: Literal["auto", "norm", "0_1000", "pixels"] = "auto",
+    candidate_id: int | None = None,
+    frame_id: int | None = None,
 ) -> list[Any]:
     """Follow a moving target at `follow_distance_m` (minimum 1.0 m; people enforce 1.8 m indoor / 2.5 m outdoor), keeping it centered in view.
 
-    Pass the spotted `point=[x, y]` or `bbox=[x1, y1, x2, y2]` to lock and follow in one call; HORUS
-    keeps world-frame gimbal stabilization steady, fuses Depth Anything V2 + rangefinder obstacles, and
-    re-acquires the track itself via SAM 2.1 memory instead of chasing an empty box.
+    Pass a spotted `point=[x, y]`, `bbox=[x1, y1, x2, y2]`, or GTA `candidate_id` to lock and follow
+    in one call. Use the associated `frame_id` to select from an earlier camera image.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -234,6 +237,8 @@ async def follow_target(
         point,
         bbox,
         coord_space,
+        candidate_id,
+        frame_id,
     )
     return _format_skill_result(res)
 
@@ -282,7 +287,7 @@ async def scan_candidates(
     ignore_track_ids: list[int] | None = None,
     environment: Literal["indoor", "outdoor"] | None = None,
 ) -> list[Any]:
-    """Capture the current frame and Depth Anything V2 clearance (plus active DAM4SAM lock if any)."""
+    """Capture the current image, visible candidates, and any measured clearance."""
     mgr = _require_autonomy(ctx)
     if mgr is None:
         return _wrong_mode_response()
@@ -387,7 +392,7 @@ def capture_snapshot(
     include_hud: bool = False,
     coord_grid: bool | None = None,
 ) -> list[Any]:
-    """Capture a camera JPEG with optional [0.0..1.0] coordinate grid, DAM4SAM lock status, and airborne flag.
+    """Capture a camera JPEG with optional coordinate grid, visible candidates, and lock status.
 
     Inspects the current camera view and reports `airborne` plus `next` guidance (prompting you
     to call `take_off` + `wait_for_task` first if the drone is still disarmed on the ground).
@@ -409,7 +414,7 @@ def capture_snapshot(
         else bool(coord_grid)
     )
     if include_hud:
-        rendered = mgr.render_latest_frame(hud=True)
+        rendered = mgr.render_latest_frame(hud=True, snapshot=snap)
         jpeg = rendered[0] if rendered else render_target_snapshot_jpeg(snap.bgr_frame, target, coord_grid=use_grid)
     elif target is not None:
         jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase="locked", coord_grid=use_grid)
@@ -440,7 +445,8 @@ def capture_snapshot(
         "environment_mode": snap.environment_mode,
         "clearance_m": None if snap.clearance_m is None else round(snap.clearance_m, 2),
         "locked_target": target.to_dict() if target is not None else None,
-        "candidates": [target.to_candidate_dict()] if target is not None else [],
+        "candidates": snap.candidate_dicts(),
+        **({"game_frame": snap.game_frame} if snap.oracle_candidates is not None else {}),
         "next": next_hint,
     }
     if use_grid:

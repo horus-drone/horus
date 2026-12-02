@@ -1,16 +1,16 @@
-"""System 1 local perception: DAM4SAM (SAM 2.1) + CUDA Depth Anything V2 Metric Small + Modern HUD."""
+"""Local tracking and the vision HUD, with optional metric depth."""
 
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gc
 import logging
 import math
 import os
 import threading
 import time
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 import cv2
 import numpy as np
@@ -23,6 +23,10 @@ from horus.autonomy.models import (
     resolve_depth_model_path,
     resolve_autonomy_models_dir,
 )
+from horus.autonomy.oracle_tracker import OracleCandidate, OracleTracker
+
+if TYPE_CHECKING:
+    from horus.perception.oracle import OracleFeed
 
 logger = logging.getLogger(__name__)
 
@@ -41,12 +45,12 @@ _COLOR_ROSE = (95, 75, 240)        # blocked / stalled / override
 
 @dataclass(slots=True)
 class TrackedTarget:
-    """State of the single active DAM4SAM (SAM 2.1) + metric-depth locked target."""
+    """State of the single active target lock."""
 
     track_id: int
     description: str
-    bbox_norm: tuple[float, float, float, float]  # (x1, y1, x2, y2) in [0, 1]
-    bbox_xyxy: tuple[float, float, float, float]  # pixel coords
+    bbox_norm: tuple[float, float, float, float] | None  # (x1, y1, x2, y2) in [0, 1]
+    bbox_xyxy: tuple[float, float, float, float] | None  # pixel coords
     center_norm: tuple[float, float]
     area_frac: float
     tracking_score: float = 1.0
@@ -57,7 +61,7 @@ class TrackedTarget:
     health: str = "healthy"  # healthy | out_of_view
     tracker_state: Literal["tracking", "out_of_view"] = "tracking"
     visible: bool = True
-    object_score_logit: float = 5.0
+    object_score_logit: float | None = 5.0
     out_of_view_since: float | None = None
     mask: np.ndarray | None = None
     lock_anim_frame: int = 1
@@ -65,17 +69,18 @@ class TrackedTarget:
     last_seen_center_norm: tuple[float, float] | None = None
     last_seen_bearing_deg: float | None = None
     offscreen_direction: str | None = None
+    entity_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
             "track_id": self.track_id,
             "description": self.description,
-            "bbox_norm": [round(float(v), 4) for v in self.bbox_norm],
-            "bbox": [round(float(x), 1) for x in self.bbox_xyxy],
+            "bbox_norm": [round(float(v), 4) for v in self.bbox_norm] if self.bbox_norm is not None else None,
+            "bbox": [round(float(x), 1) for x in self.bbox_xyxy] if self.bbox_xyxy is not None else None,
             "center_norm": [round(float(self.center_norm[0]), 4), round(float(self.center_norm[1]), 4)],
             "area_frac": round(float(self.area_frac), 4),
             "tracking_score": round(float(self.tracking_score), 3),
-            "object_score_logit": round(float(self.object_score_logit), 2),
+            "object_score_logit": round(self.object_score_logit, 2) if self.object_score_logit is not None else None,
             "distance_m": None if self.distance_m is None else round(float(self.distance_m), 2),
             "bearing_deg": round(float(self.bearing_deg), 1),
             "tracker_state": self.tracker_state,
@@ -83,6 +88,8 @@ class TrackedTarget:
             "health": self.health,
             "tracking_ok": self.tracking_ok,
         }
+        if self.entity_id is not None:
+            d["entity_id"] = self.entity_id
         if self.last_seen_center_norm is not None:
             d["last_seen_center_norm"] = [
                 round(float(self.last_seen_center_norm[0]), 4),
@@ -122,6 +129,14 @@ class VisionSnapshot:
     capture_gimbal_pitch_deg: float | None = None
     capture_gimbal_yaw_deg: float | None = None
     depth_scale: float = 1.0
+    game_frame: int | None = None
+    oracle_candidates: tuple[OracleCandidate, ...] | None = None
+    capture_pose: tuple[float, float, float] | None = None
+
+    def candidate_dicts(self) -> list[dict[str, Any]]:
+        if self.oracle_candidates is not None:
+            return [candidate.to_dict() for candidate in self.oracle_candidates]
+        return [self.locked_target.to_candidate_dict()] if self.locked_target is not None else []
 
     @property
     def objects(self) -> tuple[TrackedTarget, ...]:
@@ -792,7 +807,7 @@ def render_hud_frame(
         cv2.line(cross_overlay, (center_x, center_y - cross_arm), (center_x, center_y + cross_arm), (226, 232, 240), 1, cv2.LINE_AA)
         cv2.addWeighted(cross_overlay, 0.38, canvas, 0.62, 0.0, canvas)
 
-    if target is not None and target.visible:
+    if target is not None and target.visible and target.bbox_xyxy is not None:
         if target.mask is not None:
             _overlay_mask_tint(canvas, target.mask, color, alpha=0.18)
 
@@ -1084,7 +1099,7 @@ def preprocess_depth_tensor(bgr_frame: np.ndarray, *, target_size: int = 518) ->
 
 
 class VisionEngine:
-    """System 1 perception: DAM4SAM (SAM 2.1) + CUDA Depth Anything V2 Metric Small + Modern HUD."""
+    """Track a target from camera images or GTA game truth and estimate clearance, when available."""
 
     def __init__(
         self,
@@ -1097,7 +1112,8 @@ class VisionEngine:
         hfov_deg: float = 114.6,
         device: str | None = None,
         tracker_factory: Callable[[], Any] | None = None,
-        load_depth: bool = True,
+        oracle_feed: OracleFeed | None = None,
+        load_depth: bool | None = None,
         event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
         attitude_provider: Callable[[], tuple[float | None, float | None, float | None]] | None = None,
         pose_provider: Callable[[], tuple[float, float, float] | None] | None = None,
@@ -1119,8 +1135,11 @@ class VisionEngine:
         )
         self._hfov_deg = float(hfov_deg)
         self._device = device or "cuda:0"
+        self.uses_oracle = oracle_feed is not None
         self._tracker_factory = tracker_factory
-        self._load_depth_enabled = bool(load_depth)
+        if oracle_feed is not None and tracker_factory is None:
+            self._tracker_factory = lambda: OracleTracker(oracle_feed)
+        self._load_depth_enabled = not self.uses_oracle if load_depth is None else bool(load_depth)
         self._event_callback = event_callback
         self._attitude_provider = attitude_provider
         self._pose_provider = pose_provider
@@ -1134,6 +1153,7 @@ class VisionEngine:
             int,
             float,
             np.ndarray,
+            int | None,
             tuple[float | None, float | None, float | None] | None,
             tuple[float, float, float] | None,
         ] | None = None
@@ -1147,14 +1167,14 @@ class VisionEngine:
         self._latest_snapshot: VisionSnapshot | None = None
         self._last_raw_depth_map: np.ndarray | None = None
         self._last_depth_map: np.ndarray | None = None
-        self._recent_frames: deque[tuple[int, float, np.ndarray, np.ndarray | None]] = deque(maxlen=12)
+        self._recent_frames: deque[VisionSnapshot] = deque(maxlen=12)
         self._frame_counter = 0
 
         self._vision_times: deque[float] = deque(maxlen=30)
         self._depth_times: deque[float] = deque(maxlen=20)
         self._last_latency_ms = 0.0
 
-        # Single-target DAM4SAM tracking state
+        # Single-target tracking state
         self._tracker: Any | None = None
         self._track_seq = 0
         self._locked_target: TrackedTarget | None = None
@@ -1191,6 +1211,10 @@ class VisionEngine:
         with self._lock:
             return self._depth_residency_mode
 
+    @property
+    def tracker_name(self) -> str:
+        return "oracle" if self.uses_oracle else f"DAM4SAM ({self._sam2_size})"
+
     def _build_tracker(self) -> Any:
         if self._tracker_factory is not None:
             return self._tracker_factory()
@@ -1203,7 +1227,7 @@ class VisionEngine:
         )
 
     def load_models(self) -> dict[str, Any]:
-        """Load DAM4SAM (SAM 2.1) and Depth Anything V2 Metric Small completely offline."""
+        """Load the tracker and, if enabled, offline Depth Anything V2 models."""
         with self._model_lock:
             if self._tracker is None:
                 self._tracker = self._build_tracker()
@@ -1212,57 +1236,67 @@ class VisionEngine:
 
             self._depth_models.clear()
             if self._load_depth_enabled:
-                import torch
-
-                if not torch.cuda.is_available() and str(self._device).startswith("cuda"):
-                    raise RuntimeError("CUDA GPU is required for Depth Anything V2 Metric Small")
-                if str(self._device).startswith("cuda"):
-                    torch.cuda.init()
-                    torch.cuda.reset_peak_memory_stats(0)
-
-                envs_to_load: list[Literal["indoor", "outdoor"]] = (
-                    ["indoor", "outdoor"] if self._keep_both else [self._environment]
-                )
-                for env in envs_to_load:
-                    dpath = resolve_depth_model_path(env, self._models_dir)
-                    if dpath is None:
-                        raise FileNotFoundError(f"{env} Depth Anything V2 model missing in {self._models_dir}")
-                    model, max_d = load_depth_model_offline(
-                        dpath, env, self._device, fp16=str(self._device).startswith("cuda")
-                    )
-                    self._depth_models[env] = (model, max_d)
-
-                vram = cuda_vram_mb()
-                if self._keep_both and len(self._depth_models) > 1 and vram["peak_mb"] >= _VRAM_BUDGET_MB:
-                    other = "outdoor" if self._environment == "indoor" else "indoor"
-                    logger.warning(
-                        "Peak CUDA VRAM %.1f MB exceeded %.1f MB with both depth models; falling back to swap-on-switch",
-                        vram["peak_mb"],
-                        _VRAM_BUDGET_MB,
-                    )
-                    removed = self._depth_models.pop(other, None)
-                    del removed
-                    gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    self._keep_both = False
-                    self._depth_residency_mode = "swap_on_switch"
-                elif len(self._depth_models) > 1:
-                    self._depth_residency_mode = "both_resident"
-                else:
-                    self._depth_residency_mode = "swap_on_switch"
+                try:
+                    self._load_depth_models()
+                except Exception as exc:
+                    self._disable_optional_depth(exc)
             else:
                 self._depth_residency_mode = "disabled"
 
             self._models_loaded = True
             return {
                 "device": self._device,
-                "tracker": f"DAM4SAM ({self._sam2_size})",
+                "tracker": self.tracker_name,
                 "sam2_size": self._sam2_size,
                 "depth_residency_mode": self._depth_residency_mode,
                 "loaded_depth_envs": sorted(self._depth_models.keys()),
-                "vram": cuda_vram_mb(),
+                "vram": cuda_vram_mb(enabled=not self.uses_oracle or self._load_depth_enabled),
             }
+
+    def _load_depth_models(self) -> None:
+        import torch
+
+        if not torch.cuda.is_available() and str(self._device).startswith("cuda"):
+            raise RuntimeError("CUDA GPU is required for Depth Anything V2 Metric Small")
+        if str(self._device).startswith("cuda"):
+            torch.cuda.init()
+            torch.cuda.reset_peak_memory_stats(0)
+
+        envs_to_load = ("indoor", "outdoor") if self._keep_both else (self._environment,)
+        for env in envs_to_load:
+            self._load_depth_for_environment(env)
+
+        vram = cuda_vram_mb()
+        if self._keep_both and len(self._depth_models) > 1 and vram["peak_mb"] >= _VRAM_BUDGET_MB:
+            other = "outdoor" if self._environment == "indoor" else "indoor"
+            logger.warning(
+                "Peak CUDA VRAM %.1f MB exceeded %.1f MB with both depth models; falling back to swap-on-switch",
+                vram["peak_mb"],
+                _VRAM_BUDGET_MB,
+            )
+            self._depth_models.pop(other, None)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self._keep_both = False
+        self._depth_residency_mode = "both_resident" if len(self._depth_models) > 1 else "swap_on_switch"
+
+    def _load_depth_for_environment(self, env: Literal["indoor", "outdoor"]) -> None:
+        path = resolve_depth_model_path(env, self._models_dir)
+        if path is None:
+            raise FileNotFoundError(f"{env} Depth Anything V2 model missing in {self._models_dir}")
+        self._depth_models[env] = load_depth_model_offline(
+            path, env, self._device, fp16=str(self._device).startswith("cuda")
+        )
+
+    def _disable_optional_depth(self, exc: Exception) -> None:
+        if not self.uses_oracle:
+            raise exc
+        logger.warning("Depth unavailable; continuing with GTA game truth: %s", exc)
+        self._load_depth_enabled = False
+        self._depth_models.clear()
+        self._last_depth_map = self._last_raw_depth_map = None
+        self._depth_residency_mode = "disabled"
 
     def start(self) -> None:
         if self._worker is not None and self._worker.is_alive():
@@ -1275,7 +1309,8 @@ class VisionEngine:
 
     def unload(self) -> dict[str, float]:
         """Stop worker thread and unload CUDA tracker + depth models, verifying VRAM drop."""
-        before = cuda_vram_mb()
+        uses_cuda = not self.uses_oracle or self._load_depth_enabled
+        before = cuda_vram_mb(enabled=uses_cuda)
         self._stop_event.set()
         self._frame_event.set()
         if self._worker is not None and self._worker.is_alive():
@@ -1296,17 +1331,19 @@ class VisionEngine:
             self._last_raw_depth_map = None
             self._last_depth_map = None
             self._latest_snapshot = None
+            self._recent_frames.clear()
 
         gc.collect()
-        try:
-            import torch
+        if uses_cuda:
+            try:
+                import torch
 
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.reset_peak_memory_stats(0)
-        except Exception:
-            pass
-        after = cuda_vram_mb()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats(0)
+            except Exception:
+                pass
+        after = cuda_vram_mb(enabled=uses_cuda)
         return {
             "vram_before_mb": before["allocated_mb"],
             "vram_after_mb": after["allocated_mb"],
@@ -1317,6 +1354,9 @@ class VisionEngine:
         norm = normalize_sam2_size(sam2_size)
         with self._model_lock:
             if norm == self._sam2_size:
+                return norm
+            if self.uses_oracle:
+                self._sam2_size = norm
                 return norm
             self.clear_lock()
             if self._tracker is not None and hasattr(self._tracker, "unload"):
@@ -1356,14 +1396,12 @@ class VisionEngine:
                         torch.cuda.empty_cache()
                 except Exception:
                     pass
-                dpath = resolve_depth_model_path(target, self._models_dir)
-                if dpath is None:
-                    raise FileNotFoundError(f"{target} depth model missing in {self._models_dir}")
-                model, max_d = load_depth_model_offline(
-                    dpath, target, self._device, fp16=str(self._device).startswith("cuda")
-                )
-                self._depth_models[target] = (model, max_d)
-                self._depth_residency_mode = "swap_on_switch"
+                try:
+                    self._load_depth_for_environment(target)
+                except Exception as exc:
+                    self._disable_optional_depth(exc)
+                else:
+                    self._depth_residency_mode = "swap_on_switch"
         return target
 
     def set_hud_state(self, phase: str, note: str = "") -> None:
@@ -1382,12 +1420,17 @@ class VisionEngine:
     def get_frame_by_id(
         self, frame_id: int, max_age_s: float = 8.0
     ) -> tuple[np.ndarray, np.ndarray | None] | None:
-        """Look up a recent retained frame by `frame_id` if still within `max_age_s`."""
+        """Look up a recent image and depth map (legacy caller interface)."""
+        snap = self.get_snapshot_by_id(frame_id, max_age_s)
+        return (snap.bgr_frame, snap.depth_map_m) if snap is not None else None
+
+    def get_snapshot_by_id(self, frame_id: int, max_age_s: float = 8.0) -> VisionSnapshot | None:
+        """Return the retained image, its game frame, and its matching candidates."""
         now = time.monotonic()
         with self._lock:
-            for fid, ts, bgr, depth in reversed(self._recent_frames):
-                if fid == int(frame_id) and (now - ts) <= max_age_s:
-                    return bgr, depth
+            for snap in reversed(self._recent_frames):
+                if snap.frame_id == int(frame_id) and (now - snap.timestamp) <= max_age_s:
+                    return snap
         return None
 
     def calibrate_depth_from_rangefinder(
@@ -1567,16 +1610,20 @@ class VisionEngine:
         h, w = max(1, int(frame_shape[0])), max(1, int(frame_shape[1]))
         self._last_ram_slots = int(getattr(step, "ram_slots", 0))
         self._last_drm_slots = int(getattr(step, "drm_slots", 0))
-        obj_logit = float(getattr(step, "object_score_logit", 0.0))
+        obj_logit = None if self.uses_oracle else float(getattr(step, "object_score_logit", 0.0))
+        entity_id = getattr(step, "entity_id", None) if self.uses_oracle else None
         visible = bool(getattr(step, "visible", False)) and getattr(step, "bbox_xyxy", None) is not None
 
         if visible:
             self._out_of_view_since = None
             raw_box = step.bbox_xyxy
-            x1 = max(0.0, min(float(w - 2), float(raw_box[0])))
-            y1 = max(0.0, min(float(h - 2), float(raw_box[1])))
-            x2 = max(x1 + 2.0, min(float(w), float(raw_box[2])))
-            y2 = max(y1 + 2.0, min(float(h), float(raw_box[3])))
+            if self.uses_oracle:
+                x1, y1, x2, y2 = raw_box
+            else:
+                x1 = max(0.0, min(float(w - 2), float(raw_box[0])))
+                y1 = max(0.0, min(float(h - 2), float(raw_box[1])))
+                x2 = max(x1 + 2.0, min(float(w), float(raw_box[2])))
+                y2 = max(y1 + 2.0, min(float(h), float(raw_box[3])))
             cx_norm = 0.5 * (x1 + x2) / float(w)
             cy_norm = 0.5 * (y1 + y2) / float(h)
             area_frac = float(getattr(step, "area_frac", 0.0))
@@ -1601,8 +1648,12 @@ class VisionEngine:
             self._last_visible_bearing_deg = bearing_deg
             self._last_visible_ts = now
             mask = getattr(step, "mask", None)
-            dist_m = sample_mask_depth(depth_map, mask)
-            raw_dist_m = sample_mask_depth(raw_depth_map, mask) if raw_depth_map is not None else dist_m
+            if self.uses_oracle:
+                dist_m = step.distance_m
+                raw_dist_m = None  # This range is not a depth-model reading.
+            else:
+                dist_m = sample_mask_depth(depth_map, mask)
+                raw_dist_m = sample_mask_depth(raw_depth_map, mask) if raw_depth_map is not None else dist_m
 
             att = capture_attitude or (None, None, None)
             cap_hdg, cap_gp, cap_gy = att
@@ -1647,6 +1698,7 @@ class VisionEngine:
                 mask=getattr(step, "mask", None),
                 lock_anim_frame=lock_anim_frame,
                 tracking_ok=True,
+                entity_id=entity_id,
             )
 
         if self._out_of_view_since is None:
@@ -1668,8 +1720,8 @@ class VisionEngine:
         return TrackedTarget(
             track_id=track_id,
             description=description,
-            bbox_norm=(0.0, 0.0, 0.0, 0.0),
-            bbox_xyxy=(0.0, 0.0, 0.0, 0.0),
+            bbox_norm=None if self.uses_oracle else (0.0, 0.0, 0.0, 0.0),
+            bbox_xyxy=None if self.uses_oracle else (0.0, 0.0, 0.0, 0.0),
             center_norm=(0.5, 0.5),
             area_frac=0.0,
             tracking_score=0.0,
@@ -1687,6 +1739,7 @@ class VisionEngine:
             last_seen_center_norm=eff_center,
             last_seen_bearing_deg=last_bearing,
             offscreen_direction=off_dir,
+            entity_id=entity_id,
         )
 
     def lock_target(
@@ -1697,37 +1750,54 @@ class VisionEngine:
         bbox_norm: tuple[float, float, float, float] | None = None,
         bgr_frame: np.ndarray | None = None,
         init_frame_bgr: np.ndarray | None = None,
+        seed_snapshot: VisionSnapshot | None = None,
+        candidate_id: int | None = None,
     ) -> TrackedTarget:
-        """Seed DAM4SAM (SAM 2.1) directly from normalized `point_norm` and/or `bbox_norm`."""
-        if point_norm is None and bbox_norm is None:
+        """Lock using normalized coordinates, or a GTA candidate id from the seed image."""
+        if candidate_id is not None and not self.uses_oracle:
+            raise ValueError("Candidate ids are only available with Game truth (GTA)")
+        if point_norm is None and bbox_norm is None and candidate_id is None:
             raise ValueError("Provide `point_norm` or `bbox_norm` to lock target")
         with self._model_lock, self._lock:
             snap = self._latest_snapshot
-            latest_frame = bgr_frame if bgr_frame is not None else (snap.bgr_frame if snap is not None else None)
+            latest_frame = snap.bgr_frame if snap is not None else None
+            if bgr_frame is not None and not self.uses_oracle:
+                latest_frame = bgr_frame
             if latest_frame is None:
-                raise RuntimeError("No raw frame available to initialize DAM4SAM")
+                raise RuntimeError("No camera frame available to lock a target")
 
             if self._tracker is None:
                 self._tracker = self._build_tracker()
 
-            seed_frame = init_frame_bgr if init_frame_bgr is not None else latest_frame
-            step = self._tracker.init_track(
-                seed_frame,
-                point_norm=point_norm,
-                bbox_norm=bbox_norm,
-            )
-            if init_frame_bgr is not None and init_frame_bgr is not latest_frame:
-                fwd_step = self._tracker.track_frame(latest_frame)
-                if getattr(fwd_step, "visible", False):
-                    step = fwd_step
-                elif getattr(step, "visible", False):
-                    # Target shifted too far during LLM turn latency; re-seed at latest frame prompt
-                    re_step = self._tracker.init_track(
-                        latest_frame,
-                        point_norm=point_norm,
-                        bbox_norm=bbox_norm,
-                    )
-                    step = re_step
+            oracle_class = None
+            if self.uses_oracle:
+                seed_frame = init_frame_bgr if init_frame_bgr is not None else bgr_frame
+                if seed_snapshot is None:
+                    if seed_frame is None or seed_frame is latest_frame:
+                        seed_snapshot = snap
+                    else:
+                        seed_snapshot = next(
+                            (s for s in reversed(self._recent_frames) if s.bgr_frame is seed_frame), None
+                        )
+                candidates = seed_snapshot.oracle_candidates if seed_snapshot is not None else None
+                step = self._tracker.init_track(
+                    candidates or (), point_norm=point_norm, bbox_norm=bbox_norm, candidate_id=candidate_id,
+                )
+                if step.entity_id is not None:
+                    oracle_class = next(c.class_name for c in candidates or () if c.entity_id == step.entity_id)
+                    if seed_snapshot is not None and seed_snapshot.bgr_frame is not latest_frame and snap is not None:
+                        # Advance the same entity to the newest image; never re-seed at old coordinates.
+                        step = self._tracker.track_frame(snap.oracle_candidates or ())
+            else:
+                seed_frame = init_frame_bgr if init_frame_bgr is not None else latest_frame
+                step = self._tracker.init_track(seed_frame, point_norm=point_norm, bbox_norm=bbox_norm)
+                if init_frame_bgr is not None and init_frame_bgr is not latest_frame:
+                    fwd_step = self._tracker.track_frame(latest_frame)
+                    if getattr(fwd_step, "visible", False):
+                        step = fwd_step
+                    elif getattr(step, "visible", False):
+                        # Target shifted too far during LLM turn latency; re-seed at latest frame prompt.
+                        step = self._tracker.init_track(latest_frame, point_norm=point_norm, bbox_norm=bbox_norm)
 
             now = time.monotonic()
             self._track_seq += 1
@@ -1742,14 +1812,16 @@ class VisionEngine:
             self._last_visible_world_pos = None
             self._lock_anim_frame = 1
             desc = str(description or "target").strip() or "target"
+            if oracle_class is not None and desc == "target":
+                desc = oracle_class
             cap_att = (
                 (snap.capture_heading_deg, snap.capture_gimbal_pitch_deg, snap.capture_gimbal_yaw_deg)
-                if snap is not None and init_frame_bgr is None and bgr_frame is None
+                if snap is not None and (self.uses_oracle or (init_frame_bgr is None and bgr_frame is None))
                 else self._sample_capture_attitude()
             )
-            cap_pose = self._sample_capture_pose()
+            cap_pose = snap.capture_pose if self.uses_oracle and snap is not None else self._sample_capture_pose()
             target = self._build_target_from_step(
-                track_id=self._track_seq,
+                track_id=(step.entity_id if step.entity_id is not None else 0) if self.uses_oracle else self._track_seq,
                 description=desc,
                 step=step,
                 frame_shape=latest_frame.shape,
@@ -1761,29 +1833,20 @@ class VisionEngine:
                 capture_attitude=cap_att,
                 capture_pose=cap_pose,
             )
-            self._locked_target = target
-            self._ema_bbox = target.bbox_xyxy if target.visible else None
+            self._locked_target = target if not self.uses_oracle or target.entity_id is not None else None
+            self._ema_bbox = target.bbox_xyxy if target.visible and not self.uses_oracle else None
 
-            if self._latest_snapshot is not None:
-                s = self._latest_snapshot
-                self._latest_snapshot = VisionSnapshot(
-                    frame_id=s.frame_id,
-                    timestamp=s.timestamp,
-                    bgr_frame=s.bgr_frame,
-                    locked_target=target,
-                    advisory_obstacle_m=s.advisory_obstacle_m,
-                    clearance_m=s.clearance_m,
-                    depth_map_m=s.depth_map_m,
-                    perception_latency_ms=s.perception_latency_ms,
-                    vision_fps=s.vision_fps,
-                    depth_fps=s.depth_fps,
-                    environment_mode=s.environment_mode,
-                    capture_heading_deg=s.capture_heading_deg,
-                    capture_gimbal_pitch_deg=s.capture_gimbal_pitch_deg,
-                    capture_gimbal_yaw_deg=s.capture_gimbal_yaw_deg,
-                    depth_scale=s.depth_scale,
-                )
+            if snap is not None:
+                self._latest_snapshot = replace(snap, locked_target=self._locked_target)
             return target
+
+    def lock_oracle_target(
+        self, description: str, seed_snapshot: VisionSnapshot, **kwargs: Any,
+    ) -> tuple[TrackedTarget, VisionSnapshot]:
+        """Return the lock and the exact image to which its output box belongs."""
+        with self._model_lock, self._lock:
+            target = self.lock_target(description, seed_snapshot=seed_snapshot, **kwargs)
+            return target, self._latest_snapshot or seed_snapshot
 
     def lock_bbox(
         self,
@@ -1811,6 +1874,8 @@ class VisionEngine:
                 except Exception:
                     pass
             self._locked_target = None
+            if self.uses_oracle and self._latest_snapshot is not None:
+                self._latest_snapshot = replace(self._latest_snapshot, locked_target=None)
             self._out_of_view_since = None
             self._last_visible_center_norm = None
             self._last_visible_bearing_deg = None
@@ -1848,12 +1913,14 @@ class VisionEngine:
         with self._lock:
             return self._latest_snapshot
 
-    def push_frame(self, frame_id: int, capture_monotonic: float, bgr_frame: np.ndarray) -> None:
+    def push_frame(
+        self, frame_id: int, capture_monotonic: float, bgr_frame: np.ndarray, game_frame: int | None = None,
+    ) -> None:
         """Zero-lag frame reader: retain only the newest frame + capture attitude and wake vision thread."""
         cap_att = self._sample_capture_attitude()
         cap_pose = self._sample_capture_pose()
         with self._frame_lock:
-            self._pending_frame = (int(frame_id), float(capture_monotonic), bgr_frame, cap_att, cap_pose)
+            self._pending_frame = (int(frame_id), float(capture_monotonic), bgr_frame, game_frame, cap_att, cap_pose)
         self._frame_event.set()
 
     def _vision_loop(self) -> None:
@@ -1867,12 +1934,13 @@ class VisionEngine:
                 self._pending_frame = None
             if item is None:
                 continue
-            frame_id, cap_ts, bgr, cap_att, cap_pose = item
+            frame_id, cap_ts, bgr, game_frame, cap_att, cap_pose = item
             try:
                 self.process_frame_sync(
                     frame_id,
                     cap_ts,
                     bgr,
+                    game_frame=game_frame,
                     capture_attitude=cap_att,
                     capture_pose=cap_pose,
                 )
@@ -1924,6 +1992,7 @@ class VisionEngine:
         raw_depth_map: np.ndarray | None,
         now: float,
         *,
+        oracle_candidates: tuple[OracleCandidate, ...] | None = None,
         capture_attitude: tuple[float | None, float | None, float | None] | None = None,
         capture_pose: tuple[float, float, float] | None = None,
     ) -> TrackedTarget | None:
@@ -1933,7 +2002,7 @@ class VisionEngine:
         if tracker is None or prev is None:
             return None
 
-        step = tracker.track_frame(raw_bgr)
+        step = tracker.track_frame(oracle_candidates) if oracle_candidates is not None else tracker.track_frame(raw_bgr)
         with self._lock:
             if self._locked_target is None or self._locked_target.track_id != prev.track_id:
                 return self._locked_target
@@ -1951,7 +2020,7 @@ class VisionEngine:
                 capture_attitude=capture_attitude,
                 capture_pose=capture_pose,
             )
-            if updated.visible:
+            if not self.uses_oracle and updated.visible and updated.bbox_xyxy is not None:
                 if self._ema_bbox is None:
                     self._ema_bbox = updated.bbox_xyxy
                 else:
@@ -1969,10 +2038,11 @@ class VisionEngine:
         capture_monotonic: float,
         bgr: np.ndarray,
         *,
+        game_frame: int | None = None,
         capture_attitude: tuple[float | None, float | None, float | None] | None = None,
         capture_pose: tuple[float, float, float] | None = None,
     ) -> VisionSnapshot:
-        """Process one raw BGR frame synchronously (DAM4SAM + periodic CUDA Depth)."""
+        """Process a camera image and its matching GTA data, if enabled."""
         raw_bgr = bgr.copy()
         cap_att = capture_attitude if capture_attitude is not None else self._sample_capture_attitude()
         cap_pose = capture_pose if capture_pose is not None else self._sample_capture_pose()
@@ -1980,52 +2050,55 @@ class VisionEngine:
             if not self._models_loaded:
                 raise RuntimeError("VisionEngine models are not loaded")
             self._frame_counter += 1
-            depth_map, raw_depth_map = self._run_depth_if_due(raw_bgr)
+            try:
+                depth_map, raw_depth_map = self._run_depth_if_due(raw_bgr)
+            except Exception as exc:
+                self._disable_optional_depth(exc)
+                depth_map = raw_depth_map = None
+            oracle_candidates = None
+            if self.uses_oracle:
+                h, w = raw_bgr.shape[:2]
+                oracle_candidates = self._tracker.candidates(game_frame, w, h)
             target = self._update_tracker(
                 raw_bgr,
                 depth_map,
                 raw_depth_map,
                 time.monotonic(),
+                oracle_candidates=oracle_candidates,
                 capture_attitude=cap_att,
                 capture_pose=cap_pose,
             )
 
-        now = time.monotonic()
-        advisory_obs_m = compute_advisory_corridor_depth(depth_map)
-        clearance_m = estimate_clearance_m(depth_map)
-        h, w = raw_bgr.shape[:2]
-        cur_scale = self._depth_calibrator.scale_for(
-            self._environment, width=w, height=h, hfov_deg=self._hfov_deg
-        )
-
-        self._vision_times.append(now)
-        latency_ms = max(0.0, (now - capture_monotonic) * 1000.0)
-        self._last_latency_ms = latency_ms
-        vis_fps = _calc_fps(self._vision_times)
-        dep_fps = _calc_fps(self._depth_times)
-
-        snap = VisionSnapshot(
-            frame_id=frame_id,
-            timestamp=now,
-            bgr_frame=raw_bgr,
-            locked_target=target,
-            advisory_obstacle_m=advisory_obs_m,
-            clearance_m=clearance_m,
-            depth_map_m=depth_map,
-            perception_latency_ms=latency_ms,
-            vision_fps=vis_fps,
-            depth_fps=dep_fps,
-            environment_mode=self._environment,
-            capture_heading_deg=cap_att[0],
-            capture_gimbal_pitch_deg=cap_att[1],
-            capture_gimbal_yaw_deg=cap_att[2],
-            depth_scale=cur_scale,
-        )
-        with self._lock:
-            if snap.locked_target is None and self._locked_target is not None:
-                snap.locked_target = self._locked_target
-            self._latest_snapshot = snap
-            self._recent_frames.append((int(frame_id), now, raw_bgr, depth_map))
+            now = time.monotonic()
+            self._vision_times.append(now)
+            latency_ms = max(0.0, (now - capture_monotonic) * 1000.0)
+            self._last_latency_ms = latency_ms
+            h, w = raw_bgr.shape[:2]
+            snap = VisionSnapshot(
+                frame_id=frame_id,
+                timestamp=now,
+                bgr_frame=raw_bgr,
+                locked_target=target,
+                advisory_obstacle_m=compute_advisory_corridor_depth(depth_map),
+                clearance_m=estimate_clearance_m(depth_map),
+                depth_map_m=depth_map,
+                perception_latency_ms=latency_ms,
+                vision_fps=_calc_fps(self._vision_times),
+                depth_fps=_calc_fps(self._depth_times),
+                environment_mode=self._environment,
+                capture_heading_deg=cap_att[0],
+                capture_gimbal_pitch_deg=cap_att[1],
+                capture_gimbal_yaw_deg=cap_att[2],
+                depth_scale=self._depth_calibrator.scale_for(self._environment, width=w, height=h, hfov_deg=self._hfov_deg),
+                game_frame=game_frame,
+                oracle_candidates=oracle_candidates,
+                capture_pose=cap_pose,
+            )
+            with self._lock:
+                if self.uses_oracle or snap.locked_target is None:
+                    snap.locked_target = self._locked_target
+                self._latest_snapshot = snap
+                self._recent_frames.append(replace(snap, locked_target=None))
         return snap
 
     def render_hud_snapshot_jpeg(
@@ -2035,15 +2108,16 @@ class VisionEngine:
         note: str | None = None,
         spotter_label: str = "",
         quality: int = 85,
+        snapshot: VisionSnapshot | None = None,
     ) -> bytes | None:
         with self._lock:
-            snap = self._latest_snapshot
+            snap = snapshot if snapshot is not None else self._latest_snapshot
             if snap is None:
                 return None
             eff_phase = phase if phase is not None else self._hud_phase
             eff_note = note if note is not None else self._hud_note
-            ema = self._ema_bbox
-            anim = self._lock_anim_frame
+            ema = self._ema_bbox if snap is self._latest_snapshot else None
+            anim = snap.locked_target.lock_anim_frame if snap.locked_target is not None else 1
             target = snap.locked_target
         return render_hud_jpeg(
             snap.bgr_frame,
@@ -2059,7 +2133,7 @@ class VisionEngine:
     def stats(self) -> dict[str, Any]:
         with self._lock:
             snap = self._latest_snapshot
-            vram = cuda_vram_mb()
+            vram = cuda_vram_mb(enabled=not self.uses_oracle or self._load_depth_enabled)
             t = self._locked_target
             return {
                 "vision_fps": round(snap.vision_fps, 1) if snap else 0.0,
@@ -2069,12 +2143,12 @@ class VisionEngine:
                 "vram_peak_mb": vram["peak_mb"],
                 "depth_residency_mode": self._depth_residency_mode,
                 "environment_mode": self._environment,
-                "tracker": f"DAM4SAM ({self._sam2_size})",
+                "tracker": self.tracker_name,
                 "sam2_size": self._sam2_size,
                 "tracker_state": t.tracker_state if t else "idle",
                 "locked_track_id": t.track_id if t else None,
                 "tracking_score": round(t.tracking_score, 3) if t else None,
-                "object_score_logit": round(t.object_score_logit, 2) if t else None,
+                "object_score_logit": round(t.object_score_logit, 2) if t and t.object_score_logit is not None else None,
                 "tracking_health": t.health if t else None,
                 "ram_slots": self._last_ram_slots,
                 "drm_slots": self._last_drm_slots,

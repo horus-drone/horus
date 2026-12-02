@@ -291,7 +291,8 @@ def test_agent_mode_locate_and_lock_and_target_lost_handover(monkeypatch) -> Non
     ctrl.close()
 
 
-def test_control_mode_manager_and_mcp_tools_expose_agent_vision(tmp_path: Path) -> None:
+def test_control_mode_manager_and_mcp_tools_expose_agent_vision(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(ControlModeManager, "readiness", lambda self: {"ready": True})
     store = StudioSettingsStore(tmp_path)
     st = store.load_settings()
     assert st.autonomy_grounding_provider == "agent"
@@ -473,7 +474,8 @@ def test_measure_distance_two_points_and_bbox() -> None:
     ctrl.close()
 
 
-def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path) -> None:
+def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(ControlModeManager, "readiness", lambda self: {"ready": True})
     assert "measure_distance" in AUTONOMY_TOOLS
     store = StudioSettingsStore(tmp_path)
     flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")

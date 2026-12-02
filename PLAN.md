@@ -73,6 +73,7 @@ that sortie flew no return leg; the earlier recovery sortie is the one that land
 | 11 | HORUS-Bench: general evaluation bench | In progress 2026-11-23: Gazebo and GTA backends, generator and version campaigns built; Studio Benchmarks page built 2026-11-30 (issue #17) with a local built-in 3D backend (`bench/suites/builtin.yaml`); live Koko checks pending (LOOP_HORUS_BENCH.md) |
 | 12 | Standalone cross-platform HORUS Studio (`horus`), built-in 3D test world `#4e2c`, and one-line installers | Built and unit/ASGI/build-verified 2026-11-26 (12A, 12B, 12C). The SITL release workflow is ready (`assets-copter-4.7.1`). Latest-wins Studio manual flight and emergency Hold implemented (issue #5); per-viewer spectator orbit and camera-aligned manual controls implemented (issue #6). Issue #31 adds ArduPilot readiness and take-off wait and expiry reasons to the Control app (live GTA V Test world verification pending). |
 | 13 | Astro Starlight documentation site (`site/`) at `horus-drone.github.io/horus/` & modern `README.md` | Built and verified 2026-11-26 (`site/` build, `install.sh` / `install.ps1`, `.github/workflows/docs.yml`, `README.md`) |
+| 14 | GTA V game truth (oracle) detection for Camera vision and Autonomous Vision Mode | Built 2026-12-02 on branch `oracle-system`: mod checks (786 passed), 139 scoped Python tests, in-game check on Koko (40/40 frames paired, boxes aligned). A Test world to Camera vision arrow on the diagram waits for approval. |
 
 ### Phase 2: control app
 
@@ -733,6 +734,14 @@ Steps:
 - Root `README.md` is concise, visually clean, uses the diagram's exact block names, and links every
   topic to `https://horus-drone.github.io/horus/`.
 - `docs/course/` and `docs/paf/` remain completely untouched (`git status docs/` clean).
+
+### Phase 14: GTA V game truth (oracle) detection
+
+- `HorusGta.dll` (`src/Core/Oracle.cs`, `[oracle]` in `HorusGta.ini`): each tick, people, vehicles, animals and objects within `range_m` (120) whose model box projects into the frame and that a ray from the camera reaches (`occlusion`) go out as JSON on UDP 5616, tagged with `game_frame`. `draw_rays` draws a `DRAW_LINE` ray to each.
+- Camera vision: `detector_model: oracle` (`horus/perception/oracle.py`) pairs each image with its datagram by `game_frame`; the tracker keeps one ID per entity. Turning YOLO off leaves game truth on.
+- Autonomous Vision Mode in GTA: `horus/autonomy/oracle_tracker.py` lists candidates, locks by point, box or `candidate_id`, follows the entity ID and takes range from the game; no CUDA, SAM 2 or depth weights needed.
+
+**Phase 14 done when:** the mod checks and the scoped Python tests pass, and in game the boxes line up with people and cars in the drone camera (done 2026-12-02 on Koko).
 
 ---
 

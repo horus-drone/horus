@@ -1,4 +1,4 @@
-"""Autonomous grounded 20 Hz Autonomous Vision skills (Agent Vision / Spotter + DAM4SAM SAM 2.1 + Depth Anything V2)."""
+"""Grounded Autonomous Vision flight skills."""
 
 from __future__ import annotations
 
@@ -51,6 +51,10 @@ COORD_GUIDE_TEXT = (
 
 # Default timeout before an out-of-view DAM4SAM track escalates to VLM re-anchor or target_lost.
 OUT_OF_VIEW_TIMEOUT_S = 6.0
+
+
+class _OracleTargetNotFound(LookupError):
+    """The requested target could not be matched to its camera image."""
 
 
 def _normalize_agent_coords(
@@ -245,6 +249,10 @@ class AutonomySkills:
         with self._state_lock:
             return self._active_skill_name
 
+    @property
+    def _uses_oracle(self) -> bool:
+        return getattr(self.vision, "uses_oracle", False)
+
     def lock_info(self) -> dict[str, Any] | None:
         with self._state_lock:
             cur = self.vision.locked_target()
@@ -253,13 +261,15 @@ class AutonomySkills:
                 info.update({
                     "track_id": cur.track_id,
                     "tracker_state": cur.tracker_state,
-                    "bbox_norm": [round(float(v), 4) for v in cur.bbox_norm],
+                    "bbox_norm": [round(float(v), 4) for v in cur.bbox_norm] if cur.bbox_norm is not None else None,
                     "center_norm": [round(float(cur.center_norm[0]), 4), round(float(cur.center_norm[1]), 4)],
                     "distance_m": None if cur.distance_m is None else round(cur.distance_m, 2),
                     "bearing_deg": round(cur.bearing_deg, 1),
                     "tracking_score": round(cur.tracking_score, 3),
                     "health": cur.health,
                 })
+                if cur.entity_id is not None:
+                    info["visible"] = cur.visible
                 return info
             return dict(self._lock_info) if self._lock_info else None
 
@@ -644,24 +654,36 @@ class AutonomySkills:
     def _lock_from_locate_result(
         self,
         res: LocateTargetResult,
-        raw_bgr: np.ndarray,
+        snap: VisionSnapshot,
         description: str,
         *,
         hud_phase: str = "locked",
         init_frame_bgr: np.ndarray | None = None,
+        seed_snapshot: VisionSnapshot | None = None,
+        candidate_id: int | None = None,
         coord_grid: bool = False,
         aim_gimbal: bool = True,
-    ) -> tuple[TrackedTarget, dict[str, Any], bytes]:
-        if res.bbox_norm is None and res.point_norm is None:
-            raise ValueError("LocateTargetResult has neither bbox_norm nor point_norm")
-        lock_kwargs: dict[str, Any] = {
-            "point_norm": res.point_norm,
-            "bbox_norm": res.bbox_norm,
-            "bgr_frame": raw_bgr,
-        }
-        if init_frame_bgr is not None:
-            lock_kwargs["init_frame_bgr"] = init_frame_bgr
-        target = self.vision.lock_target(description, **lock_kwargs)
+    ) -> tuple[TrackedTarget, dict[str, Any], bytes, VisionSnapshot]:
+        if res.bbox_norm is None and res.point_norm is None and candidate_id is None:
+            raise ValueError("Provide a point, box, or candidate id")
+        coords = {"point_norm": res.point_norm, "bbox_norm": res.bbox_norm}
+        if self._uses_oracle:
+            target, snap = self.vision.lock_oracle_target(
+                description, seed_snapshot or snap, candidate_id=candidate_id, **coords
+            )
+            if target.entity_id is None:
+                with self._state_lock:
+                    self._lock_info = None
+                    self._active_description = None
+                raise _OracleTargetNotFound("No GTA object matched the target in that image.")
+        else:
+            if candidate_id is not None:
+                raise ValueError("Candidate ids are only available with Game truth (GTA)")
+            lock_kwargs: dict[str, Any] = {**coords, "bgr_frame": snap.bgr_frame}
+            if init_frame_bgr is not None:
+                lock_kwargs["init_frame_bgr"] = init_frame_bgr
+            target = self.vision.lock_target(description, **lock_kwargs)
+        raw_bgr = snap.bgr_frame
         self.vision.set_hud_state(hud_phase)
         cur_g = self._current_gimbal_angles() if aim_gimbal else None
         if cur_g is not None and target.visible:
@@ -683,10 +705,10 @@ class AutonomySkills:
         lock = {
             "lock_kind": "track",
             "track_id": target.track_id,
-            "description": description,
+            "description": target.description,
             "provider": res.provider,
             "tracker_state": target.tracker_state,
-            "bbox_norm": [round(float(v), 4) for v in target.bbox_norm],
+            "bbox_norm": [round(float(v), 4) for v in target.bbox_norm] if target.bbox_norm is not None else None,
             "point_norm": [round(float(v), 4) for v in res.point_norm] if res.point_norm else None,
             "distance_m": None if target.distance_m is None else round(target.distance_m, 2),
             "bearing_deg": round(target.bearing_deg, 1),
@@ -696,11 +718,14 @@ class AutonomySkills:
             "reason": res.reason,
             "identity_unverified": False,
         }
+        if target.entity_id is not None:
+            lock["entity_id"] = target.entity_id
+            lock["visible"] = target.visible
         with self._state_lock:
             self._lock_info = lock
-            self._active_description = description
+            self._active_description = target.description
         snap_jpeg = render_target_snapshot_jpeg(raw_bgr, target, phase=hud_phase, coord_grid=coord_grid)
-        return target, lock, snap_jpeg
+        return target, lock, snap_jpeg, snap
 
     def _seed_agent_lock(
         self,
@@ -712,27 +737,34 @@ class AutonomySkills:
         box_size: float | None = None,
         coord_space: str = "auto",
         frame_id: int | None = None,
-        init_frame_bgr: np.ndarray | None = None,
+        candidate_id: int | None = None,
         hud_phase: str = "locked",
         coord_grid: bool = True,
         aim_gimbal: bool = True,
-    ) -> tuple[TrackedTarget, dict[str, Any], bytes]:
+    ) -> tuple[TrackedTarget, dict[str, Any], bytes, VisionSnapshot]:
         desc = str(description or "target").strip() or "target"
         init_frame_bgr = None
-        if frame_id is not None and int(frame_id) != int(snap.frame_id) and hasattr(self.vision, "get_frame_by_id"):
-            found = self.vision.get_frame_by_id(int(frame_id))
-            if found is not None:
-                init_frame_bgr, _hist_depth = found
+        seed_snapshot = snap
+        if frame_id is not None and int(frame_id) != int(snap.frame_id):
+            if self._uses_oracle:
+                historical = self.vision.get_snapshot_by_id(int(frame_id))
+                if historical is None:
+                    raise _OracleTargetNotFound("That camera image is no longer available. Capture a new one.")
+                seed_snapshot = historical
+            elif hasattr(self.vision, "get_frame_by_id"):
+                found = self.vision.get_frame_by_id(int(frame_id))
+                if found is not None:
+                    init_frame_bgr, _hist_depth = found
 
-        coord_frame = init_frame_bgr if init_frame_bgr is not None else snap.bgr_frame
+        coord_frame = init_frame_bgr if init_frame_bgr is not None else seed_snapshot.bgr_frame
         norm_pt, norm_box = _normalize_agent_coords(point, bbox, coord_frame.shape, coord_space=coord_space)
-        if norm_box is None and norm_pt is not None and box_size is not None and math.isfinite(float(box_size)):
+        if not self._uses_oracle and norm_box is None and norm_pt is not None and box_size is not None and math.isfinite(float(box_size)):
             half = max(0.04, min(0.80, float(box_size))) * 0.5
             x1 = max(0.0, min(0.96, norm_pt[0] - half))
             y1 = max(0.0, min(0.96, norm_pt[1] - half))
             norm_box = (x1, y1, max(x1 + 0.03, min(1.0, norm_pt[0] + half)), max(y1 + 0.03, min(1.0, norm_pt[1] + half)))
 
-        if norm_pt is None and norm_box is not None:
+        if not self._uses_oracle and norm_pt is None and norm_box is not None:
             norm_pt = (0.5 * (norm_box[0] + norm_box[2]), 0.5 * (norm_box[1] + norm_box[3]))
 
         res = LocateTargetResult(
@@ -740,16 +772,18 @@ class AutonomySkills:
             bbox_norm=norm_box,
             point_norm=norm_pt,
             confidence=1.0,
-            reason=f"Agent coordinate lock for {desc}",
-            provider="agent",
-            used_point_fallback=(norm_box is None),
+            reason=f"Game truth match for {desc}" if self._uses_oracle else f"Agent coordinate lock for {desc}",
+            provider="oracle" if self._uses_oracle else "agent",
+            used_point_fallback=(norm_box is None and candidate_id is None),
         )
         return self._lock_from_locate_result(
             res,
-            snap.bgr_frame,
+            snap,
             desc,
             hud_phase=hud_phase,
             init_frame_bgr=init_frame_bgr,
+            seed_snapshot=seed_snapshot,
+            candidate_id=candidate_id,
             coord_grid=coord_grid and self._use_agent_coord_grid(),
             aim_gimbal=aim_gimbal,
         )
@@ -763,23 +797,25 @@ class AutonomySkills:
         coord_space: str = "auto",
         frame_id: int | None = None,
         environment: Literal["indoor", "outdoor"] | None = None,
+        candidate_id: int | None = None,
     ) -> dict[str, Any]:
-        """Directly seed DAM4SAM (SAM 2.1) + Depth Anything V2 from agent-supplied `[x, y]` or `[x1, y1, x2, y2]`."""
+        """Hold a target lock using a point, box, or GTA candidate id."""
         cancel = self._begin_skill("lock_target", environment)
         locked_ok = False
         try:
-            if point is None and bbox is None:
+            if point is None and bbox is None and candidate_id is None:
                 return _result(
                     "error",
-                    "Provide `point=[x, y]` or `bbox=[x1, y1, x2, y2]` in normalized [0.0..1.0] coordinates.",
+                    "Provide `point=[x, y]`, `bbox=[x1, y1, x2, y2]`, or a GTA `candidate_id`.",
                 )
             snap = self._wait_snapshot(cancel, timeout_s=1.2)
             if snap is None:
                 return _result("error", "No camera frames available from VisionEngine.")
-            h, w = snap.bgr_frame.shape[:2]
+            if candidate_id is not None and not self._uses_oracle:
+                return _result("error", "Candidate ids are only available with Game truth (GTA).")
             desc = str(description or "target").strip() or "target"
             try:
-                target, lock, confirm_jpeg = self._seed_agent_lock(
+                target, lock, confirm_jpeg, snap = self._seed_agent_lock(
                     snap,
                     point=point,
                     bbox=bbox,
@@ -787,30 +823,37 @@ class AutonomySkills:
                     box_size=box_size,
                     coord_space=coord_space,
                     frame_id=frame_id,
+                    candidate_id=candidate_id,
                     hud_phase="locked",
                     coord_grid=True,
                 )
+            except _OracleTargetNotFound as exc:
+                return _result("not_found", str(exc))
             except ValueError as exc:
                 return _result("error", str(exc))
 
             locked_ok = True
+            desc = target.description
+            h, w = snap.bgr_frame.shape[:2]
             self._emit(
                 "target_locked",
                 f"Agent locked #{target.track_id} ({desc})",
                 lock,
             )
-            dist_txt = f"{target.distance_m:.2f}m" if target.distance_m is not None else "unknown depth"
+            dist_txt = f"{target.distance_m:.2f}m" if target.distance_m is not None else "unknown distance"
             telem = self.controller.flight.telemetry()
             pose = getattr(telem, "pose", None)
             up_m = float(getattr(pose, "up_m", 0.0)) if pose is not None else 0.0
             airborne = bool(getattr(telem, "armed", False) or (pose is not None and up_m >= 0.35))
-            msg = (
-                f"Locked `{desc}` (#{target.track_id}) at {dist_txt}, bearing {target.bearing_deg:+.1f} deg. "
-                + (
-                    "Call `approach_target()`, `follow_target()`, or `orbit_target()`."
-                    if airborne
-                    else "Vehicle is still disarmed on the ground; call `take_off()` and `wait_for_task()` before calling `approach_target()`."
-                )
+            msg = f"Locked `{desc}` (#{target.track_id})"
+            if self._uses_oracle and not target.visible:
+                msg += "; it is now out of view."
+            else:
+                msg += f" at {dist_txt}, bearing {target.bearing_deg:+.1f} deg."
+            msg += (
+                " Call `approach_target()`, `follow_target()`, or `orbit_target()`."
+                if airborne
+                else " Vehicle is still disarmed on the ground; call `take_off()` and `wait_for_task()` before calling `approach_target()`."
             )
             return _result(
                 "success",
@@ -837,7 +880,7 @@ class AutonomySkills:
         scan_360: bool = True,
         environment: Literal["indoor", "outdoor"] | None = None,
     ) -> dict[str, Any]:
-        """Locate `description` via Visual Spotter on raw frames and lock DAM4SAM (SAM 2.1)."""
+        """Find a description with the Visual Spotter and lock the matching target."""
         cancel = self._begin_skill("locate_and_lock", environment)
         calls = 0
         locked_ok = False
@@ -865,6 +908,7 @@ class AutonomySkills:
                         "image_size": [w, h],
                         "frame_id": snap.frame_id,
                         "coord_guide": COORD_GUIDE_TEXT,
+                        **({"candidates": snap.candidate_dicts(), "game_frame": snap.game_frame} if self._uses_oracle else {}),
                     },
                 )
 
@@ -940,24 +984,28 @@ class AutonomySkills:
                             error_kind=res.error_kind,
                         )
 
-                    if res.found and res.bbox_norm is not None:
+                    if res.found and (res.bbox_norm is not None or (self._uses_oracle and res.point_norm is not None)):
                         self.controller.stop_and_hover()
-                        target, lock, confirm_jpeg = self._lock_from_locate_result(
-                            res, snap.bgr_frame, description, hud_phase="locked"
-                        )
-                        locked_ok = True
-                        self._emit(
-                            "target_locked",
-                            f"Locked #{target.track_id} ({description}): {res.reason}",
-                            lock,
-                        )
-                        return _result(
-                            "success",
-                            f"Locked `{description}` (#{target.track_id}). {res.reason}",
-                            lock=lock,
-                            snapshot_jpeg=confirm_jpeg,
-                            cloud_calls=calls,
-                        )
+                        try:
+                            target, lock, confirm_jpeg, _ = self._lock_from_locate_result(
+                                res, snap, description, hud_phase="locked"
+                            )
+                        except _OracleTargetNotFound:
+                            pass  # The visual guess did not match a visible GTA object in this sector.
+                        else:
+                            locked_ok = True
+                            self._emit(
+                                "target_locked",
+                                f"Locked #{target.track_id} ({description}): {res.reason}",
+                                lock,
+                            )
+                            return _result(
+                                "success",
+                                f"Locked `{description}` (#{target.track_id}). {res.reason}",
+                                lock=lock,
+                                snapshot_jpeg=confirm_jpeg,
+                                cloud_calls=calls,
+                            )
 
                 if step + 1 < sector_steps:
                     self.vision.set_hud_state("scanning", f"rotating {(step + 1) * int(step_yaw_deg)} deg")
@@ -1126,7 +1174,7 @@ class AutonomySkills:
                 self.vision.set_hud_state("idle")
                 return _result(
                     "target_lost",
-                    "No active DAM4SAM lock; run locate_and_lock or lock_target first.",
+                    "No active target lock; run locate_and_lock or lock_target first.",
                     snapshot_jpeg=_raw_jpeg(snap.bgr_frame),
                     cloud_calls=calls,
                 )
@@ -1135,9 +1183,7 @@ class AutonomySkills:
                 interval_s = self._verify_interval_s
                 cooldown_s = self._reanchor_cooldown_s
 
-            # 1. DAM4SAM out-of-view gate: hold hover + freeze gimbal and let SAM 2.1 memory
-            # re-acquire automatically if the target returns anywhere in frame (0 VLM calls).
-            # Escalate only after _out_of_view_timeout_s.
+            # Hold hover and let the tracker reacquire without a spotter call.
             is_oov = (
                 getattr(target, "tracker_state", "tracking") == "out_of_view"
                 or not getattr(target, "visible", True)
@@ -1167,14 +1213,11 @@ class AutonomySkills:
                     last_vision_frame_id = None
                     self._hold_gimbal_current()
                     self.vision.set_hud_state("out_of_view", "Waiting")
+                    score_logit = getattr(target, "object_score_logit", None)
                     self._emit(
                         "target_out_of_view",
-                        f"DAM4SAM target `{target.description}` out of view; holding while waiting",
-                        {
-                            "object_score_logit": round(
-                                float(getattr(target, "object_score_logit", 0.0)), 3
-                            )
-                        },
+                        f"Target `{target.description}` out of view; holding while waiting",
+                        {"object_score_logit": round(float(score_logit), 3)} if score_logit is not None else {},
                     )
                 self.controller.set_command(
                     0.0,
@@ -1187,7 +1230,7 @@ class AutonomySkills:
                 desc_lbl = description or target.description
                 elapsed_oov = max(0.0, now - oov_since)
                 if elapsed_oov >= self._out_of_view_timeout_s:
-                    if desc_lbl and self.grounding.is_available() and not reanchor_tried:
+                    if not self._uses_oracle and desc_lbl and self.grounding.is_available() and not reanchor_tried:
                         reanchor_tried = True
                         re_res = self.grounding.locate_target(_raw_jpeg(snap.bgr_frame), desc_lbl)
                         last_cloud_call_ts = time.monotonic()
@@ -1212,8 +1255,8 @@ class AutonomySkills:
                         if re_res.found and (
                             re_res.bbox_norm is not None or re_res.point_norm is not None
                         ):
-                            target, _, _ = self._lock_from_locate_result(
-                                re_res, snap.bgr_frame, desc_lbl, hud_phase=active_phase
+                            target, _, _, _ = self._lock_from_locate_result(
+                                re_res, snap, desc_lbl, hud_phase=active_phase
                             )
                             oov_since = None
                             reanchor_tried = False
@@ -1227,16 +1270,17 @@ class AutonomySkills:
                             continue
 
                     self.controller.stop_and_hover()
-                    self.vision.clear_lock()
+                    if not self._uses_oracle:
+                        self.vision.clear_lock()
                     self.vision.set_hud_state("idle")
                     h_f, w_f = snap.bgr_frame.shape[:2]
                     self._emit(
                         "target_lost",
-                        f"DAM4SAM target `{desc_lbl}` remained out of view",
+                        f"Target `{desc_lbl}` remained out of view",
                         {},
                     )
                     lost_msg = (
-                        f"DAM4SAM target `{desc_lbl}` remained out of view for "
+                        f"Target `{desc_lbl}` remained out of view for "
                         f"{self._out_of_view_timeout_s:g} s. The vehicle is holding."
                     )
                     lost_extra: dict[str, Any] = {
@@ -1267,13 +1311,15 @@ class AutonomySkills:
                 self.vision.set_hud_state(active_phase)
                 self._emit(
                     "target_reacquired",
-                    f"DAM4SAM re-acquired `{target.description}` (#{target.track_id})",
+                    f"Target `{target.description}` is back in view (#{target.track_id})",
                     self.lock_info(),
                 )
 
             # 2. Periodic accuracy verify during active motion
             if (
-                interval_s > 0.0
+                not self._uses_oracle
+                and interval_s > 0.0
+                and target.bbox_xyxy is not None
                 and (now - last_verify_ts) >= interval_s
                 and (now - last_cloud_call_ts) >= cooldown_s
                 and description
@@ -1309,8 +1355,8 @@ class AutonomySkills:
                     if not re_res.cached:
                         calls += 1
                     if re_res.found and (re_res.bbox_norm is not None or re_res.point_norm is not None):
-                        target, _, _ = self._lock_from_locate_result(
-                            re_res, snap.bgr_frame, description, hud_phase=active_phase
+                        target, _, _, _ = self._lock_from_locate_result(
+                            re_res, snap, description, hud_phase=active_phase
                         )
                         stall_window_start = None
                         self.controller.begin_streaming(require_perception=True)
@@ -1543,18 +1589,21 @@ class AutonomySkills:
                         self.vision.calibrate_depth_from_motion(d_along, d_raw)
                         parallax_anchor = (n_now, e_now, float(est_world_yaw), float(raw_mono))
 
-            rf_target = (
-                resolve_forward_rangefinder_m(
-                    telem, direct_only=(abs(total_bearing_deg) <= 18.0), now=now
-                )
-                if abs(total_bearing_deg) <= 28.0
-                else None
-            )
-            mono_dist = target.distance_m
-            if rf_target is not None:
-                raw_dist = rf_target if mono_dist is None else min(mono_dist, rf_target)
+            target_dist_m = target.distance_m
+            if self._uses_oracle:
+                raw_dist = target_dist_m
             else:
-                raw_dist = mono_dist if mono_dist is not None else snap.advisory_obstacle_m
+                rf_target = (
+                    resolve_forward_rangefinder_m(
+                        telem, direct_only=(abs(total_bearing_deg) <= 18.0), now=now
+                    )
+                    if abs(total_bearing_deg) <= 28.0
+                    else None
+                )
+                if rf_target is not None:
+                    raw_dist = rf_target if target_dist_m is None else min(target_dist_m, rf_target)
+                else:
+                    raw_dist = target_dist_m if target_dist_m is not None else snap.advisory_obstacle_m
             if raw_dist is not None:
                 dist_f = float(raw_dist) if dist_f is None else (0.45 * float(raw_dist) + 0.55 * dist_f)
             dist_m = dist_f
@@ -1843,34 +1892,46 @@ class AutonomySkills:
         bbox: Sequence[float] | None = None,
         coord_space: str = "auto",
         frame_id: int | None = None,
+        candidate_id: int | None = None,
     ) -> tuple[int, dict[str, Any] | None]:
-        """Reuse healthy active DAM4SAM lock, seed from agent coords, or locate_target on raw frame."""
+        """Reuse a target lock, use an explicit selection, or ask the spotter."""
         norm_desc = (description or "").strip()
         use_grid = self._use_agent_coord_grid()
-        if point is not None or bbox is not None:
+        if point is not None or bbox is not None or candidate_id is not None:
+            if candidate_id is not None and not self._uses_oracle:
+                return 0, _result("error", "Candidate ids are only available with Game truth (GTA).")
             snap = self._wait_snapshot(cancel, timeout_s=1.2)
             if snap is None:
                 return 0, _result("error", "No camera frames available from VisionEngine.")
             desc = norm_desc or "target"
             try:
-                target, lock, _ = self._seed_agent_lock(
+                target, lock, _, _ = self._seed_agent_lock(
                     snap,
                     point=point,
                     bbox=bbox,
                     description=desc,
                     coord_space=coord_space,
                     frame_id=frame_id,
+                    candidate_id=candidate_id,
                     hud_phase="locked",
                     coord_grid=True,
                     aim_gimbal=False,
                 )
+            except _OracleTargetNotFound as exc:
+                return 0, _result("not_found", str(exc))
             except ValueError as exc:
                 return 0, _result("error", str(exc))
-            self._emit("target_locked", f"Agent locked #{target.track_id} ({desc})", lock)
+            self._emit("target_locked", f"Agent locked #{target.track_id} ({target.description})", lock)
             return 0, None
 
         cur = self.vision.locked_target()
+        if self._uses_oracle and track_id is not None:
+            if cur is not None and int(track_id) == cur.track_id:
+                return 0, None
+            return 0, _result("not_found", "That target is not locked. Use its candidate id to lock it.")
         if cur is not None:
+            if self._uses_oracle and (not norm_desc or cur.description.strip().lower() == norm_desc.lower()):
+                return 0, None
             if track_id is not None and int(track_id) == cur.track_id and cur.health == "healthy":
                 return 0, None
             if norm_desc and cur.description.strip().lower() == norm_desc.lower() and cur.health == "healthy":
@@ -1934,12 +1995,16 @@ class AutonomySkills:
                 cloud_calls=calls,
                 error_kind=res.error_kind,
             )
-        if res.found and res.bbox_norm is not None:
-            target, lock, _ = self._lock_from_locate_result(
-                res, snap.bgr_frame, norm_desc, hud_phase="locked", aim_gimbal=False
-            )
-            self._emit("target_locked", f"Locked #{target.track_id} ({norm_desc})", lock)
-            return calls, None
+        if res.found and (res.bbox_norm is not None or (self._uses_oracle and res.point_norm is not None)):
+            try:
+                target, lock, _, _ = self._lock_from_locate_result(
+                    res, snap, norm_desc, hud_phase="locked", aim_gimbal=False
+                )
+            except _OracleTargetNotFound:
+                pass
+            else:
+                self._emit("target_locked", f"Locked #{target.track_id} ({norm_desc})", lock)
+                return calls, None
 
         self.vision.set_hud_state("idle")
         return calls, _result(
@@ -2013,6 +2078,8 @@ class AutonomySkills:
         point: Sequence[float] | None = None,
         bbox: Sequence[float] | None = None,
         coord_space: str = "auto",
+        candidate_id: int | None = None,
+        frame_id: int | None = None,
     ) -> dict[str, Any]:
         cancel = self._begin_skill("follow_target", environment)
         calls = 0
@@ -2028,6 +2095,8 @@ class AutonomySkills:
                 point=point,
                 bbox=bbox,
                 coord_space=coord_space,
+                candidate_id=candidate_id,
+                frame_id=frame_id,
             )
             calls += c
             if err_res is not None:
@@ -2147,7 +2216,7 @@ class AutonomySkills:
         ignore_track_ids: Sequence[int] | None = None,
         environment: Literal["indoor", "outdoor"] | None = None,
     ) -> dict[str, Any]:
-        """Return current DAM4SAM target (if locked) + forward Depth Anything V2 clearance."""
+        """Return the current image, visible candidates, and any measured clearance."""
         cancel = self._begin_skill("scan_candidates", environment)
         try:
             snap = self._wait_snapshot(cancel, timeout_s=1.2)
@@ -2155,20 +2224,20 @@ class AutonomySkills:
                 return _result("error", "No camera frames available from VisionEngine.")
             target = snap.locked_target
             clr = None if snap.clearance_m is None else round(snap.clearance_m, 2)
-            cands = [target.to_candidate_dict()] if target is not None else []
             h_f, w_f = snap.bgr_frame.shape[:2]
             use_grid = self._use_agent_coord_grid()
             extra_cands: dict[str, Any] = {
-                "candidates": cands,
+                "candidates": snap.candidate_dicts(),
                 "clearance_m": clr,
                 "image_size": [w_f, h_f],
                 "frame_id": snap.frame_id,
+                **({"game_frame": snap.game_frame} if snap.oracle_candidates is not None else {}),
             }
             if use_grid:
                 extra_cands["coord_guide"] = COORD_GUIDE_TEXT
             return _result(
                 "success",
-                f"Snapshot captured (clearance: {clr}m).",
+                "Snapshot captured." if clr is None else f"Snapshot captured (clearance: {clr}m).",
                 snapshot_jpeg=render_target_snapshot_jpeg(
                     snap.bgr_frame,
                     target,

@@ -524,12 +524,14 @@ class StudioSettingsStore:
         )
         return cs, resolved["api_key"], resolved
 
-    def public_view(self) -> dict[str, Any]:
+    def public_view(self, *, board_autonomy: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Return settings + masked secret hints (never raw keys) for HTTP responses."""
         from horus.autonomy.key_manager import get_gemini_key_status, get_moondream_key_status
         from horus.autonomy.models import check_autonomy_readiness
 
         settings = self.load_settings()
+        oracle = board_autonomy is not None and board_autonomy.get("tracker") == "oracle"
+        board_readiness = board_autonomy.get("readiness") if oracle and board_autonomy is not None else None
         secrets = self.load_secrets()
         resolved = self.resolve_ai_config()
         configured_flags = {}
@@ -555,6 +557,7 @@ class StudioSettingsStore:
                 "environment_mode": settings.environment_mode,
                 "grounding_provider": settings.autonomy_grounding_provider,
                 "sam2_size": settings.autonomy_sam2_size,
+                "tracker": "oracle" if oracle else f"DAM4SAM ({settings.autonomy_sam2_size})",
                 "moondream_key": get_moondream_key_status(self),
                 "gemini_key": get_gemini_key_status(self),
                 "local_vlm": {
@@ -566,12 +569,13 @@ class StudioSettingsStore:
                     "api_key_configured": configured_flags.get("AUTONOMY_LOCAL_API_KEY", False) or configured_flags.get("ROBOTICS_LOCAL_API_KEY", False),
                     "api_key_hint": hints.get("AUTONOMY_LOCAL_API_KEY") or hints.get("ROBOTICS_LOCAL_API_KEY"),
                 },
-                "readiness": check_autonomy_readiness(
+                "readiness": board_readiness or check_autonomy_readiness(
                     sam2_size=settings.autonomy_sam2_size,
                     grounding_provider=settings.autonomy_grounding_provider,
                     local_mode=settings.autonomy_local_mode,
                     local_model_dir=settings.autonomy_local_model_dir,
                     local_base_url=settings.autonomy_local_base_url,
+                    oracle=oracle,
                 ),
                 "limits": {
                     "max_calls_per_skill": settings.autonomy_max_calls_per_skill,

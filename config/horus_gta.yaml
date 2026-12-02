@@ -34,6 +34,11 @@ executor:
 perception:
   # Frames from horus_capture.asi (gta/capture/README.md) in the game on the same host.
   source: gta://127.0.0.1:5610
+  # Game truth instead of YOLO: HorusGta.dll's oracle (gta/horus_mod/README.md "Oracle") sends,
+  # for every drone-camera frame, each person, vehicle, animal and object in it that a ray from
+  # reaches the camera, on udp 5616 (HorusGta.ini [oracle] target). Autonomous Vision Mode tracks
+  # from the same detections instead of SAM 2.
+  detector_model: oracle
   # horus_capture serves at most 15 frames/s (its max_hz); read all of them instead of the 5/s
   # default. GTA renders 1280x720 for the camera (gta/horus_mod/README.md "Drone camera size").
   max_fps: 15.0
