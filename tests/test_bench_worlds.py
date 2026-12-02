@@ -296,6 +296,20 @@ def test_gta_launch_failure_is_a_crash_that_stops_the_half_started_game(monkeypa
     assert GtaWorld({"spot": "legion_square", "ambient": "controlled"}).health(Path("unused")) is None
 
 
+def test_gta_remove_stops_sitl_before_waiting_for_the_mod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The mod keeps the bench origin while SITL frames arrive, so it only reports "stopped" once
+    # SITL is down: removing first and stopping later timed out every live teardown (#38).
+    calls: list[str] = []
+    monkeypatch.setattr(gta_mod, "_game_running", lambda: True)
+    monkeypatch.setattr(gta_mod, "run_command", lambda *args, **_: calls.append(" ".join(args)))
+    monkeypatch.setattr(GtaWorld, "_wait_progress", lambda self, states: calls.append(f"wait {sorted(states)}"))
+    world = GtaWorld({"spot": "legion_square", "ambient": "controlled"}, scripts_dir=tmp_path)
+    world._trial_id, world._started = "trial", True
+    world.remove()
+    world.stop()  # The runner's later stop step must not stop the sim twice.
+    assert calls == ["sim/run.sh stop", "wait ['stopped']"]
+
+
 def test_scorer_identical_results_for_gazebo_and_gta_with_same_truth(tmp_path: Path) -> None:
     base_wall = datetime(2026, 11, 22, 12, 0, 0, tzinfo=timezone.utc)
     iso = lambda s: (base_wall + timedelta(seconds=s)).isoformat()

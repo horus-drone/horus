@@ -19,7 +19,7 @@ import yaml
 
 from horus.bench.catalog import load_catalog, load_spots
 from horus.bench.spec import Instance
-from horus.bench.worlds.base import ROOT, container_path, run_command, start_sim
+from horus.bench.worlds.base import ROOT, container_path, run_command, start_sim, wait_vehicle_ready
 
 STEAM = Path.home() / '.steam/steam/steamapps'
 PROTON_SCRIPTS = STEAM / 'common/Grand Theft Auto V Enhanced/scripts'
@@ -115,6 +115,7 @@ class GtaWorld:
 
     def stop(self) -> None:
         if self._started:
+            self._started = False
             run_command('sim/run.sh', 'stop', timeout=90)
 
     def base_config(self) -> dict:
@@ -132,6 +133,7 @@ class GtaWorld:
 
         self._board = f"horus-board-{Path(sut_tree).name}" if sut_tree else None
         boot_container_board(trial, tokens, sut_tree)
+        wait_vehicle_ready(tokens['main'], 'GTA SITL')
 
     def stop_board(self) -> None:
         if self._board is not None:
@@ -219,6 +221,8 @@ class GtaWorld:
             if _game_running():
                 _game('stop')  # A hung game must be restarted as well as an already-exited game.
         elif _game_running():
+            # The mod keeps the bench origin while SITL frames arrive, so SITL must stop first.
+            self.stop()
             self._wait_progress({'stopped'})
 
     def _camera(self, config: dict) -> dict:

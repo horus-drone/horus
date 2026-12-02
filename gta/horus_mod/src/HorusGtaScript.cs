@@ -24,6 +24,8 @@ namespace HorusGta
         const string CameraName = "DEFAULT_SCRIPTED_CAMERA";
         // GET_GROUND_Z_FOR_3D_COORD returns the first surface below this height.
         const float GroundProbeTopZ = 1000f;
+        // GET_APPROX_HEIGHT_FOR_POINT(x, y): top of the coarse heightmap cell; not named by SHVDN's Hash.
+        const Hash ApproxHeightForPoint = (Hash)0x29C24BFBED8AB8FBUL;
         const double ProgressLogIntervalS = 5.0;
 
         readonly ModConfig cfg;
@@ -932,7 +934,10 @@ namespace HorusGta
             if (!bench.AreaPrepared)
             {
                 float x = (float)home.X, y = (float)home.Y;
-                FocusBench(x, y, (float)(originZ ?? 0));
+                // Collision streams around the focus in 3D: focused at z=0 the probe never found the
+                // ground on hills (the observatory at 350 m timed out for 200 s). GET_APPROX_HEIGHT_FOR_POINT
+                // reads the game's static coarse heightmap, so it works before anything is loaded.
+                FocusBench(x, y, originZ.HasValue ? (float)originZ.Value : Function.Call<float>(ApproxHeightForPoint, x, y));
                 if (!originZ.HasValue)
                 {
                     if (!BenchGround(x, y, out float ground))

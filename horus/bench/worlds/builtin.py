@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from horus.bench.spec import Instance
-from horus.bench.worlds.base import ROOT, write_world_meta
+from horus.bench.worlds.base import ROOT, wait_vehicle_ready, write_world_meta
 from horus.bootstrap import (
     assets_ready,
     check_assets,
@@ -27,7 +27,6 @@ from horus.bootstrap import (
     resolve_model_paths,
     resolve_sitl_binary,
 )
-from horus.mcp_client import DEFAULT_MCP_URL, call_json, open_session
 from horus.studio.settings import StudioSettings
 from horus.world.scenes import SCENE_NAMES
 from horus.world.sitl import SitlProcess
@@ -221,38 +220,7 @@ class BuiltinWorld:
                              cwd=cwd, env=env, log_path=trial / "board.log")
         self._board.start()
         self._wait_port(self._board, "Drone board", BOARD_PORT, 180.0)
-        self._wait_vehicle_ready(tokens["main"])
-
-    def _wait_vehicle_ready(self, token: str) -> None:
-        """Wait for SITL's EKF position estimate before the mission clock starts.
-
-        A locally booted board is ready in seconds, while ArduPilot still needs its simulated GPS
-        lock. Waiting here keeps the trial budget focused on the mission instead of a failed arm.
-        """
-        import asyncio
-
-        async def wait() -> None:
-            deadline = time.monotonic() + 150.0
-            while time.monotonic() < deadline:
-                try:
-                    async with open_session(DEFAULT_MCP_URL, token) as session:
-                        state = await call_json(session, "get_state", {"passive": True})
-                except Exception:
-                    await asyncio.sleep(1.0)
-                    continue
-                vehicle = state.get("vehicle") if isinstance(state, dict) else None
-                text_items = (vehicle or {}).get("untrusted_statustext") or (vehicle or {}).get("statustext") or []
-                texts = " ".join(str(item) for item in text_items)
-                if (isinstance(vehicle, dict) and vehicle.get("pose") is not None
-                        and "EKF3 IMU0 is using GPS" in texts
-                        and "Need Position Estimate" not in texts):
-                    return
-                await asyncio.sleep(1.0)
-            tail = self._board.tail() if self._board is not None else ""
-            raise TimeoutError("built-in SITL never reached a position estimate"
-                               + (f":\n{tail}" if tail else ""))
-
-        asyncio.run(wait())
+        wait_vehicle_ready(tokens["main"], "built-in SITL", lambda: self._board.tail() if self._board is not None else "")
 
     def stop_board(self) -> None:
         if self._board is not None:
