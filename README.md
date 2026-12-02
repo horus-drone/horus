@@ -218,7 +218,7 @@ horus/
 ├── tests/                  # Pytest suite (world physics, Studio API, safety executor, MCP, CLI)
 ├── docs/                   # Course & PAF project deliverables (separate from Starlight site)
 ├── .github/workflows/      # CI (`ci.yml`), docs deploy (`docs.yml`), asset releases (`release-assets.yml`)
-├── pyproject.toml          # Package metadata, dependencies & optional extras (`[board]`, `[autonomy]`, etc.)
+├── pyproject.toml          # Package metadata, dependencies & optional extras (`[board]`, `[test]`, etc.)
 └── PLAN.md                 # Phased roadmap & block tracking
 ```
 

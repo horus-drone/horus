@@ -25,6 +25,11 @@ dependencies = [
   "huggingface_hub>=0.25.0",
   "rich>=13.7,<15",
   "python-dotenv>=1.0,<2",
+  "torch>=2.4",
+  "transformers>=4.56.0",
+  "google-genai>=1.0",
+  "pydantic>=2.0,<3",
+  "Pillow>=10.0",
 ]
 
 [project.optional-dependencies]
@@ -64,15 +69,8 @@ grounder = [
 ]
 commander-anthropic = ["anthropic>=0.34,<1"]
 commander-openai = ["openai>=1.30,<3"]
-autonomy = [
-  "google-genai>=1.0",
-  "python-dotenv>=1.0,<2",
-  "transformers>=4.56.0",
-  "accelerate>=1.0.0",
-  "huggingface_hub>=0.25.0",
-  "numpy>=1.24,<3",
-  "pydantic>=2.0,<3",
-]
+# Included in default dependencies; kept as an empty alias for backwards compatibility.
+autonomy = []
 test = [
   "pytest>=8,<9",
   "horus-drone[commander]",
