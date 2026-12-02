@@ -184,7 +184,16 @@ jobs:
           if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
             release_exists=true
             if [ "$SCOPE" != "all" ]; then
-              gh release download "$TAG" -R "$GH_REPO" -p SHA256SUMS.txt -O /tmp/existing-sums.txt || true
+              # A partial scope keeps the other assets' lines; without them the merged file would
+              # drop them, and HORUS would download those assets unverified. Stop instead.
+              if ! gh release download "$TAG" -R "$GH_REPO" -p SHA256SUMS.txt -O /tmp/existing-sums.txt; then
+                echo "::error::could not download SHA256SUMS.txt from $TAG; nothing was published"
+                exit 1
+              fi
+              if ! grep -Eq '^[0-9a-fA-F]{64}[[:space:]]' /tmp/existing-sums.txt; then
+                echo "::error::SHA256SUMS.txt in $TAG has no hash lines; nothing was published"
+                exit 1
+              fi
             fi
           fi
           python3 - <<'PY'
