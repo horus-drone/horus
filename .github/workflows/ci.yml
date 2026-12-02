@@ -71,6 +71,7 @@ jobs:
             tests/test_commander_server.py `
             tests/test_executor.py `
             tests/test_flight_link.py `
+            tests/test_gimbal_link.py `
             tests/test_mcp_startup.py
 
       - name: Headless Built-in 3D world + camera + CLI doctor smoke (Linux)

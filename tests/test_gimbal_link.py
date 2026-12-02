@@ -322,12 +322,18 @@ def _wait_for(condition: Callable[[], Any], timeout_s: float = 5.0) -> Any:
     raise AssertionError("condition not met in time")
 
 
-def test_gimbal_and_simulated_device_agree_over_udp() -> None:
+@pytest.mark.parametrize("device_first", [False, True], ids=["gimbal-first", "device-first"])
+def test_gimbal_and_simulated_device_agree_over_udp(device_first: bool) -> None:
+    # device-first is the Built-in 3D order: the Test world starts before the Drone board.
     port = _free_udp_port()
     gimbal = MavlinkGimbal(GimbalSettings(connection=f"udpin:127.0.0.1:{port}"), _vehicle)
     device = GimbalDeviceEndpoint(f"udpout:127.0.0.1:{port}")
-    gimbal.connect()
-    device.start()
+    if device_first:
+        device.start()
+        gimbal.connect()
+    else:
+        gimbal.connect()
+        device.start()
     try:
         # The device announces itself first; HORUS can only answer an address it has heard from.
         _wait_for(lambda: gimbal.device_heartbeat_age_s() is not None)
