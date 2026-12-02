@@ -69,6 +69,8 @@ class OracleTracker:
             return ()
         candidates = []
         for obj in frame.objects:
+            if not obj.seen:
+                continue   # blocked from the camera: not a candidate
             x1, y1, x2, y2 = obj.bbox
             if not all(math.isfinite(v) for v in (x1, y1, x2, y2)):
                 continue
@@ -86,6 +88,8 @@ class OracleTracker:
 
     def reset(self) -> None:
         self.entity_id = None
+        if hasattr(self._feed, "set_tracked"):
+            self._feed.set_tracked(())
 
     def init_track(
         self,
@@ -114,6 +118,8 @@ class OracleTracker:
         else:
             match = None
         self.entity_id = match.entity_id if match else None
+        if hasattr(self._feed, "set_tracked"):
+            self._feed.set_tracked(() if self.entity_id is None else (self.entity_id,))
         return OracleStep(match.entity_id, match.bbox_xyxy, match.distance_m) if match else OracleStep(None)
 
     def track_frame(self, candidates: tuple[OracleCandidate, ...]) -> OracleStep:

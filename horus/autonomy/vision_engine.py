@@ -891,6 +891,26 @@ def render_hud_frame(
     return canvas
 
 
+def draw_oracle_marks(canvas: np.ndarray, marks: Sequence[Any], *, skip_entity: int | None = None) -> None:
+    """Thin GTA game-truth boxes in their state colour (seen, unseen, cached, lost), labelled
+    with class and state; ``skip_entity`` (the locked target, which the HUD draws) is left out."""
+    from horus.perception.oracle import STATE_BGR
+
+    h, w = canvas.shape[:2]
+    for mark in marks:
+        if mark.bbox is None or mark.entity_id == skip_entity:
+            continue
+        x1, y1, x2, y2 = (int(round(v)) for v in mark.bbox)
+        x1, x2 = max(0, min(w - 1, x1)), max(0, min(w - 1, x2))
+        y1, y2 = max(0, min(h - 1, y1)), max(0, min(h - 1, y2))
+        color = STATE_BGR[mark.state]
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+        cv2.putText(
+            canvas, f"{mark.class_name} {mark.state}", (x1 + 2, max(10, y1 - 3)),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.38, color, 1, cv2.LINE_AA,
+        )
+
+
 def render_hud_jpeg(
     bgr_frame: np.ndarray,
     target_or_objects: TrackedTarget | Sequence[TrackedTarget] | None = None,
@@ -1136,6 +1156,7 @@ class VisionEngine:
         self._hfov_deg = float(hfov_deg)
         self._device = device or "cuda:0"
         self.uses_oracle = oracle_feed is not None
+        self._oracle_feed = oracle_feed
         self._tracker_factory = tracker_factory
         if oracle_feed is not None and tracker_factory is None:
             self._tracker_factory = lambda: OracleTracker(oracle_feed)
@@ -2119,8 +2140,18 @@ class VisionEngine:
             ema = self._ema_bbox if snap is self._latest_snapshot else None
             anim = snap.locked_target.lock_anim_frame if snap.locked_target is not None else 1
             target = snap.locked_target
+        bgr = snap.bgr_frame
+        if self._oracle_feed is not None and snap.game_frame is not None and hasattr(self._oracle_feed, "marks"):
+            h, w = bgr.shape[:2]
+            locked = getattr(target, "entity_id", None)
+            # The HUD draws a visible lock itself; a blocked one keeps its (lost) state box.
+            skip = locked if target is not None and target.visible else None
+            marks = self._oracle_feed.marks(snap.game_frame, int(w), int(h), () if locked is None else (locked,))
+            if marks:
+                bgr = bgr.copy()
+                draw_oracle_marks(bgr, marks, skip_entity=skip)
         return render_hud_jpeg(
-            snap.bgr_frame,
+            bgr,
             target,
             phase=eff_phase,
             note=eff_note,

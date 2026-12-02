@@ -100,14 +100,16 @@ class BearerTokenASGI:
             return
         if (
             self._settings_handler is not None
-            and scope.get("path") in {"/horus/settings", "/horus/autonomy"}
+            and scope.get("path") in {"/horus/settings", "/horus/autonomy", "/horus/oracle"}
             and scope.get("method", "GET").upper() in {"GET", "POST"}
         ):
             if role != MAIN_ROLE:
                 await self._send_json(send, 403, {"error": "forbidden"})
                 return
+            is_oracle = scope.get("path") == "/horus/oracle"
             if scope.get("method", "GET").upper() == "GET":
-                await self._send_json(send, 200, self._settings_handler({"_action": "status"}))
+                action = "oracle_status" if is_oracle else "status"
+                await self._send_json(send, 200, self._settings_handler({"_action": action}))
                 return
             chunks: list[bytes] = []
             total = 0
@@ -128,6 +130,8 @@ class BearerTokenASGI:
                 payload = json.loads(b"".join(chunks).decode("utf-8"))
                 if not isinstance(payload, Mapping):
                     raise ValueError("settings payload must be a JSON object")
+                if is_oracle:
+                    payload = {"_action": "oracle_set", **payload}
                 result = self._settings_handler(payload)
             except ValueError as exc:
                 await self._send_json(send, 400, {"error": str(exc)})
@@ -207,6 +211,33 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
         return status_payload
     if action == "stop_and_hover":
         return mgr.stop_and_hover() if mgr is not None else {"status": "stopped"}
+    if action == "oracle_status":
+        feed = getattr(ctx.perception, "oracle_feed", None) if ctx.perception is not None else None
+        return feed.ray_trace_status() if feed is not None else {"available": False}
+    if action == "oracle_set":
+        feed = getattr(ctx.perception, "oracle_feed", None) if ctx.perception is not None else None
+        if feed is None:
+            return {"available": False}
+        if payload.get("forget") is True:
+            feed.forget()
+        if any(k in payload for k in ("classes", "hidden", "picked")):
+            classes = payload.get("classes")
+            if classes is not None and (isinstance(classes, (str, bytes)) or not isinstance(classes, (list, tuple))):
+                raise ValueError("classes must be a list of class names")
+            picked = payload.get("picked")
+            if picked is not None:
+                if isinstance(picked, (str, bytes)) or not isinstance(picked, (list, tuple)):
+                    raise ValueError("picked must be a list of entity IDs")
+                if any(isinstance(item, bool) for item in picked):
+                    raise ValueError("picked entity IDs must be integers")
+            hidden = payload.get("hidden")
+            if hidden is not None and not isinstance(hidden, bool):
+                raise ValueError("hidden must be a boolean")
+            try:
+                feed.set_ray_trace(classes=classes, hidden=hidden, picked=picked)
+            except TypeError as exc:
+                raise ValueError(str(exc)) from exc
+        return feed.ray_trace_status()
 
     applied: list[str] = []
 

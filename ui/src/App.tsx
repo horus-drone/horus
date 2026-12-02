@@ -1077,6 +1077,7 @@ export function App() {
 
                   {flightPanelTab === "mission" && (
                     <MissionChatPanel
+                      token={token}
                       events={events}
                       missionText={missionText}
                       onMissionTextChange={setMissionText}

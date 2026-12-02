@@ -19,6 +19,8 @@ import type {
   MapIndex,
   MapTileData,
   McpConfigsResponse,
+  OracleRayTraceStatus,
+  OracleRayTraceUpdate,
   PhoneStatus,
   PreflightItem,
   AutonomyStatus,
@@ -222,6 +224,13 @@ export const horusApi = {
   stopAutonomyHover: (token: string) =>
     apiJson<{ status: string; message: string }>("/api/studio/autonomy/stop", token, {
       method: "POST",
+    }),
+  getOracleStatus: (token: string) =>
+    apiJson<OracleRayTraceStatus>("/api/studio/oracle", token),
+  updateOracle: (token: string, payload: OracleRayTraceUpdate) =>
+    apiJson<OracleRayTraceStatus>("/api/studio/oracle", token, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   setLinkShaper: (token: string, payload: { delay_ms?: number; jitter_ms?: number; link_cut?: boolean }) =>
     apiJson<{ delay_ms: number; jitter_ms: number; link_cut: boolean }>("/api/studio/link-shaper", token, {

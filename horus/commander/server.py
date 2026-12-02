@@ -239,6 +239,7 @@ class CommanderASGI:
                 "/api/studio/autonomy/mode": ("POST", self._studio_autonomy_mode),
                 "/api/studio/autonomy/key": ("POST", self._studio_autonomy_key),
                 "/api/studio/autonomy/stop": ("POST", self._studio_autonomy_stop),
+                "/api/studio/oracle": ("GET|POST", self._studio_oracle),
                 "/api/studio/ai/test": ("POST", self._studio_ai_test),
                 "/api/studio/ai-models": ("GET|POST", self._studio_ai_models),
                 "/api/studio/link-shaper": ("POST", self._studio_link_shaper),
@@ -1038,6 +1039,23 @@ class CommanderASGI:
 
     async def _studio_autonomy_stop(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         await _send_json(send, 200, await self.studio.autonomy_stop_hover())
+
+    async def _studio_oracle(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("method", "GET").upper() == "GET":
+            await _send_json(send, 200, await self.studio.oracle_status())
+            return
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        try:
+            res = await self.studio.update_oracle(payload)
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, res)
 
     async def _studio_link_shaper(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         payload = await self._read_json_object(receive, send)

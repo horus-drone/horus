@@ -133,7 +133,8 @@ namespace HorusGta
         /// </summary>
         public OracleSettings Oracle = new OracleSettings
         {
-            Enabled = true, Host = "127.0.0.1", Port = 5616, RangeM = 120, MaxObjects = 64, Occlusion = true, DrawRays = true,
+            Enabled = true, Host = "127.0.0.1", Port = 5616, ControlBind = "127.0.0.1", ControlPort = 5617,
+            RangeM = 120, MaxObjects = 64, Occlusion = true, Hidden = true, DrawRays = true,
             People = true, Vehicles = true, Animals = true, Objects = true,
         };
         /// <summary>The drone camera on screen, as before the shared view existed.</summary>
@@ -263,6 +264,10 @@ namespace HorusGta
                     if (TryEndpoint(value, out string oracleHost, out int oraclePort)) { Oracle.Host = oracleHost; Oracle.Port = oraclePort; }
                     else Warn(n, $"oracle.target '{value}' is not an IPv4 host:port");
                     break;
+                case "oracle.control":
+                    if (TryEndpoint(value, out string oracleCtrlBind, out int oracleCtrlPort)) { Oracle.ControlBind = oracleCtrlBind; Oracle.ControlPort = oracleCtrlPort; }
+                    else Warn(n, $"oracle.control '{value}' is not an IPv4 host:port");
+                    break;
                 case "oracle.range_m":
                     if (TryNumber(value, out double orange) && orange >= 1 && orange <= 1000) Oracle.RangeM = orange;
                     else Warn(n, $"oracle.range_m '{value}' is not 1..1000");
@@ -273,6 +278,9 @@ namespace HorusGta
                     break;
                 case "oracle.occlusion":
                     if (TryBool(value, out bool oocc)) Oracle.Occlusion = oocc; else Warn(n, $"oracle.occlusion '{value}' is not 1 or 0");
+                    break;
+                case "oracle.hidden":
+                    if (TryBool(value, out bool ohid)) Oracle.Hidden = ohid; else Warn(n, $"oracle.hidden '{value}' is not 1 or 0");
                     break;
                 case "oracle.draw_rays":
                     if (TryBool(value, out bool odraw)) Oracle.DrawRays = odraw; else Warn(n, $"oracle.draw_rays '{value}' is not 1 or 0");

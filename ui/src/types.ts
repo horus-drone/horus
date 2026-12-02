@@ -677,3 +677,37 @@ export interface BenchRunDetail {
   has_compare: boolean;
   has_report: boolean;
 }
+
+export type OracleClass = "person" | "vehicle" | "animal" | "object";
+export type OracleEntityState = "seen" | "unseen" | "cached" | "lost";
+
+export interface OracleEntityItem {
+  id: number;
+  class: OracleClass | null;
+  model: number | null;
+  distance_m: number | null;
+  state: OracleEntityState;
+  in_view: boolean;
+  picked: boolean;
+  tracked: boolean;
+}
+
+export interface OracleRayTraceStatus {
+  available: boolean;
+  receiving?: boolean;
+  game_frame?: number | null;
+  classes?: OracleClass[];
+  hidden?: boolean;
+  picked?: number[];
+  tracked?: number[];
+  applied?: boolean;
+  entities?: OracleEntityItem[];
+  colors?: Record<OracleEntityState, string>;
+}
+
+export interface OracleRayTraceUpdate {
+  classes?: OracleClass[];
+  hidden?: boolean;
+  picked?: number[];
+  forget?: boolean;
+}

@@ -70,6 +70,8 @@ def _frame_tool_content(
         frame.frame_id,
         render_limit,
         tuple((c.id, round(c.confidence, 3), c.class_name) for c in frame.candidates),
+        frame.oracle_marks,
+        not publish,
     )
     ctx_key = id(ctx)
     payload = None
@@ -78,7 +80,8 @@ def _frame_tool_content(
         if cached is not None and cached[0] == cache_key:
             payload = cached[1]
     if payload is None:
-        payload = render_set_of_marks(frame, max_dimension=render_limit)
+        # Blocked GTA entities are drawn for human displays (passive reads), never for the AI.
+        payload = render_set_of_marks(frame, max_dimension=render_limit, show_hidden=not publish)
         with _SOM_CACHE_LOCK:
             _SOM_CACHE[ctx_key] = (cache_key, payload)
             if len(_SOM_CACHE) > 8:

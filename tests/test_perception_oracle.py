@@ -2,18 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import socket
+import struct
 import threading
 import time
+from types import SimpleNamespace
 
+import httpx
 import numpy as np
 import pytest
 
-from horus.perception import Frame, PerceptionSystem, PersistentTracker, TrackerConfig
+from horus.commander.server import create_app
+from horus.mcp_server.server import BearerTokenASGI, _apply_live_settings
+from horus.perception import Frame, PerceptionSystem, PersistentTracker, TrackerConfig, render_set_of_marks
 from horus.perception.camera import CameraConfig, OpenCVCameraReader
 from horus.perception.gta_stream import GtaFrameHeader
-from horus.perception.oracle import OracleDetector, OracleFeed, OracleFrame, OracleObject, parse_datagram
+from horus.perception.oracle import (
+    STATE_BGR,
+    OracleDetector,
+    OracleFeed,
+    OracleFrame,
+    OracleObject,
+    encode_control,
+    parse_datagram,
+)
+from horus.perception.render import render_live_view
+from horus.studio.settings import StudioSettingsStore
+from horus.studio.supervisor import StudioSupervisor
 
 
 def _datagram(game_frame: int, objects: list[dict], *, width: int = 1280, height: int = 720) -> bytes:
@@ -44,7 +61,7 @@ def test_datagram_parses_into_objects_and_scales_to_the_image() -> None:
     "data",
     [
         b"not json",
-        b'{"v": 2, "game_frame": 1, "pose_seq": 1, "width": 1, "height": 1, "objects": []}',
+        b'{"v": 3, "game_frame": 1, "pose_seq": 1, "width": 1, "height": 1, "objects": []}',
         _datagram(1, [_obj(1, [0, 0, 1, 1], "tree")]),
         _datagram(1, [{"id": 1, "class": "person", "bbox": [0, 0, 1, 1], "distance_m": 1}]),
         _datagram(1, [], width=0),
@@ -128,3 +145,211 @@ def test_turning_off_yolo_keeps_game_truth() -> None:
     system = PerceptionSystem(detector, PersistentTracker(TrackerConfig()), oracle_feed=feed)
     assert system.set_yolo_enabled(False) is False
     assert system.detector is detector
+
+
+def test_v2_datagram_and_four_state_transitions() -> None:
+    raw = json.dumps(
+        {
+            "v": 2,
+            "game_frame": 10,
+            "pose_seq": 2,
+            "width": 1280,
+            "height": 720,
+            "classes": ["person", "vehicle"],
+            "hidden": True,
+            "picked": [20],
+            "objects": [
+                {"id": 10, "class": "person", "model": 1, "bbox": [100, 100, 200, 300], "distance_m": 12.0, "seen": True},
+                {"id": 20, "class": "vehicle", "model": 2, "bbox": [300, 100, 500, 300], "distance_m": 25.0, "seen": False},
+            ],
+        }
+    ).encode()
+    parsed = parse_datagram(raw)
+    assert parsed.classes == ("person", "vehicle") and parsed.hidden is True and parsed.picked == (20,)
+    # Blocked entity (seen=False) is excluded from AI detections().
+    assert [d.attributes["entity_id"] for d in parsed.detections(1280, 720)] == [10]
+
+    feed = OracleFeed(port=0)
+    # Frame 10: 10 is seen, 20 (picked) is blocked and never seen before -> unseen.
+    feed.put(parsed)
+    by_id = {o.entity_id: o.state for o in feed.latest().objects}
+    assert by_id == {10: "seen", 20: "unseen"}
+
+    # Frame 11: 20 becomes seen, 10 becomes blocked (not picked/tracked -> cached).
+    feed.put(
+        OracleFrame(
+            game_frame=11,
+            pose_seq=3,
+            width=1280,
+            height=720,
+            classes=("person", "vehicle"),
+            hidden=True,
+            picked=(20,),
+            objects=(
+                OracleObject(10, "person", 1, (100, 100, 200, 300), 12.0, seen=False),
+                OracleObject(20, "vehicle", 2, (300, 100, 500, 300), 25.0, seen=True),
+            ),
+        )
+    )
+    by_id = {o.entity_id: o.state for o in feed.latest().objects}
+    assert by_id == {10: "cached", 20: "seen"}
+
+    # Frame 12: 20 (picked) is blocked again -> continuous view broken -> lost!
+    feed.put(
+        OracleFrame(
+            game_frame=12,
+            pose_seq=4,
+            width=1280,
+            height=720,
+            classes=("person", "vehicle"),
+            hidden=True,
+            picked=(20,),
+            objects=(
+                OracleObject(10, "person", 1, (100, 100, 200, 300), 12.0, seen=False),
+                OracleObject(20, "vehicle", 2, (300, 100, 500, 300), 25.0, seen=False),
+            ),
+        )
+    )
+    by_id = {o.entity_id: o.state for o in feed.latest().objects}
+    assert by_id == {10: "cached", 20: "lost"}
+
+    # Forgetting seen history returns blocked entities to unseen.
+    feed.forget()
+    feed.put(
+        OracleFrame(
+            game_frame=13,
+            pose_seq=5,
+            width=1280,
+            height=720,
+            classes=("person", "vehicle"),
+            hidden=True,
+            picked=(20,),
+            objects=(OracleObject(20, "vehicle", 2, (300, 100, 500, 300), 25.0, seen=False),),
+        )
+    )
+    assert feed.latest().objects[0].state == "unseen"
+
+
+def test_control_datagram_encoding_and_udp_delivery() -> None:
+    pkt = encode_control(7, ("person", "animal"), False, (55, 88))
+    assert pkt[:4] == b"HORC"
+    ver, seq, mask, flags, count, id1, id2 = struct.unpack("<5I2i", pkt[4:])
+    assert (ver, seq, mask, flags, count, id1, id2) == (1, 7, 5, 0, 2, 55, 88)
+
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(2.0)
+    ctrl_port = receiver.getsockname()[1]
+    feed = OracleFeed(port=0, control_port=ctrl_port)
+    try:
+        feed.set_ray_trace(classes=("vehicle",), hidden=False, picked=(42,))
+        got = receiver.recv(1024)
+        assert got[:4] == b"HORC"
+        ver, _seq, mask, flags, count, eid = struct.unpack("<5I1i", got[4:])
+        assert (ver, mask, flags, count, eid) == (1, 2, 0, 1, 42)
+        status = feed.ray_trace_status()
+        assert status["classes"] == ["vehicle"] and status["hidden"] is False and status["picked"] == [42]
+    finally:
+        receiver.close()
+
+
+def test_render_draws_hidden_state_boxes_only_for_human_display() -> None:
+    import cv2
+
+    feed = OracleFeed(port=0)
+    system = PerceptionSystem(OracleDetector(feed), PersistentTracker(TrackerConfig()), oracle_feed=feed)
+    image = np.zeros((360, 640, 3), np.uint8)
+    feed.put(
+        OracleFrame(
+            game_frame=1,
+            pose_seq=1,
+            width=640,
+            height=360,
+            classes=("person", "vehicle"),
+            hidden=True,
+            picked=(2,),
+            objects=(
+                OracleObject(1, "person", 0, (40, 40, 120, 140), 8.0, seen=True),
+                OracleObject(2, "vehicle", 0, (300, 100, 420, 200), 15.0, seen=False),
+            ),
+        )
+    )
+    obs = system.process_frame(Frame(frame_id=1, timestamp=time.monotonic(), image=image, game_frame=1))
+    # AI view (show_hidden=False): only entity 1 drawn; region around entity 2 stays black.
+    ai_som = render_set_of_marks(obs.frame, max_dimension=640, show_hidden=False)
+    ai_img = cv2.imdecode(np.frombuffer(ai_som.image_jpeg, np.uint8), cv2.IMREAD_COLOR)
+    assert len(ai_som.candidates) == 1
+    assert ai_som.candidates[0]["attributes"]["oracle_state"] == "seen"
+    assert int(ai_img[100:201, 300:421].max()) == 0
+
+    # Human view (show_hidden=True): blocked entity 2 is drawn in unseen colour.
+    human_som = render_set_of_marks(obs.frame, max_dimension=640, show_hidden=True)
+    human_img = cv2.imdecode(np.frombuffer(human_som.image_jpeg, np.uint8), cv2.IMREAD_COLOR)
+    assert int(human_img[100:201, 300:421].max()) > 0
+    # Live debug view also draws the blocked entity in unseen grey (LINE_AA may blend a few units).
+    live_img = render_live_view(obs.frame, {}, detector_name="oracle")
+    px = tuple(int(v) for v in live_img[100, 350])
+    assert all(abs(a - b) <= 20 for a, b in zip(px, STATE_BGR["unseen"]))
+
+
+def test_board_and_studio_oracle_endpoints(tmp_path) -> None:
+    async def run() -> None:
+        feed = OracleFeed(port=0, control_port=0)
+        feed.put(
+            OracleFrame(
+                game_frame=5,
+                pose_seq=1,
+                width=1280,
+                height=720,
+                classes=("person", "vehicle", "animal", "object"),
+                hidden=True,
+                picked=(),
+                objects=(OracleObject(77, "person", 1, (10, 10, 50, 90), 14.5, seen=True),),
+            )
+        )
+        ctx = SimpleNamespace(perception=SimpleNamespace(oracle_feed=feed), control_mode_manager=None)
+        board_app = BearerTokenASGI(
+            lambda scope, receive, send: None,
+            {"main": "board-tok"},
+            settings_handler=lambda payload: _apply_live_settings(ctx, payload),
+        )
+        board_transport = httpx.ASGITransport(app=board_app)
+
+        studio = StudioSupervisor(settings_store=StudioSettingsStore(tmp_path), runs_root=tmp_path)
+        studio._state.lifecycle = "running"
+        studio._state.mcp_url = "http://board/mcp"
+        studio._active_mcp_token = "board-tok"
+        await studio._http_client.aclose()
+        studio._http_client = httpx.AsyncClient(transport=board_transport)
+
+        class _Cmd:
+            event_callback = None
+
+        app = create_app(_Cmd(), "studio-tok", studio=studio)
+        headers = {"Authorization": "Bearer studio-tok"}
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://studio") as client:
+                r1 = await client.get("/api/studio/oracle", headers=headers)
+                assert r1.status_code == 200
+                data = r1.json()
+                assert data["available"] is True and data["receiving"] is True
+                assert data["entities"][0]["id"] == 77 and data["entities"][0]["state"] == "seen"
+
+                r2 = await client.post(
+                    "/api/studio/oracle",
+                    headers=headers,
+                    json={"classes": ["person"], "hidden": False, "picked": [77, 999]},
+                )
+                assert r2.status_code == 200
+                d2 = r2.json()
+                assert d2["classes"] == ["person"] and d2["hidden"] is False and d2["picked"] == [77, 999]
+                by_id = {e["id"]: e for e in d2["entities"]}
+                assert by_id[77]["picked"] is True and by_id[77]["state"] == "seen"
+                assert by_id[999]["picked"] is True and by_id[999]["state"] == "unseen"
+
+                bad = await client.post("/api/studio/oracle", headers=headers, json={"classes": ["dragon"]})
+                assert bad.status_code == 400
+        finally:
+            await studio.close()
+
+    asyncio.run(run())

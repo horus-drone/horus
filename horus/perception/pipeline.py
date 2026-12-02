@@ -206,6 +206,14 @@ class PerceptionSystem:
 
             track_started = time.perf_counter()
             processed.candidates = self.tracker.update(detections, processed)
+            if self.oracle_feed is not None and processed.game_frame is not None and image is not None:
+                height, width = image.shape[:2]
+                processed.oracle_marks = self.oracle_feed.marks(
+                    processed.game_frame,
+                    int(width),
+                    int(height),
+                    (c.attributes["entity_id"] for c in processed.candidates if "entity_id" in c.attributes),
+                )
             finished = time.perf_counter()
             self.buffer.append(processed)
             shape = getattr(image, "shape", None)

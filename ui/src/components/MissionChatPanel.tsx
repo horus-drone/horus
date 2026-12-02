@@ -12,8 +12,10 @@ import {
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { crewMember, eventText, shortTool } from "../feed";
 import type { AIStatus, McpClientsStatus, SettingsTab, TimelineEvent } from "../types";
+import { OracleRayTraceCard } from "./OracleRayTraceCard";
 
 interface Props {
+  token?: string;
   events: TimelineEvent[];
   missionText: string;
   onMissionTextChange: (next: string) => void;
@@ -254,6 +256,7 @@ function buildChatItems(events: TimelineEvent[]): ChatItem[] {
 }
 
 export function MissionChatPanel({
+  token = "",
   events,
   missionText,
   onMissionTextChange,
@@ -360,6 +363,9 @@ export function MissionChatPanel({
           </button>
         </div>
       )}
+
+      {/* GTA V Ray Tracing picker & box state legend (only shown when GTA oracle is active) */}
+      {token && <OracleRayTraceCard token={token} running={running} />}
 
       {/* Scrollable chat thread (chronological: oldest top -> newest bottom) */}
       <div

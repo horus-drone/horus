@@ -91,13 +91,19 @@ namespace HorusGta
         bool sensorSendFailed;
         long sensorRaysLogged;
         // The oracle (README "Oracle"): game-truth detections of the drone camera's frame, one
-        // datagram per drone tick to [oracle] target, each detection's ray drawn toward the camera.
+        // datagram per drone tick to [oracle] target, each seen detection's ray drawn toward the
+        // camera; live class/hidden/picked updates arrive on [oracle] control.
         readonly Socket oracleSocket;
         readonly IPEndPoint oracleTarget;
+        readonly OracleControlChannel oracleControl;
+        OracleSettings oracleActive;
+        int[] oraclePicked = Array.Empty<int>();
         readonly List<OracleEntity> oracleEntities = new List<OracleEntity>();
+        readonly HashSet<int> oracleGathered = new HashSet<int>();
         readonly Dictionary<int, (Vec3 Min, Vec3 Max)> modelBoxes = new Dictionary<int, (Vec3, Vec3)>();
         readonly StringBuilder oracleText = new StringBuilder(4096);
         bool oracleSendFailed;
+        long oracleControlRejectedLogged;
         long oracleFrames, oracleDetections;
         // Map, vehicles, peds and objects block the oracle's rays; glass and foliage do not.
         const IntersectFlags OracleBlockers = IntersectFlags.Map | IntersectFlags.Vehicles | IntersectFlags.Peds | IntersectFlags.Objects;
@@ -257,19 +263,28 @@ namespace HorusGta
             }
             else Log("range sensors: off");
 
+            oracleActive = cfg.Oracle;
             if (cfg.Oracle.Enabled)
             {
                 try
                 {
                     oracleTarget = new IPEndPoint(IPAddress.Parse(cfg.Oracle.Host), cfg.Oracle.Port);
                     oracleSocket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { Blocking = false };
+                    try { oracleControl = new OracleControlChannel(cfg.Oracle.ControlBind, cfg.Oracle.ControlPort); }
+                    catch (Exception ce)
+                    {
+                        oracleControl = null;
+                        Log($"oracle: control udp {cfg.Oracle.Control} unavailable ({ce.Message}); keeping ini classes");
+                    }
                     Log(string.Format(CultureInfo.InvariantCulture,
-                        "oracle: people {0}, vehicles {1}, animals {2}, objects {3} within {4:g} m, at most {5} per frame, occlusion {6}, rays drawn {7} -> udp {8}",
+                        "oracle: people {0}, vehicles {1}, animals {2}, objects {3} within {4:g} m, at most {5} per frame, occlusion {6}, hidden {7}, rays drawn {8} -> udp {9} (control udp {10})",
                         cfg.Oracle.People, cfg.Oracle.Vehicles, cfg.Oracle.Animals, cfg.Oracle.Objects, cfg.Oracle.RangeM,
-                        cfg.Oracle.MaxObjects, cfg.Oracle.Occlusion, cfg.Oracle.DrawRays, cfg.Oracle.Target));
+                        cfg.Oracle.MaxObjects, cfg.Oracle.Occlusion, cfg.Oracle.Hidden, cfg.Oracle.DrawRays, cfg.Oracle.Target, cfg.Oracle.Control));
                 }
                 catch (Exception e)
                 {
+                    oracleControl?.Dispose();
+                    oracleControl = null;
                     oracleSocket?.Close();
                     oracleSocket = null;
                     Log($"oracle: off (cannot open a udp socket to {cfg.Oracle.Target}: {e.Message})");
@@ -459,10 +474,24 @@ namespace HorusGta
         void OracleTick(GtaCameraPose pose)
         {
             if (oracleSocket == null) return;
+            if (oracleControl != null)
+            {
+                if (oracleControl.Drain(out var ctrl))
+                {
+                    ctrl.ApplyTo(ref oracleActive);
+                    oraclePicked = ctrl.Picked;
+                }
+                if (oracleControl.Rejected > oracleControlRejectedLogged)
+                {
+                    Log($"oracle: {oracleControl.Rejected - oracleControlRejectedLogged} control datagram(s) rejected");
+                    oracleControlRejectedLogged = oracleControl.Rejected;
+                }
+            }
             var resolution = Screen.Resolution;
             var view = OracleCamera.From(pose, resolution.Width, resolution.Height);
-            var o = cfg.Oracle;
+            var o = oracleActive;
             oracleEntities.Clear();
+            oracleGathered.Clear();
             Vector3 eye = V3(view.Eye);
             float range = (float)o.RangeM;
             if (o.People || o.Animals)
@@ -475,18 +504,30 @@ namespace HorusGta
             if (o.Objects)
                 foreach (Prop p in World.GetNearbyProps(eye, range))
                     if (drone == null || p.Handle != drone.Handle) AddOracleEntity(p, OracleClass.Object);
-            var found = OracleScan.Run(view, oracleEntities, o, OracleRay);
+            foreach (int id in oraclePicked)
+            {
+                if (oracleGathered.Contains(id) || (drone != null && id == drone.Handle)) continue;
+                Entity e = Entity.FromHandle(id);
+                if (e == null || !e.Exists()) continue;
+                int type = Function.Call<int>(Hash.GET_ENTITY_TYPE, id);
+                OracleClass cls = type == 1
+                    ? (Function.Call<int>(Hash.GET_PED_TYPE, id) == PedTypeAnimal ? OracleClass.Animal : OracleClass.Person)
+                    : type == 2 ? OracleClass.Vehicle : OracleClass.Object;
+                AddOracleEntity(e, cls);
+            }
+            var found = OracleScan.Run(view, oracleEntities, o, OracleRay, oraclePicked);
             if (o.DrawRays)
             {
                 Vector3 anchor = V3(view.RayAnchor());
                 foreach (var d in found)
                 {
+                    if (!d.Seen) continue;
                     OracleColor(d.Class, out int r, out int g, out int b);
                     Vector3 from = V3(d.RayFrom);
                     Function.Call(Hash.DRAW_LINE, from.X, from.Y, from.Z, anchor.X, anchor.Y, anchor.Z, r, g, b, 255);
                 }
             }
-            byte[] datagram = OracleProtocol.Encode(oracleText, (ulong)Game.FrameCount, appliedSeq, resolution.Width, resolution.Height, found);
+            byte[] datagram = OracleProtocol.Encode(oracleText, (ulong)Game.FrameCount, appliedSeq, resolution.Width, resolution.Height, found, o, oraclePicked);
             try { oracleSocket.SendTo(datagram, SocketFlags.None, oracleTarget); }
             catch (Exception e)
             {
@@ -500,7 +541,7 @@ namespace HorusGta
 
         void AddOracleEntity(Entity e, OracleClass c)
         {
-            if (e == null || !e.Exists() || !e.IsVisible || e.IsAttached()) return;
+            if (e == null || !e.Exists() || !e.IsVisible || e.IsAttached() || !oracleGathered.Add(e.Handle)) return;
             int model = e.Model.Hash;
             if (!modelBoxes.TryGetValue(model, out var box))
             {
@@ -1486,6 +1527,7 @@ namespace HorusGta
             try { physicsSocket?.Close(); } catch { }
             try { sensorSocket?.Close(); } catch { }
             try { oracleSocket?.Close(); } catch { }
+            try { oracleControl?.Dispose(); } catch { }
             try { gimbalChannel?.Dispose(); } catch { }
             try { log?.Dispose(); } catch { }
         }

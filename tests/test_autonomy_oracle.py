@@ -16,7 +16,7 @@ from horus.autonomy.grounding_service import LocateTargetResult, MockGroundingPr
 from horus.autonomy.vision_engine import VisionEngine, render_hud_jpeg
 from horus.mcp_server import autonomy as tools
 from horus.mcp_server.server import _apply_live_settings
-from horus.perception.oracle import OracleFrame, OracleObject
+from horus.perception.oracle import OracleFeed, OracleFrame, OracleObject
 from horus.studio.settings import StudioSettingsStore
 from horus.studio.supervisor import StudioSupervisor
 from tests.fakes import FakeFlight
@@ -282,3 +282,45 @@ def test_studio_uses_live_board_oracle_readiness(oracle_manager, tmp_path):
             await supervisor.close()
 
     asyncio.run(run())
+
+
+def test_locked_oracle_target_becomes_lost_when_occluded(bgr):
+    feed = OracleFeed(port=0, control_port=0)
+    feed.put(
+        OracleFrame(
+            game_frame=501,
+            pose_seq=1,
+            width=300,
+            height=200,
+            objects=(
+                OracleObject(10, "person", 1, (40, 40, 100, 140), 9.0, seen=True),
+                OracleObject(20, "vehicle", 2, (160, 40, 260, 140), 18.0, seen=True),
+            ),
+        )
+    )
+    engine = VisionEngine(oracle_feed=feed)
+    engine.load_models()
+    engine.process_frame_sync(1, time.monotonic(), bgr, game_frame=501)
+    locked = engine.lock_target("person", candidate_id=10)
+    assert locked is not None and locked.entity_id == 10 and locked.visible
+    assert feed.ray_trace_status()["tracked"] == [10]
+
+    # Next frame: both 10 (locked) and 20 (unwatched) move behind a wall (seen=False).
+    feed.put(
+        OracleFrame(
+            game_frame=502,
+            pose_seq=2,
+            width=300,
+            height=200,
+            objects=(
+                OracleObject(10, "person", 1, (40, 40, 100, 140), 9.0, seen=False),
+                OracleObject(20, "vehicle", 2, (160, 40, 260, 140), 18.0, seen=False),
+            ),
+        )
+    )
+    snap2 = engine.process_frame_sync(2, time.monotonic(), bgr, game_frame=502)
+    assert snap2.locked_target is not None and not snap2.locked_target.visible
+    states = {o.entity_id: o.state for o in feed.latest().objects}
+    assert states == {10: "lost", 20: "cached"}
+    jpeg = engine.render_hud_snapshot_jpeg(snapshot=snap2)
+    assert jpeg is not None and len(jpeg) > 0

@@ -43,8 +43,10 @@ In **HORUS Studio**, open **Settings → Hardware & External Sim → GTA**, ente
 
 ## Game truth detection (`detector_model: oracle`)
 
-- `HorusGta.dll` checks people, vehicles, animals and objects within `[oracle] range_m` (120 m). One counts as seen when its model box lands in the camera image and a ray from the camera reaches it (`occlusion=1`).
-- Each frame's list goes out as JSON on UDP 5616 with boxes, entity ID, class, distance and `game_frame`. HORUS pairs it with the image of the same `game_frame`, never with a newer one.
-- **Camera vision** uses it in place of YOLO; each game entity keeps one track ID. Turning YOLO off in Studio leaves it on.
+- `HorusGta.dll` checks people, vehicles, animals and objects within `[oracle] range_m` (120 m), plus any entity handles picked in the mission editor. An entity counts as `seen` when its model box lands in the camera image and a ray from the camera reaches it (`occlusion=1`). Terrain, buildings, vehicles, peds and props block the ray; glass and foliage do not.
+- Each frame's list goes out as JSON v2 on UDP 5616 with boxes, entity ID, class, distance, `seen`, and `game_frame`. HORUS pairs it with the image of the same `game_frame`, never with a newer one.
+- **Mission editor controls (`Ray tracing` card):** In HORUS Studio, pick which entity types (`People`, `Vehicles`, `Animals`, `Objects`) and which specific entity IDs are ray-traced, toggle hidden boxes, or reset seen history. Changes go straight to `HorusGta.dll` over UDP 5617 (`HORC`).
+- **Box colours by visibility state:** Human displays colour each box by state — **Seen** (green `#28dc50`, ray reaches it now), **Unseen** (grey `#9aa0a6`, blocked and never seen yet), **Cached** (amber `#ffbf00`, seen before, not watched), and **Lost** (red `#ff3b30`, picked or tracked and view broke). Hidden boxes are shown to humans only and never sent as AI candidates.
+- **Camera vision** uses seen entities in place of YOLO; each game entity keeps one track ID. Turning YOLO off in Studio leaves it on.
 - **Autonomous Vision Mode** lists every seen entity as a candidate, locks by point, box or `candidate_id`, follows that entity and reads its distance from the game. No CUDA, SAM 2 or depth weights are needed.
 - `draw_rays=1` draws a line in game from just in front of the camera to each seen entity (green people, blue vehicles, orange animals, magenta objects). The lines are part of the camera image; set `draw_rays=0` for a clean feed.

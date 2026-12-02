@@ -20,6 +20,19 @@ class Frame:
     candidates: tuple["Candidate", ...] = ()
     # GTA V game frame the image was rendered at (the capture header's game_frame); None elsewhere.
     game_frame: int | None = None
+    # GTA V game truth: every entity of this frame (seen or blocked) and every tracked one out of view, with its state.
+    oracle_marks: tuple["OracleMark", ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class OracleMark:
+    """A GTA V entity in a frame: its box in image pixels (None when out of view) and its state,
+    one of seen, unseen, cached, lost (``horus.perception.oracle``)."""
+
+    entity_id: int
+    class_name: str
+    bbox: BBox | None
+    state: str
 
 
 @dataclass(frozen=True, slots=True)

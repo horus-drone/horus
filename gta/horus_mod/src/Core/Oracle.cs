@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 
 namespace HorusGta
@@ -16,17 +18,23 @@ namespace HorusGta
         /// <summary>UDP destination of the detection datagrams (IPv4 host and port).</summary>
         public string Host;
         public int Port;
+        /// <summary>UDP address where HORC control datagrams arrive to change classes, hidden and picked entities.</summary>
+        public string ControlBind;
+        public int ControlPort;
         /// <summary>Entities farther than this from the camera are not reported (m).</summary>
         public double RangeM;
         /// <summary>At most this many detections per frame, nearest first.</summary>
         public int MaxObjects;
-        /// <summary>Report an entity only when a ray from it reaches the camera unblocked.</summary>
+        /// <summary>Report an entity as seen only when a ray from it reaches the camera unblocked.</summary>
         public bool Occlusion;
-        /// <summary>Draw each detection's ray toward the drone camera into the game (DRAW_LINE), so the captured frame shows it.</summary>
+        /// <summary>Also include blocked entities in the frame with seen=false so human displays can colour unseen/cached/lost boxes.</summary>
+        public bool Hidden;
+        /// <summary>Draw each seen detection's ray toward the drone camera into the game (DRAW_LINE), so the captured frame shows it.</summary>
         public bool DrawRays;
         public bool People, Vehicles, Animals, Objects;
 
         public string Target => Host + ":" + Port.ToString(CultureInfo.InvariantCulture);
+        public string Control => ControlBind + ":" + ControlPort.ToString(CultureInfo.InvariantCulture);
 
         public bool Wants(OracleClass c) =>
             c == OracleClass.Person ? People : c == OracleClass.Vehicle ? Vehicles : c == OracleClass.Animal ? Animals : Objects;
@@ -172,7 +180,7 @@ namespace HorusGta
         public Vec3 Position;
     }
 
-    /// <summary>One detection: what, where in the frame, how far, and the ray that reached the camera.</summary>
+    /// <summary>One detection: what, where in the frame, how far, whether a ray reached it, and the ray start.</summary>
     public struct OracleDetection
     {
         public int Id;
@@ -180,14 +188,17 @@ namespace HorusGta
         public uint Model;
         public PixelBox Box;
         public double DistanceM;
+        /// <summary>True when a ray reached the camera unblocked (or occlusion is off); false when blocked.</summary>
+        public bool Seen;
         /// <summary>World point the ray toward the camera starts from.</summary>
         public Vec3 RayFrom;
     }
 
     /// <summary>
-    /// Game-truth detection (README "Oracle"): an entity is detected when it is within range, its
-    /// model box lands in the render area, and (with occlusion on) a ray from it reaches the
-    /// camera without hitting anything else.
+    /// Game-truth detection (README "Oracle"): an entity is in the scan when it is within range, its
+    /// model box lands in the render area, and it is either of a wanted class or picked. With
+    /// occlusion on, a ray from it must reach the camera unblocked to be marked seen; blocked ones
+    /// are still included with Seen=false when Hidden is on or the entity is picked.
     /// </summary>
     public static class OracleScan
     {
@@ -196,35 +207,51 @@ namespace HorusGta
         const double EndToleranceM = 0.3;
 
         /// <summary>
-        /// Detections among <paramref name="entities"/>, nearest first, at most
-        /// <see cref="OracleSettings.MaxObjects"/>. <paramref name="ray"/> casts from the camera to a
-        /// point (null = nothing hit); at most two candidates per reported object are ray-tested.
+        /// Detections among <paramref name="entities"/>, picked first then nearest first, at most
+        /// <see cref="OracleSettings.MaxObjects"/> unpicked. <paramref name="ray"/> casts from the
+        /// camera to a point (null = nothing hit); at most two unpicked candidates per max object
+        /// are ray-tested.
         /// </summary>
         public static List<OracleDetection> Run(OracleCamera camera, IList<OracleEntity> entities, OracleSettings settings,
-            Func<Vec3, Vec3, OracleHit?> ray)
+            Func<Vec3, Vec3, OracleHit?> ray, IReadOnlyCollection<int> picked = null)
         {
-            var near = new List<(double D, int I)>();
+            HashSet<int> pickedSet = null;
+            if (picked != null && picked.Count > 0)
+            {
+                pickedSet = new HashSet<int>();
+                foreach (int id in picked) pickedSet.Add(id);
+            }
+            var near = new List<(bool Picked, double D, int I)>();
             double range2 = settings.RangeM * settings.RangeM;
             for (int i = 0; i < entities.Count; i++)
             {
                 var e = entities[i];
-                if (!settings.Wants(e.Class)) continue;
+                bool isPicked = pickedSet != null && pickedSet.Contains(e.Id);
+                if (!isPicked && !settings.Wants(e.Class)) continue;
                 Vec3 d = e.Sample(0) - camera.Eye;
                 double d2 = Vec3.Dot(d, d);
-                if (d2 <= range2) near.Add((d2, i));
+                if (d2 <= range2) near.Add((isPicked, d2, i));
             }
-            near.Sort((a, b) => a.D.CompareTo(b.D));
+            near.Sort((a, b) => a.Picked != b.Picked ? (a.Picked ? -1 : 1) : a.D.CompareTo(b.D));
             var found = new List<OracleDetection>();
             int tested = 0;
-            foreach (var (d2, i) in near)
+            int unpickedFound = 0;
+            foreach (var (isPicked, d2, i) in near)
             {
-                if (found.Count >= settings.MaxObjects || tested >= 2 * settings.MaxObjects) break;
+                if (found.Count >= 256) break;
+                if (!isPicked && (unpickedFound >= settings.MaxObjects || tested >= 2 * settings.MaxObjects)) break;
                 var e = entities[i];
                 if (!camera.TryBox(e.Corners(), out PixelBox box)) continue;
-                tested++;
+                if (!isPicked) tested++;
                 Vec3? from = settings.Occlusion ? Reaches(camera, e, ray) : e.Sample(0);
-                if (!from.HasValue) continue;
-                found.Add(new OracleDetection { Id = e.Id, Class = e.Class, Model = e.Model, Box = box, DistanceM = Math.Sqrt(d2), RayFrom = from.Value });
+                bool seen = from.HasValue;
+                if (!seen && !settings.Hidden && !isPicked) continue;
+                if (!isPicked) unpickedFound++;
+                found.Add(new OracleDetection
+                {
+                    Id = e.Id, Class = e.Class, Model = e.Model, Box = box,
+                    DistanceM = Math.Sqrt(d2), Seen = seen, RayFrom = seen ? from.Value : e.Sample(0),
+                });
             }
             return found;
         }
@@ -246,25 +273,73 @@ namespace HorusGta
             c == OracleClass.Person ? "person" : c == OracleClass.Vehicle ? "vehicle" : c == OracleClass.Animal ? "animal" : "object";
     }
 
+    /// <summary>Live ray-trace filter received from HORUS via a HORC control datagram.</summary>
+    public struct OracleControlState
+    {
+        public bool People, Vehicles, Animals, Objects;
+        public bool Hidden;
+        public int[] Picked;
+
+        public void ApplyTo(ref OracleSettings settings)
+        {
+            settings.People = People;
+            settings.Vehicles = Vehicles;
+            settings.Animals = Animals;
+            settings.Objects = Objects;
+            settings.Hidden = Hidden;
+        }
+    }
+
     /// <summary>
-    /// The detection datagram (README "Oracle"): one UTF-8 JSON object per drone tick,
-    /// {"v":1,"game_frame":..,"pose_seq":..,"width":..,"height":..,"objects":[{"id":..,"class":..,
-    /// "model":..,"bbox":[x1,y1,x2,y2],"distance_m":..}]}; game_frame and pose_seq are the values
-    /// the camera block gives the same frame, bbox is in pixels of a width x height frame. At most
-    /// 256 objects of about 130 bytes each keep it well inside one UDP datagram.
+    /// The detection and control datagrams (README "Oracle"):
+    /// - Detection (v2): one UTF-8 JSON object per drone tick,
+    ///   {"v":2,"game_frame":..,"pose_seq":..,"width":..,"height":..,"classes":[..],"hidden":..,
+    ///   "picked":[..],"objects":[{"id":..,"class":..,"model":..,"bbox":[x1,y1,x2,y2],
+    ///   "distance_m":..,"seen":..}]}.
+    /// - Control (HORC): magic "HORC" | u32 version 1 | u32 seq | u32 class bits (person 1,
+    ///   vehicle 2, animal 4, object 8) | u32 flags (1 = hidden) | u32 count (0..64) | count x i32
+    ///   picked entity handles; little-endian.
     /// </summary>
     public static class OracleProtocol
     {
-        public const int Version = 1;
+        public const int Version = 2;
+        public const uint ControlVersion = 1;
+        public const int ControlHeaderSize = 24;
+        public const int MaxPicked = 64;
+        static readonly byte[] ControlMagic = { (byte)'H', (byte)'O', (byte)'R', (byte)'C' };
 
-        public static byte[] Encode(StringBuilder b, ulong gameFrame, ulong poseSeq, int width, int height, IList<OracleDetection> found)
+        public static byte[] Encode(StringBuilder b, ulong gameFrame, ulong poseSeq, int width, int height,
+            IList<OracleDetection> found, OracleSettings settings, IReadOnlyList<int> picked = null)
         {
             b.Clear().Append("{\"v\":").Append(Version)
                 .Append(",\"game_frame\":").Append(gameFrame.ToString(CultureInfo.InvariantCulture))
                 .Append(",\"pose_seq\":").Append(poseSeq.ToString(CultureInfo.InvariantCulture))
                 .Append(",\"width\":").Append(width.ToString(CultureInfo.InvariantCulture))
                 .Append(",\"height\":").Append(height.ToString(CultureInfo.InvariantCulture))
-                .Append(",\"objects\":[");
+                .Append(",\"classes\":[");
+            bool firstClass = true;
+            void AddClass(bool on, string name)
+            {
+                if (!on) return;
+                if (!firstClass) b.Append(',');
+                firstClass = false;
+                b.Append('"').Append(name).Append('"');
+            }
+            AddClass(settings.People, "person");
+            AddClass(settings.Vehicles, "vehicle");
+            AddClass(settings.Animals, "animal");
+            AddClass(settings.Objects, "object");
+            b.Append("],\"hidden\":").Append(settings.Hidden ? "true" : "false")
+                .Append(",\"picked\":[");
+            if (picked != null)
+            {
+                for (int i = 0; i < picked.Count; i++)
+                {
+                    if (i > 0) b.Append(',');
+                    b.Append(picked[i].ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            b.Append("],\"objects\":[");
             for (int i = 0; i < found.Count; i++)
             {
                 var d = found[i];
@@ -275,11 +350,95 @@ namespace HorusGta
                     .Append(",\"bbox\":[").Append(Px(d.Box.X1)).Append(',').Append(Px(d.Box.Y1)).Append(',')
                     .Append(Px(d.Box.X2)).Append(',').Append(Px(d.Box.Y2))
                     .Append("],\"distance_m\":").Append(Math.Round(d.DistanceM, 2).ToString("0.##", CultureInfo.InvariantCulture))
+                    .Append(",\"seen\":").Append(d.Seen ? "true" : "false")
                     .Append('}');
             }
             return Encoding.UTF8.GetBytes(b.Append("]}").ToString());
         }
 
+        /// <summary>Decode one HORC control datagram; false on bad magic, version, flags, count or length.</summary>
+        public static bool TryDecodeControl(byte[] data, int length, out uint seq, out OracleControlState state)
+        {
+            seq = 0;
+            state = default;
+            if (data == null || length < ControlHeaderSize || data.Length < length) return false;
+            for (int i = 0; i < 4; i++) if (data[i] != ControlMagic[i]) return false;
+            if (ReadU32(data, 4) != ControlVersion) return false;
+            seq = ReadU32(data, 8);
+            uint classBits = ReadU32(data, 12);
+            uint flags = ReadU32(data, 16);
+            uint count = ReadU32(data, 20);
+            if ((classBits & ~0xFu) != 0 || (flags & ~1u) != 0 || count > MaxPicked) return false;
+            if (length != ControlHeaderSize + 4 * (int)count) return false;
+            var ids = count == 0 ? Array.Empty<int>() : new int[count];
+            var unique = count > 1 ? new List<int>((int)count) : null;
+            var seen = count > 1 ? new HashSet<int>() : null;
+            for (int i = 0; i < (int)count; i++)
+            {
+                int id = unchecked((int)ReadU32(data, ControlHeaderSize + 4 * i));
+                if (unique != null) { if (seen.Add(id)) unique.Add(id); }
+                else ids[i] = id;
+            }
+            state = new OracleControlState
+            {
+                People = (classBits & 1u) != 0,
+                Vehicles = (classBits & 2u) != 0,
+                Animals = (classBits & 4u) != 0,
+                Objects = (classBits & 8u) != 0,
+                Hidden = (flags & 1u) != 0,
+                Picked = unique != null ? unique.ToArray() : ids,
+            };
+            return true;
+        }
+
+        static uint ReadU32(byte[] d, int i) =>
+            (uint)(d[i] | (d[i + 1] << 8) | (d[i + 2] << 16) | (d[i + 3] << 24));
+
         static string Px(double v) => Math.Round(v, 1).ToString("0.#", CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>
+    /// Non-blocking UDP listener for HORC control datagrams ([oracle] control); the caller drains it
+    /// once per drone tick and the last valid datagram wins.
+    /// </summary>
+    public sealed class OracleControlChannel : IDisposable
+    {
+        readonly Socket socket;
+        readonly byte[] buffer = new byte[OracleProtocol.ControlHeaderSize + 4 * OracleProtocol.MaxPicked + 16];
+        EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+
+        public OracleControlChannel(string bind, int port)
+        {
+            socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp) { Blocking = false };
+            try { socket.Bind(new IPEndPoint(IPAddress.Parse(bind), port)); }
+            catch { socket.Close(); throw; }
+        }
+
+        public long Received { get; private set; }
+        public long Rejected { get; private set; }
+        public int LocalPort => ((IPEndPoint)socket.LocalEndPoint).Port;
+
+        /// <summary>Drain waiting datagrams; returns true with the latest valid state when at least one arrived.</summary>
+        public bool Drain(out OracleControlState latest)
+        {
+            latest = default;
+            bool got = false;
+            while (socket.Available > 0)
+            {
+                int n;
+                try { n = socket.ReceiveFrom(buffer, ref from); }
+                catch (SocketException) { break; }
+                if (OracleProtocol.TryDecodeControl(buffer, n, out _, out var state))
+                {
+                    latest = state;
+                    got = true;
+                    Received++;
+                }
+                else Rejected++;
+            }
+            return got;
+        }
+
+        public void Dispose() { try { socket.Close(); } catch { } }
     }
 }

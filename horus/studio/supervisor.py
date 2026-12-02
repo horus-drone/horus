@@ -1175,6 +1175,46 @@ class StudioSupervisor:
                 return resp.json()
         return {"status": "stopped", "message": "No running session."}
 
+    async def oracle_status(self) -> dict[str, Any]:
+        """Read live GTA game-truth ray-tracing settings and entities from the active Drone board."""
+        internal_url = self._internal_mcp_url()
+        token = self._active_mcp_token
+        if self._state.lifecycle != "running" or not internal_url or not token:
+            return {"available": False}
+        base = internal_url.rstrip("/")
+        url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/oracle"
+        try:
+            resp = await self._http_client.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=2.0)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            pass
+        return {"available": False}
+
+    async def update_oracle(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Push GTA ray-tracing class/entity/hidden/forget updates to the active Drone board."""
+        internal_url = self._internal_mcp_url()
+        token = self._active_mcp_token
+        if self._state.lifecycle != "running" or not internal_url or not token:
+            return {"available": False}
+        base = internal_url.rstrip("/")
+        url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/oracle"
+        resp = await self._http_client.post(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            json=dict(payload),
+            timeout=3.0,
+        )
+        if resp.status_code == 400:
+            try:
+                detail = resp.json().get("error") or resp.text
+            except Exception:
+                detail = resp.text
+            raise ValueError(str(detail))
+        if resp.status_code == 200:
+            return resp.json()
+        raise RuntimeError(f"Drone board returned HTTP {resp.status_code} for /horus/oracle")
+
     async def test_ai(self) -> dict[str, Any]:
         return await asyncio.to_thread(test_ai_connection, self.settings_store)
 
