@@ -68,6 +68,9 @@ async def _build_idle_tools(
         ctx_param, *params = sig.parameters
         _stub.__signature__ = sig.replace(parameters=[sig.parameters[p] for p in params])  # type: ignore[attr-defined]
         _stub.__annotations__ = {k: v for k, v in fn.__annotations__.items() if k != ctx_param}
+        # Match the live board (horus.mcp_server.context.ToolContext.tool): JSON tools deliver
+        # one text envelope instead of FastMCP's {"result": "<json>"} structured wrapping.
+        opts.setdefault("structured_output", False)
         mcp.tool(**opts)(_stub)
 
     for fn in (
@@ -126,7 +129,7 @@ async def _build_idle_tools(
         autonomy_tools.yaw_and_scan,
         autonomy_tools.capture_snapshot,
     ):
-        _register_fn(fn, structured_output=False)
+        _register_fn(fn)
 
     policy = RolePolicy()
     cs = "autonomy" if control_system == "autonomy" else "classic"

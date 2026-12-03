@@ -52,6 +52,7 @@ AUTONOMY_TOOLS = frozenset({
     "clear_target_lock",
     "get_drone_state",
     "measure_distance",
+    "zoom_frame",
     "capture_snapshot",
 })
 # Classic-only discrete perception/grounding tools hidden from list_tools() in Autonomous Vision Mode.

@@ -1,8 +1,9 @@
 """Procedural invariants for generated outdoor worlds.
 
-Every property is checked over many seeds of both world kinds (plus the canonical worlds),
-so a regression in any sampler, builder, scenario writer or planner shows up as a concrete
-failing seed. ``HORUS_WORLDGEN_SEEDS`` widens the sweep (e.g. ``=200`` for harsh runs).
+Every property is checked over both world kinds (plus the canonical worlds), so a regression
+in any sampler, builder, scenario writer or planner shows up as a concrete failing seed. The
+default seed sweep is deliberately small to keep the developer suite quick;
+``HORUS_WORLDGEN_SEEDS=8`` (or more) widens it for release and harsh runs.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ from sim.worldgen.people import PERSON_ASSETS
 from sim.worldgen.plan import Ground
 
 ROOT = Path(__file__).resolve().parents[1]
-SEEDS = range(1, int(os.environ.get("HORUS_WORLDGEN_SEEDS", "8")) + 1)
+SEEDS = range(1, int(os.environ.get("HORUS_WORLDGEN_SEEDS", "2")) + 1)
 WORLDS = [(kind, seed) for kind in ("forest", "urban") for seed in SEEDS]
 CANONICAL = [("forest", None), ("urban", None)]
 # Canonical worlds keep the 60 m actor inset they shipped with; generated worlds carry their
@@ -127,12 +128,17 @@ def test_canonical_build_reproduces_committed_world(kind):
 
 
 @pytest.mark.parametrize("kind", ["forest", "urban"])
-def test_generation_is_deterministic_and_seed_sensitive(kind):
-    first = build_world(kind, 11, procedural=True, textures=False)
-    again = build_world(kind, 11, procedural=True, textures=False)
-    other = build_world(kind, 12, procedural=True, textures=False)
-    assert (first.sdf, first.scenario_yaml, first.manifest) == (again.sdf, again.scenario_yaml, again.manifest)
-    assert [p["position"] for p in first.manifest["people"]] != [p["position"] for p in other.manifest["people"]]
+def test_generation_is_deterministic_and_seed_sensitive(kind, worlds):
+    # The seed-1 world is already built and cached for the other invariant tests; rebuild it once
+    # and compare every emitted artifact against the cached copy.
+    cached = worlds(kind, 1)
+    again = build_world(kind, 1, procedural=True, textures=False)
+    assert again.sdf == cached.sdf_path.read_text()
+    assert again.scenario_yaml == cached.scenario_path.read_text()
+    assert again.manifest == cached.manifest
+    # Seed sensitivity uses the cached seed-1 and seed-2 worlds, so no extra generation is paid.
+    other = worlds(kind, 2)
+    assert [p["position"] for p in cached.manifest["people"]] != [p["position"] for p in other.manifest["people"]]
 
 
 @_all(WORLDS + CANONICAL)
@@ -257,14 +263,24 @@ def test_procedural_forest_scenery_matches_the_design(worlds, kind, seed):
             assert math.hypot(tree["x"] - cx, tree["y"] - cy) >= radius, \
                 f"{w.label}: {tree['name']} stands inside clearing ({cx:.0f}, {cy:.0f})"
 
-    # The scenery sidecar covers every tree instance with at least one proxy.
+    # The scenery sidecar covers every tree instance with at least one proxy. Index the proxies
+    # by a 1 m cell so the check stays linear instead of scanning thousands of proxies per tree.
     sidecar = json.loads((w.manifest_path.parent / f"{w.label}.scenery.json").read_text())
     proxies = sidecar["proxies"]
     assert len(proxies) >= len(trees), f"{w.label}: {len(proxies)} proxies for {len(trees)} trees"
+    proxy_cells: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    for proxy in proxies:
+        px, py = float(proxy["transform"][0]), float(proxy["transform"][1])
+        proxy_cells.setdefault((math.floor(px), math.floor(py)), []).append((px, py))
     for tree in trees:
-        assert any(math.hypot(proxy["transform"][0] - tree["x"],
-                              proxy["transform"][1] - tree["y"]) < 0.05 for proxy in proxies), \
-            f"{w.label}: no sidecar proxy at {tree['name']} ({tree['x']:.1f}, {tree['y']:.1f})"
+        cx, cy = math.floor(tree["x"]), math.floor(tree["y"])
+        found = any(
+            math.hypot(px - tree["x"], py - tree["y"]) < 0.05
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for px, py in proxy_cells.get((cx + dx, cy + dy), ())
+        )
+        assert found, f"{w.label}: no sidecar proxy at {tree['name']} ({tree['x']:.1f}, {tree['y']:.1f})"
 
 
 @_all([("forest", seed) for seed in SEEDS])

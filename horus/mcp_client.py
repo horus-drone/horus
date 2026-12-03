@@ -46,8 +46,10 @@ def raise_for_error(result: Any, name: str = "tool call") -> None:
 def tool_json(result: Any, name: str = "tool call") -> Any:
     """Decode a HORUS tool result: its JSON text block, else FastMCP structured content.
 
-    FastMCP wraps a ``str`` return as ``{"result": "<json>"}`` structured content next to the
-    same text block. Errors raise ``RuntimeError``; missing or malformed JSON raises ``ValueError``.
+    The Drone board registers its JSON tools unstructured, so the text block is the payload.
+    Older boards (or a tool registered with structured output) wrap a ``str`` return as
+    ``{"result": "<json>"}``; that fallback is still accepted. Errors raise ``RuntimeError``;
+    missing or malformed JSON raises ``ValueError``.
     """
     raise_for_error(result, name)
     text = tool_text(result)

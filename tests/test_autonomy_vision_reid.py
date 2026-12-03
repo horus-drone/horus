@@ -461,6 +461,32 @@ def test_vision_engine_dam4sam_lock_out_of_view_and_auto_reacquire() -> None:
     assert fake.reset_calls == 1
 
 
+def test_agent_snapshot_marks_stay_outside_the_subject() -> None:
+    """An agent snapshot may mark the lock but must not paint over the subject."""
+    raw = np.full((240, 320, 3), 40, dtype=np.uint8)
+    raw[80:160, 120:200] = (0, 200, 255)
+    mask = np.zeros((240, 320), dtype=bool)
+    mask[80:160, 120:200] = True
+    target = TrackedTarget(
+        track_id=7,
+        description="person in yellow shirt",
+        bbox_norm=(0.375, 0.333, 0.625, 0.667),
+        bbox_xyxy=(120.0, 80.0, 200.0, 160.0),
+        center_norm=(0.5, 0.5),
+        area_frac=0.1,
+        tracking_score=0.93,
+        distance_m=3.2,
+        bearing_deg=0.0,
+        mask=mask,
+        lock_anim_frame=2,
+    )
+    snap = render_hud_frame(raw, target, phase="locked", show_status=False)
+    # No mask tint, center dot, tether or filled box over the body.
+    assert np.array_equal(snap[100:140, 140:180], raw[100:140, 140:180])
+    # Thin corner marks are still drawn outside the body.
+    assert not np.array_equal(snap, raw)
+
+
 def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
     raw = _synthetic_scene(160, 120)
 
@@ -489,7 +515,7 @@ def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
     assert hud_img.shape == raw.shape
     assert not np.array_equal(hud_img, raw)
 
-    # Out-of-view target renders status pill without drawing a fake box over raw scene
+    # Out-of-view target renders a status line without drawing a fake box over the raw scene
     oov_target = TrackedTarget(
         track_id=3,
         description="person in red shirt",
@@ -507,7 +533,7 @@ def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
     )
     oov_frame = render_hud_frame(raw, oov_target, phase="out_of_view")
     assert oov_frame.shape == raw.shape
-    # Bottom status pill is drawn, while scene quadrants outside pills/crosshair have no fake bbox
+    # The bottom status line is drawn, while the scene away from the box stays untouched
     assert not np.array_equal(oov_frame[-42:, :], raw[-42:, :])
     assert np.array_equal(oov_frame[40:95, 200:310], raw[40:95, 200:310])
 
@@ -541,7 +567,7 @@ def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
     assert grid_img.shape == raw.shape
     assert not np.array_equal(grid_img, raw)
 
-    # 2x2 compass panorama -> 960x540 JPEG
+    # 2x2 compass panorama -> 1280x960 JPEG, with each tile kept at camera resolution
     views = [
         (0.0, 0.0, _synthetic_scene(160, 120), 12.4),
         (90.0, 90.0, _synthetic_scene(100, 120), 1.1),
@@ -551,7 +577,7 @@ def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
     pano = build_compass_panorama(views)
     assert pano.startswith(b"\xff\xd8\xff")
     pano_img = cv2.imdecode(np.frombuffer(pano, dtype=np.uint8), cv2.IMREAD_COLOR)
-    assert pano_img.shape[:2] == (540, 960)
+    assert pano_img.shape[:2] == (960, 1280)
 
 
 def test_pinhole_angles_capture_attitude_and_depth_scale_calibrator() -> None:

@@ -56,14 +56,53 @@ COORD_GUIDE_TEXT = (
     "without moving, or lock_target(point=[x, y], frame_id=...) to hold a lock without flying."
 )
 
+ZOOM_COORD_GUIDE_TEXT = (
+    "ZOOM COORDINATE CONTRACT: this JPEG is a digital zoom of one camera frame, not a new camera "
+    "view. `crop_norm` is the crop in the original frame's normalized coordinates [x0, y0, x1, y1]. "
+    "A point [u, v] in this zoomed image maps back to the original frame as "
+    "x = x0 + u*(x1-x0), y = y0 + v*(y1-y0). `lock_point` is the original-frame point you asked to "
+    "inspect; `crop_center` is the center of the crop (they differ when the crop is slid inward at "
+    "a frame edge). If the target is visible, call lock_target(point=lock_point, "
+    "frame_id=<frame_id>, coord_space='norm'); to lock a different spot, map it with `crop_norm` "
+    "first. To inspect another area, call zoom_frame(point=[x, y], frame_id=<frame_id>, zoom=...). "
+    "Never pass a point read from the zoomed image to lock_target without mapping it."
+)
+
 # Default timeout before an out-of-view DAM4SAM track escalates to VLM re-anchor or target_lost.
 OUT_OF_VIEW_TIMEOUT_S = 6.0
+
+# How long an approach may command forward motion without EKF travel or visual closure before
+# it reports `stalled`. Tests shorten this; flight keeps the conservative five seconds.
+APPROACH_STALL_WINDOW_S = 5.0
 
 # SAM 2.1 drifts to a similar-coloured patch when the seed mask is only a few pixels, which is
 # worse than a loud no_lock: the agent would fly to the wrong place and still see status=success.
 # Reject seeds below these bounds and tell the agent to move closer first.
 MIN_SEED_AREA_FRAC = 0.0005
 MIN_SEED_BOX_PX = 6.0
+
+
+def _world_pose_from_ray(
+    pose: Any,
+    distance_m: float | None,
+    world_yaw_deg: float | None,
+    pitch_deg: float | None,
+) -> dict[str, float] | None:
+    """Estimated target NED pose from the drone pose, fused distance and target ray angles.
+
+    This is the same projection ``measure_distance`` uses, so an approach result can report the
+    target's world position without a second tool call.
+    """
+    if pose is None or distance_m is None or world_yaw_deg is None:
+        return None
+    pitch = math.radians(max(-85.0, min(45.0, float(pitch_deg or 0.0))))
+    horizontal = float(distance_m) * math.cos(pitch)
+    yaw = math.radians(float(world_yaw_deg))
+    return {
+        "north_m": round(float(pose.north_m) + horizontal * math.cos(yaw), 2),
+        "east_m": round(float(pose.east_m) + horizontal * math.sin(yaw), 2),
+        "up_m": round(float(pose.up_m) + float(distance_m) * math.sin(pitch), 2),
+    }
 
 
 def _normalize_agent_coords_ex(
@@ -400,12 +439,19 @@ class AutonomySkills:
         return _result("cleared", "Target lock cleared.")
 
     def _current_heading_deg(self) -> float:
+        """Current compass heading (0 = north, clockwise).
+
+        Telemetry ``heading_deg`` is authoritative; the local NED ``Pose`` carries only
+        north/east/up, so using ``pose.yaw_deg`` here silently returned 0 and mislabeled every
+        panorama tile's compass heading.
+        """
         telem = self.controller.flight.telemetry()
+        heading = getattr(telem, "heading_deg", None)
+        if isinstance(heading, (int, float)) and not isinstance(heading, bool):
+            return float(heading) % 360.0
         pose = getattr(telem, "pose", None)
-        if pose is None:
-            return 0.0
-        yaw = getattr(pose, "yaw_deg", None)
-        return float(yaw) % 360.0 if yaw is not None else 0.0
+        yaw = getattr(pose, "yaw_deg", None) if pose is not None else None
+        return float(yaw) % 360.0 if isinstance(yaw, (int, float)) and not isinstance(yaw, bool) else 0.0
 
     def _current_gimbal_angles(self) -> tuple[float, float] | None:
         if self.gimbal is None:
@@ -599,7 +645,7 @@ class AutonomySkills:
 
     def _summarize_compass_views(
         self,
-        raw_views: Sequence[tuple[float, float, np.ndarray, float | None]],
+        raw_views: Sequence[tuple[float, float, int, np.ndarray, float | None]],
     ) -> tuple[bytes | None, list[dict[str, Any]], float | None]:
         """Downsample to up to 4 evenly spaced views, render 2x2 panorama JPEG, and find best open heading."""
         if not raw_views:
@@ -610,14 +656,22 @@ class AutonomySkills:
         else:
             chosen = list(raw_views)
 
-        panorama = build_compass_panorama(chosen)
+        panorama = build_compass_panorama([(hdg, rel, bgr, clr) for hdg, rel, _fid, bgr, clr in chosen])
+        # build_compass_panorama always renders four 640x480 tiles into a 1280x960 2x2 JPEG,
+        # resizing each source frame to that tile size.
+        tile_w, tile_h = 640, 480
+        tile_origins = [(0, 0), (tile_w, 0), (0, tile_h), (tile_w, tile_h)]
         summary: list[dict[str, Any]] = []
         best_heading: float | None = None
         best_clear = -1.0
-        for hdg, rel, _, clr in chosen:
+        for idx, (hdg, rel, frame_id, _, clr) in enumerate(chosen):
+            origin = tile_origins[idx] if idx < len(tile_origins) else (0, 0)
             summary.append({
                 "heading_deg": round(hdg, 1),
                 "relative_deg": round(rel, 1),
+                "frame_id": int(frame_id),
+                "tile_origin_px": [int(origin[0]), int(origin[1])],
+                "tile_size_px": [int(tile_w), int(tile_h)],
                 "clearance_m": None if clr is None else round(clr, 2),
             })
             if clr is not None and clr > best_clear:
@@ -631,7 +685,12 @@ class AutonomySkills:
         pitch_deg: float = -15.0,
         environment: Literal["indoor", "outdoor"] | None = None,
     ) -> dict[str, Any]:
-        """Capture an annotated 2x2 compass panorama (0 cloud spotter calls) with Depth Anything V2 clearances."""
+        """Capture an annotated 2x2 compass panorama (0 cloud spotter calls) with Depth Anything V2 clearances.
+
+        Each view's source frame is pinned and reported as ``frame_id``, so an agent can call
+        ``zoom_frame(point=[x, y], frame_id=<view frame_id>, zoom=4)`` on a tile without turning
+        the drone back. The stitched panorama JPEG itself is not a camera frame and has no frame_id.
+        """
         cancel = self._begin_skill("look_around", environment)
         try:
             not_ready = self._prepare_airborne_flight(cancel)
@@ -642,7 +701,7 @@ class AutonomySkills:
             self.vision.set_hud_state("scanning", f"{n}-view look around")
             self._point_gimbal_smooth(float(pitch_deg), 0.0, speed_deg_s=60.0)
 
-            views: list[tuple[float, float, np.ndarray, float | None]] = []
+            views: list[tuple[float, float, int, np.ndarray, float | None]] = []
             start_hdg = self._current_heading_deg()
             step_deg = 360.0 / float(n)
 
@@ -658,7 +717,10 @@ class AutonomySkills:
                 rel = round(i * step_deg, 1)
                 if hdg == start_hdg and i > 0:
                     hdg = (start_hdg + rel) % 360.0
-                views.append((hdg, rel, snap.bgr_frame.copy(), snap.clearance_m))
+                # Keep each tile's source frame so an agent can zoom that view later without
+                # turning the drone back; the stitched panorama itself is not a camera frame.
+                self.vision.pin_frame(snap.frame_id)
+                views.append((hdg, rel, int(snap.frame_id), snap.bgr_frame.copy(), snap.clearance_m))
                 if i + 1 < n:
                     err = self._yaw_step(cancel, step_deg)
                     if err == "pilot_override":
@@ -684,6 +746,14 @@ class AutonomySkills:
                 extra={
                     "views": view_summary,
                     "best_open_heading_deg": best_heading,
+                    "next": (
+                        "views[] is in panorama order and reports tile_origin_px/tile_size_px: "
+                        "top-left (0,0), top-right (640,0), bottom-left (0,480), bottom-right "
+                        "(640,480) for 640x480 tiles. To zoom a tile, subtract its origin from the "
+                        "panorama pixel, divide by its tile size to get [x, y] within that tile, and "
+                        "call zoom_frame(point=[x, y], frame_id=<views[i].frame_id>, zoom=4). "
+                        "The stitched panorama itself has no frame_id."
+                    ),
                 },
             )
         finally:
@@ -1057,7 +1127,7 @@ class AutonomySkills:
 
             sector_steps = 6 if scan_360 else 1
             step_yaw_deg = 60.0
-            views: list[tuple[float, float, np.ndarray, float | None]] = []
+            views: list[tuple[float, float, int, np.ndarray, float | None]] = []
             start_hdg = self._current_heading_deg()
 
             for step in range(sector_steps):
@@ -1074,7 +1144,8 @@ class AutonomySkills:
                 hdg = self._current_heading_deg()
                 if step > 0 and hdg == start_hdg:
                     hdg = (start_hdg + rel) % 360.0
-                views.append((hdg, rel, snap.bgr_frame.copy(), snap.clearance_m))
+                self.vision.pin_frame(snap.frame_id)
+                views.append((hdg, rel, int(snap.frame_id), snap.bgr_frame.copy(), snap.clearance_m))
 
                 # Skip calling the cloud spotter if facing a close blank wall outdoors
                 if (
@@ -1149,6 +1220,14 @@ class AutonomySkills:
                 extra={
                     "views": view_summary,
                     "best_open_heading_deg": best_heading,
+                    "next": (
+                        "views[] is in panorama order and reports tile_origin_px/tile_size_px: "
+                        "top-left (0,0), top-right (640,0), bottom-left (0,480), bottom-right "
+                        "(640,480) for 640x480 tiles. To zoom a tile, subtract its origin from the "
+                        "panorama pixel, divide by its tile size to get [x, y] within that tile, and "
+                        "call zoom_frame(point=[x, y], frame_id=<views[i].frame_id>, zoom=4). "
+                        "The stitched panorama itself has no frame_id."
+                    ),
                 },
             )
         finally:
@@ -1878,14 +1957,14 @@ class AutonomySkills:
                         stall_window_start = now
                         stall_start_dist = dist_m
                         stall_start_pose = cur_ne
-                    elif (now - stall_window_start) > 5.0:
+                    elif (now - stall_window_start) > APPROACH_STALL_WINDOW_S:
                         self.controller.stop_and_hover()
                         self.vision.set_hud_state("stalled")
                         snap_jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase="stalled")
                         self._emit("forward_stalled", f"Forward progress stalled at {dist_m:.2f}m", {"distance_m": dist_m})
                         return _result(
                             "stalled",
-                            f"ArduCopter failed to close distance toward `{target.description}` (<0.5m EKF motion and <0.4m closure over 5s; currently {dist_m:.2f}m away). Inspect the snapshot and reroute.",
+                            f"ArduCopter failed to close distance toward `{target.description}` (<0.5m EKF motion and <0.4m closure over {APPROACH_STALL_WINDOW_S:g}s; currently {dist_m:.2f}m away). Inspect the snapshot and reroute.",
                             lock=self.lock_info(),
                             snapshot_jpeg=snap_jpeg,
                             cloud_calls=calls,
@@ -1923,9 +2002,13 @@ class AutonomySkills:
                             "effective_max_distance_m": round(effective_max_m, 2),
                             "tracking_score": round(target.tracking_score, 3),
                             "standoff_clamped": bool(initial_standoff_clamped or clamped),
+                            "world_pose": _world_pose_from_ray(
+                                t_pose, dist_m, est_world_yaw, ray_pitch_deg
+                            ),
                         }
                         with self._state_lock:
                             self._lock_info = lock
+                        self.vision.pin_frame(snap.frame_id)
                         self._emit(
                             "arrived",
                             f"Arrived {dist_m:.2f}m from #{target.track_id} ({target.description})",
@@ -1947,6 +2030,14 @@ class AutonomySkills:
                                 "traveled_m": lock["traveled_m"],
                                 "distance_m": lock["distance_m"],
                                 "horizontal_distance_m": lock["horizontal_distance_m"],
+                                "frame_id": snap.frame_id,
+                                "image_size": [int(w_px), int(h_px)],
+                                "next": (
+                                    "Find complete. Do NOT fly a new search leg. If the lock box "
+                                    "looks small or partly hidden, call "
+                                    f"zoom_frame(bbox={[round(float(v), 4) for v in target.bbox_norm]}, "
+                                    f"frame_id={snap.frame_id}, zoom=4) once to confirm identity, then report."
+                                ),
                             },
                         )
                 else:
@@ -1973,6 +2064,9 @@ class AutonomySkills:
                     "effective_max_distance_m": round(effective_max_m, 2),
                     "tracking_score": round(target.tracking_score, 3),
                     "standoff_clamped": bool(initial_standoff_clamped or clamped),
+                    "world_pose": _world_pose_from_ray(
+                        t_pose, dist_m, est_world_yaw, ray_pitch_deg
+                    ),
                 }
                 with self._state_lock:
                     self._lock_info = lock
@@ -2184,6 +2278,117 @@ class AutonomySkills:
             cloud_calls=calls,
         )
 
+    def _already_in_approach_band(
+        self,
+        effective_stop_m: float,
+        effective_max_m: float,
+        *,
+        initial_standoff_clamped: bool,
+    ) -> dict[str, Any] | None:
+        """Return a success result without flying when the lock is already inside the stop band.
+
+        ``approach_target`` promises to stop anywhere in ``[stop_distance_m, max_distance_m]``. If
+        the lock is already there (the common case after ``lock_target``), flying another leg can
+        only move the drone away from the target or make a partially hidden target look different.
+        """
+        snap = self.vision.latest_snapshot()
+        target = snap.locked_target if snap is not None and snap.locked_target is not None else self.vision.locked_target()
+        if snap is None or target is None or target.distance_m is None:
+            return None
+        if (
+            getattr(target, "tracker_state", "tracking") == "out_of_view"
+            or not getattr(target, "visible", True)
+            or getattr(target, "health", "healthy") == "out_of_view"
+        ):
+            return None
+        try:
+            dist = float(target.distance_m)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(dist) or dist <= 0.0:
+            return None
+        cur_g = self._current_gimbal_angles()
+        pitch_raw = getattr(snap, "capture_gimbal_pitch_deg", None)
+        if pitch_raw is None and cur_g is not None:
+            pitch_raw = cur_g[0]
+        try:
+            pitch = float(pitch_raw) if pitch_raw is not None else 0.0
+        except (TypeError, ValueError):
+            pitch = 0.0
+        horiz = dist * math.cos(math.radians(max(-85.0, min(45.0, pitch))))
+        effective_min_m = max(1.0, effective_stop_m - 0.35)
+        if not (effective_min_m <= horiz <= effective_max_m):
+            return None
+
+        telem = self.controller.flight.telemetry()
+        t_pose = getattr(telem, "pose", None)
+        heading = getattr(snap, "capture_heading_deg", None)
+        if heading is None:
+            heading = getattr(telem, "heading_deg", None)
+        gimbal_yaw = getattr(snap, "capture_gimbal_yaw_deg", None)
+        if gimbal_yaw is None:
+            gimbal_yaw = cur_g[1] if cur_g is not None else 0.0
+        h_f, w_f = snap.bgr_frame.shape[:2]
+        dx_deg, dy_deg = pixel_offset_to_angles_deg(
+            target.center_norm[0] - 0.5,
+            target.center_norm[1] - 0.5,
+            self._hfov_deg,
+            w_f,
+            h_f,
+        )
+        world_yaw = (
+            wrap_angle_deg(float(heading) + float(gimbal_yaw) + dx_deg)
+            if isinstance(heading, (int, float)) and not isinstance(heading, bool)
+            else None
+        )
+        lock = {
+            "lock_kind": "track",
+            "track_id": target.track_id,
+            "description": target.description,
+            "distance_m": round(dist, 2),
+            "horizontal_distance_m": round(horiz, 2),
+            "traveled_m": 0.0,
+            "effective_stop_distance_m": round(effective_stop_m, 2),
+            "effective_max_distance_m": round(effective_max_m, 2),
+            "tracking_score": round(target.tracking_score, 3),
+            "standoff_clamped": bool(initial_standoff_clamped),
+            "world_pose": _world_pose_from_ray(t_pose, dist, world_yaw, pitch - dy_deg),
+            "already_in_range": True,
+        }
+        with self._state_lock:
+            self._lock_info = lock
+        self.vision.pin_frame(snap.frame_id)
+        self.controller.stop_and_hover()
+        self.vision.set_hud_state("arrived")
+        self._emit(
+            "arrived",
+            f"Already {horiz:.2f}m from #{target.track_id} ({target.description}); no flight needed",
+            lock,
+        )
+        msg = (
+            f"Already at {horiz:.2f}m horizontal ({dist:.2f}m line of sight) from "
+            f"`{target.description}` (#{target.track_id}); inside the stop band, so no flight was needed."
+        )
+        return _result(
+            "success",
+            msg,
+            lock=lock,
+            snapshot_jpeg=render_target_snapshot_jpeg(snap.bgr_frame, target, phase="arrived"),
+            extra={
+                "traveled_m": 0.0,
+                "distance_m": lock["distance_m"],
+                "horizontal_distance_m": lock["horizontal_distance_m"],
+                "already_in_range": True,
+                "frame_id": snap.frame_id,
+                "image_size": [int(w_f), int(h_f)],
+                "next": (
+                    "Find complete. Do NOT fly a new search leg. If the lock box looks small or "
+                    f"partly hidden, call zoom_frame(bbox={[round(float(v), 4) for v in target.bbox_norm]}, "
+                    f"frame_id={snap.frame_id}, zoom=4) once to confirm identity, then report."
+                ),
+            },
+        )
+
     def approach_target(
         self,
         description: str | None = None,
@@ -2205,7 +2410,7 @@ class AutonomySkills:
             not_ready = self._prepare_airborne_flight(cancel)
             if not_ready is not None:
                 return not_ready
-            eff_dist, _eff_max, initial_clamped = self._apply_env_and_bounds(
+            eff_dist, eff_max, initial_clamped = self._apply_env_and_bounds(
                 stop_distance_m, max_distance_m, description, base_classes
             )
             c, err_res = self._ensure_lock_for_motion(
@@ -2220,6 +2425,15 @@ class AutonomySkills:
             calls += c
             if err_res is not None:
                 return err_res
+            early = self._already_in_approach_band(
+                eff_dist,
+                eff_max,
+                initial_standoff_clamped=initial_clamped,
+            )
+            if early is not None:
+                early["cloud_calls"] = calls
+                early["gemini_calls"] = calls
+                return early
             active_desc = (description or (self.vision.locked_target().description if self.vision.locked_target() else "") or None)
             res = self._run_pid_loop(
                 skill_name="approach_target",
@@ -2628,6 +2842,180 @@ class AutonomySkills:
         return _result(
             "success",
             "Depth measurements: " + (", ".join(parts) if parts else "ok") + ".",
+            snapshot_jpeg=jpeg,
+            extra=extra,
+        )
+
+    def zoom_frame(
+        self,
+        point: Sequence[float] | None = None,
+        bbox: Sequence[float] | None = None,
+        frame_id: int | None = None,
+        zoom: float = 4.0,
+        coord_space: str = "norm",
+        include_image: bool = True,
+    ) -> dict[str, Any]:
+        """Digitally magnify part of a camera frame without flying.
+
+        A person at 10-20 m is only a few tens of pixels in the wide 640x480 view, so colour and
+        posture are ambiguous. This crops the requested point/bbox from the inspected frame (or
+        the live frame), upscales it to 640x480 and returns the original-frame mapping. It is
+        read-only and keeps the frame pinned for a following ``lock_target``.
+        """
+        latest = self.vision.latest_snapshot()
+        if latest is None:
+            return _result("error", "Waiting for camera frame.", error_kind="no_frame")
+
+        capture: VisionSnapshot | None = latest
+        bgr = latest.bgr_frame
+        depth = latest.depth_map_m
+        resolved_frame_id = int(latest.frame_id)
+        if frame_id is not None:
+            resolved_frame_id = int(frame_id)
+            frame = self.vision.get_frame_by_id(resolved_frame_id)
+            if frame is None:
+                return _result(
+                    "stale_frame",
+                    (
+                        "The inspected frame is no longer retained; capture_snapshot() again "
+                        "and zoom the new frame."
+                    ),
+                    error_kind="stale_frame",
+                    extra={
+                        "requested_frame_id": resolved_frame_id,
+                        "current_frame_id": int(latest.frame_id),
+                    },
+                )
+            bgr, depth = frame
+            capture = None
+        self.vision.pin_frame(resolved_frame_id)
+        if getattr(bgr, "size", 0) == 0:
+            return _result("error", "The requested frame has no image.", error_kind="no_frame")
+
+        try:
+            norm_point, norm_bbox, space_used = _normalize_agent_coords_ex(
+                point, bbox, bgr.shape, coord_space
+            )
+        except ValueError as exc:
+            return _result("error", str(exc), error_kind="invalid_coords")
+
+        h_f, w_f = bgr.shape[:2]
+        if norm_bbox is not None:
+            target_x = 0.5 * (norm_bbox[0] + norm_bbox[2])
+            target_y = 0.5 * (norm_bbox[1] + norm_bbox[3])
+            half = max(norm_bbox[2] - norm_bbox[0], norm_bbox[3] - norm_bbox[1]) * 0.5
+            half = max(half * 1.25, 0.5 / 8.0)
+        elif norm_point is not None:
+            target_x, target_y = norm_point
+            half = 0.5 / max(1.0, min(8.0, float(zoom)))
+        else:
+            target_x, target_y = 0.5, 0.5
+            half = 0.5 / max(1.0, min(8.0, float(zoom)))
+        half = max(0.5 / 8.0, min(0.5, half))
+        # Keep a 4:3 crop (equal normalized halves) and slide it inside the frame at an edge.
+        # ``lock_point`` stays the point the agent asked to inspect, which may sit off-centre
+        # after that slide; ``crop_norm`` maps any point in the zoomed image back.
+        center_x = max(half, min(1.0 - half, target_x))
+        center_y = max(half, min(1.0 - half, target_y))
+        x0, y0, x1, y1 = center_x - half, center_y - half, center_x + half, center_y + half
+        px0, py0 = max(0, int(round(x0 * w_f))), max(0, int(round(y0 * h_f)))
+        px1, py1 = min(w_f, int(round(x1 * w_f))), min(h_f, int(round(y1 * h_f)))
+        if px1 - px0 < 8 or py1 - py0 < 8:
+            return _result(
+                "error",
+                "Zoom crop is smaller than 8 px; choose a larger bbox or a lower zoom.",
+                error_kind="invalid_zoom",
+            )
+        crop = bgr[py0:py1, px0:px1]
+        zoomed = cv2.resize(crop, (640, 480), interpolation=cv2.INTER_CUBIC)
+        actual_zoom = round(0.5 / half, 2)
+
+        lock_point = [round(float(target_x), 4), round(float(target_y), 4)]
+        distance_m: float | None = None
+        depth_stats = None
+        if depth is not None:
+            depth_stats = (
+                sample_bbox_depth(depth, norm_bbox)
+                if norm_bbox is not None
+                else sample_point_depth(depth, (target_x, target_y))
+            )
+            if depth_stats is not None:
+                distance_m = round(float(depth_stats["median_m"]), 2)
+
+        world_pose: dict[str, Any] | None = None
+        if distance_m is not None:
+            telem = self.controller.flight.telemetry()
+            pose = getattr(telem, "pose", None)
+            drone_pose = None
+            if pose is not None:
+                drone_pose = (
+                    float(getattr(pose, "north_m", 0.0)),
+                    float(getattr(pose, "east_m", 0.0)),
+                    float(getattr(pose, "up_m", 0.0)),
+                )
+            heading_deg = getattr(capture, "capture_heading_deg", None) if capture else None
+            if heading_deg is None:
+                heading_deg = self._current_heading_deg()
+            current_gimbal = self._current_gimbal_angles()
+            pitch_deg = (
+                getattr(capture, "capture_gimbal_pitch_deg", None) if capture else None
+            )
+            if pitch_deg is None:
+                pitch_deg = current_gimbal[0] if current_gimbal is not None else 0.0
+            yaw_deg = getattr(capture, "capture_gimbal_yaw_deg", None) if capture else None
+            if yaw_deg is None:
+                yaw_deg = current_gimbal[1] if current_gimbal is not None else 0.0
+            projected = project_image_point_3d(
+                (target_x, target_y),
+                distance_m,
+                hfov_deg=self._hfov_deg,
+                width=w_f,
+                height=h_f,
+                drone_pose=drone_pose,
+                heading_deg=float(heading_deg),
+                gimbal_pitch_deg=float(pitch_deg),
+                gimbal_yaw_deg=float(yaw_deg),
+            )
+            world_pose = projected.get("world_pose")
+
+        jpeg: bytes | None = None
+        if include_image:
+            ok, buffer = cv2.imencode(".jpg", zoomed, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            if not ok:
+                return _result("error", "Failed to encode the zoom image.", error_kind="encode_failed")
+            jpeg = buffer.tobytes()
+
+        extra: dict[str, Any] = {
+            "frame_id": resolved_frame_id,
+            "zoom": actual_zoom,
+            "crop_norm": [round(float(v), 4) for v in (x0, y0, x1, y1)],
+            "lock_point": lock_point,
+            "crop_center": [round(float(center_x), 4), round(float(center_y), 4)],
+            "crop_px": [int(px1 - px0), int(py1 - py0)],
+            "image_size": [int(w_f), int(h_f)],
+            "zoom_image_size": [640, 480],
+            "coord_space": space_used,
+            "distance_m": distance_m,
+            "world_pose": world_pose,
+            "coord_guide": ZOOM_COORD_GUIDE_TEXT,
+            "next": (
+                "If this is the target, call lock_target(point=lock_point, "
+                f"frame_id={resolved_frame_id}, coord_space='norm'). If it is still too small, "
+                "call zoom_frame again with a larger zoom or fly closer with goto/move."
+            ),
+        }
+        if capture is None and world_pose is not None:
+            extra["world_pose_basis"] = (
+                "live vehicle pose; re-measure with measure_distance(frame_id=...) if the drone "
+                "has moved since this frame"
+            )
+        if depth_stats is not None:
+            extra["min_m"] = round(float(depth_stats["min_m"]), 2)
+            extra["max_m"] = round(float(depth_stats["max_m"]), 2)
+            extra["samples"] = int(depth_stats["samples"])
+        return _result(
+            "success",
+            f"Zoomed {actual_zoom:.1f}x around [{lock_point[0]:.2f}, {lock_point[1]:.2f}].",
             snapshot_jpeg=jpeg,
             extra=extra,
         )

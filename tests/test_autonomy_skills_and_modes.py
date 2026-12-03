@@ -175,6 +175,10 @@ class _DummyExecutor:
 
 
 def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Path, monkeypatch) -> None:
+    from horus.autonomy.skills import AutonomySkills
+
+    # The fake airframe does not move, so skip the real 90-degree turn waits between panorama views.
+    monkeypatch.setattr(AutonomySkills, "_yaw_step", lambda self, cancel, step: None)
     store = StudioSettingsStore(tmp_path)
     flight = FakeFlight(mode="GUIDED", armed=True)
     bus = EventBus()
@@ -219,6 +223,7 @@ def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Pat
             assert la["status"] == "success"
             assert la["cloud_calls"] == 0
             assert len(la["views"]) == 4
+            assert all("frame_id" in view for view in la["views"])
             assert grounding.calls_mission == calls_before
 
             # Switch back to Classic Mode
@@ -233,7 +238,13 @@ def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Pat
     mgr.close()
 
 
-def test_locate_not_found_panorama_wall_skip_stall_and_reanchor(tmp_path: Path) -> None:
+def test_locate_not_found_panorama_wall_skip_stall_and_reanchor(tmp_path: Path, monkeypatch) -> None:
+    from horus.autonomy import skills as skills_module
+    from horus.autonomy.skills import AutonomySkills
+
+    # The fake airframe does not move: skip panorama turn waits and shorten the stall window.
+    monkeypatch.setattr(AutonomySkills, "_yaw_step", lambda self, cancel, step: None)
+    monkeypatch.setattr(skills_module, "APPROACH_STALL_WINDOW_S", 0.25)
     flight = FakeFlight(mode="GUIDED", armed=True)
     vision = _FakeVision()
     ctrl = AutonomyFlightController(flight, environment_mode="outdoor")
@@ -422,7 +433,8 @@ def test_studio_system_prompt_endpoint_and_immediate_live_update(tmp_path: Path)
             assert g1.status_code == 200
             d1 = g1.json()
             assert d1["custom_autonomy"] is None
-            assert "DAM4SAM" in d1["default_autonomy"]
+            assert "HORUS drone" in d1["default_autonomy"]
+            assert "capture_snapshot" in d1["default_autonomy"]
 
             custom = "Custom autonomy prompt: search high before descending."
             p1 = await client.put(
@@ -1060,3 +1072,19 @@ def test_approach_target_max_travel_checkpoint_preserves_lock() -> None:
     finally:
         stop.set()
         ctrl.close()
+
+
+def test_world_pose_from_ray_projects_the_fused_target_ray():
+    from horus.autonomy.skills import _world_pose_from_ray
+    from horus.flight import Pose
+
+    pose = Pose(10.0, 20.0, 3.0)
+    # Level, 5 m due north: the target chest is 5 m north at the drone's altitude.
+    assert _world_pose_from_ray(pose, 5.0, 0.0, 0.0) == {
+        "north_m": 15.0, "east_m": 20.0, "up_m": 3.0,
+    }
+    # A 10 m ray due east, 45 deg down: 7.07 m east and 7.07 m below the drone.
+    assert _world_pose_from_ray(pose, 10.0, 90.0, -45.0) == {
+        "north_m": 10.0, "east_m": 27.07, "up_m": -4.07,
+    }
+    assert _world_pose_from_ray(None, 5.0, 0.0, 0.0) is None

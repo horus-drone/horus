@@ -105,10 +105,19 @@ MAX_TURN_SWEEP_DEG = 360.0
 
 
 def _prepare_turn(skill: str, args: dict[str, Any], context: SkillContext) -> Prepared:
-    """Turn in place to ``heading_deg`` (shortest way) or by ``by_deg`` (positive = clockwise)."""
+    """Turn in place to ``heading_deg`` (shortest way) or by ``by_deg``/``delta_yaw_deg``."""
+    by_deg = args.get("by_deg")
+    delta_yaw_deg = args.get("delta_yaw_deg")
+    if by_deg is not None and delta_yaw_deg is not None:
+        raise ValueError("give only one of by_deg or delta_yaw_deg (they are the same relative turn)")
+    if by_deg is None:
+        by_deg = delta_yaw_deg
     absolute = args.get("heading_deg") is not None
-    if absolute == (args.get("by_deg") is not None):
-        raise ValueError("turn needs exactly one of heading_deg or by_deg")
+    if absolute == (by_deg is not None):
+        raise ValueError(
+            "turn needs exactly one of heading_deg (absolute compass) or "
+            "by_deg/delta_yaw_deg (relative)"
+        )
     settings = context.settings
     reasons: list[str] = []
     requested: dict[str, Any] = {}
@@ -116,7 +125,7 @@ def _prepare_turn(skill: str, args: dict[str, Any], context: SkillContext) -> Pr
     if absolute:
         _heading(args, requested, executed)
     else:
-        by = finite_argument(args["by_deg"], "by_deg")
+        by = finite_argument(by_deg, "by_deg")
         bounded = max(-MAX_TURN_SWEEP_DEG, min(MAX_TURN_SWEEP_DEG, by))
         requested["by_deg"], executed["by_deg"] = by, bounded
         if bounded != by:

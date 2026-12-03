@@ -32,6 +32,106 @@ def test_goto_completes_only_at_measured_target_and_enters_guided_hold():
     executor.close()
 
 
+def test_goto_reports_blocked_when_it_stops_closing_on_the_target(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(command_ttl_s=60.0), autostart=False)
+    task_id = executor.submit_skill("goto", {"pose": {"north_m": 20.0, "east_m": 0.0, "up_m": 2.0}})[
+        "task_id"
+    ]
+
+    executor.tick()
+    assert executor.get_task_status(task_id)["status"] == "running"
+    clock[0] += 3.0
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    flight._telemetry.heading_updated_monotonic = clock[0]
+    executor.tick()
+    assert executor.get_task_status(task_id)["status"] == "running"
+
+    clock[0] += HorusExecutor.BLOCKED_STALL_S
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    flight._telemetry.heading_updated_monotonic = clock[0]
+    executor.tick()
+
+    final = executor.get_task_status(task_id)
+    assert final["status"] == "blocked"
+    assert final["reason"] == "blocked"
+    assert final["result"]["success"] is False
+    assert "obstructed" in final["error"]
+    assert any(command[:4] == ("velocity", 0.0, 0.0, 0.0) for command in flight.commands)
+    executor.close()
+
+
+def test_goto_waits_for_guided_before_it_counts_no_progress_as_blocked(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="STABILIZE")
+    executor = HorusExecutor(flight, _settings(command_ttl_s=60.0), autostart=False)
+    task_id = executor.submit_skill("goto", {"pose": {"north_m": 20.0, "east_m": 0.0, "up_m": 2.0}})[
+        "task_id"
+    ]
+
+    # ArduPilot can take several wall seconds to confirm GUIDED on a slow SITL; that wait is not
+    # an obstruction.
+    for _ in range(3):
+        clock[0] += 3.0
+        flight._telemetry.pose_updated_monotonic = clock[0]
+        flight._telemetry.heading_updated_monotonic = clock[0]
+        executor.tick()
+        assert executor.get_task_status(task_id)["status"] == "running"
+
+    flight._telemetry.mode = "GUIDED"
+    clock[0] += 3.0
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    flight._telemetry.heading_updated_monotonic = clock[0]
+    executor.tick()
+    assert executor.get_task_status(task_id)["status"] == "running"
+
+    clock[0] += HorusExecutor.BLOCKED_STALL_S
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    flight._telemetry.heading_updated_monotonic = clock[0]
+    executor.tick()
+    assert executor.get_task_status(task_id)["status"] == "blocked"
+    executor.close()
+
+
+def test_default_goto_ttl_follows_the_sim_rate_and_explicit_ttl_still_wins(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(command_ttl_s=30.0), autostart=False)
+
+    def lease_s(task: dict) -> float:
+        stored = executor._tasks[task["task_id"]]
+        return stored.expires_monotonic - stored.created_monotonic
+
+    # With no autopilot clock the configured default is the whole TTL.
+    baseline = executor.submit_skill("goto", {"pose": {"north_m": 2.0, "east_m": 0.0, "up_m": 2.0}})
+    assert lease_s(baseline) == pytest.approx(30.0)
+
+    # SYSTEM_TIME: 0.9 s of autopilot time over 5 s of wall time (RTF 0.18).
+    flight._telemetry.time_boot_ms = 10_000
+    flight._telemetry.time_boot_updated_monotonic = clock[0]
+    executor.tick()
+    clock[0] += 5.0
+    flight._telemetry.time_boot_ms = 10_900
+    flight._telemetry.time_boot_updated_monotonic = clock[0]
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    flight._telemetry.heading_updated_monotonic = clock[0]
+    executor.tick()
+
+    long_leg = executor.submit_skill("goto", {"pose": {"north_m": 20.0, "east_m": 0.0, "up_m": 2.0}})
+    # 20 m at 1 m/s, 5.56 wall seconds per autopilot second, x2 margin + 10 s grace.
+    assert lease_s(long_leg) == pytest.approx(20.0 * (5.0 / 0.9) * 2.0 + 10.0, abs=0.5)
+
+    explicit = executor.submit_skill(
+        "goto", {"pose": {"north_m": 40.0, "east_m": 0.0, "up_m": 2.0}}, ttl_s=7.0
+    )
+    assert lease_s(explicit) == pytest.approx(7.0)
+    executor.close()
+
+
 def test_take_off_waits_for_guided_mode_and_arming_before_native_takeoff():
     flight = FakeFlight(Pose(0.0, 0.0, 0.2))
     gimbal = FakeGimbal()
@@ -608,9 +708,10 @@ def test_move_resolves_its_body_frame_target_when_it_starts_and_flies_it_unclamp
     }
     assert status["executed_target"] == {"from_heading_deg": 90.0, "pose": target}
     assert status["clamp_reason"] is None
-    # Velocity only, toward the target at speed_m_s, climbing at vertical_speed_m_s; no yaw.
+    # Toward the target at speed_m_s, climbing at vertical_speed_m_s, holding the 90 deg heading.
     assert flight.commands[-1] == (
-        "velocity", pytest.approx(-1.0 / math.sqrt(5.0)), pytest.approx(2.0 / math.sqrt(5.0)), pytest.approx(-0.5)
+        "velocity", pytest.approx(-1.0 / math.sqrt(5.0)), pytest.approx(2.0 / math.sqrt(5.0)),
+        pytest.approx(-0.5), pytest.approx(90.0),
     )
     flight._telemetry.pose = Pose(-1.0, 2.0, 2.5)
     flight._telemetry.pose_updated_monotonic = time.monotonic()
@@ -802,10 +903,10 @@ def test_operator_replacement_cancels_running_and_queued_tasks_and_supersedes_th
     entered, release = threading.Event(), threading.Event()
     goto_step = executor._goto_step
 
-    def pause_before_setpoint(target):
+    def pause_before_setpoint(target, *args):
         entered.set()
         assert release.wait(5.0)
-        return goto_step(target)
+        return goto_step(target, *args)
 
     monkeypatch.setattr(executor, "_goto_step", pause_before_setpoint)
     tick = threading.Thread(target=executor.tick)

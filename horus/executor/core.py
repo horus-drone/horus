@@ -60,6 +60,10 @@ class _Preempted(BaseException):
     """
 
 
+class _TaskBlocked(RuntimeError):
+    """A goto/move made no progress toward its target; finish it as ``blocked``, not expired."""
+
+
 @dataclass(slots=True)
 class SkillTask:
     task_id: str
@@ -91,6 +95,13 @@ class SkillTask:
     _turn_progress_deg: float = 0.0
     _turn_clock: tuple[float, float | None] | None = None
     _finished_event_published: bool = False
+    # Move: the heading at the start, held through the transit so a lateral/diagonal move does
+    # not yaw the nose into the travel direction (ArduCopter otherwise follows the velocity).
+    _yaw_hold_deg: float | None = None
+    # Goto/move progress: the best remaining distance seen and when it last improved. A leg that
+    # stops closing on its target is obstructed; report ``blocked`` instead of waiting for TTL.
+    _progress_best_m: float | None = None
+    _progress_at: float | None = None
 
     def terminate(self, status: str, error: str | None) -> None:
         """Enter a terminal status and freeze the caller-visible result."""
@@ -116,6 +127,17 @@ class HorusExecutor:
     ARM_RETRY_INTERVAL_S = 0.4
     TAKEOFF_RETRY_INTERVAL_S = 1.5
     HEADING_TOLERANCE_DEG = 5.0
+    # A goto/move that has not closed on its target by this much for this long is obstructed.
+    BLOCKED_STALL_S = 6.0
+    BLOCKED_PROGRESS_M = 0.2
+    # Default goto/move TTLs follow the leg's flight time and the measured wall-per-sim second
+    # ratio: a SITL at RTF 0.18 needs ~5.5 s of wall time per second of flight. The margin covers
+    # acceleration, braking and an imprecise speed estimate; the no-progress check still ends a
+    # genuinely obstructed leg in BLOCKED_STALL_S.
+    LEG_TTL_MARGIN = 2.0
+    LEG_TTL_GRACE_S = 10.0
+    SIM_RATE_MIN_WALL_S = 0.5
+    SIM_RATE_MAX_WALL_FACTOR = 10.0
     LINK_EVENT_DEBOUNCE_S = 5.0
     # A mode HORUS commanded counts as its own once the autopilot reports it. HEARTBEAT is 1 Hz in
     # autopilot time (~5.5 s wall at sim RTF 0.18), so an unconfirmed request is dropped after
@@ -161,6 +183,10 @@ class HorusExecutor:
         self._heartbeat_state: bool | None = None
         self._heartbeat_change_since: float | None = None
         self._previous_armed: bool | None = None
+        # Last SYSTEM_TIME pair and the measured wall-time per autopilot-second factor; a real
+        # vehicle stays at 1.0, a slow SITL grows it so default leg TTLs cover the wall duration.
+        self._sim_clock_sample: tuple[float, float] | None = None
+        self._sim_wall_factor: float | None = None
         # Last autopilot mode seen in telemetry, the mode HORUS last requested and when (until
         # telemetry confirms it), and the mode a pilot/failsafe took over in (None = HORUS owns).
         self._observed_mode: str | None = None
@@ -304,11 +330,16 @@ class HorusExecutor:
                 return self.land()
         if skill not in self.SKILLS:
             raise ValueError(f"unknown skill {skill!r}")
-        ttl = self.settings.command_ttl_s if ttl_s is None else float(ttl_s)
+        explicit_ttl = None if ttl_s is None else float(ttl_s)
+        ttl = self.settings.command_ttl_s if explicit_ttl is None else explicit_ttl
         if not math.isfinite(ttl) or ttl <= 0:
             raise ValueError("ttl_s must be a finite positive number")
         args = dict(arguments or {})
         requested, executed, reason = prepare(skill, args, self._skill_context)
+        if explicit_ttl is None:
+            # A fixed 30 s wall-clock TTL expires a normal leg mid-flight on a slow SITL. Size the
+            # default goto/move lease from its flight time and the measured sim slowdown instead.
+            ttl = max(ttl, self._default_leg_ttl_s(skill, executed))
         now = time.monotonic()
         task_id = uuid.uuid4().hex[:12]
         task = SkillTask(
@@ -373,6 +404,7 @@ class HorusExecutor:
                 self._publish_event(kind, summary)
 
         telemetry = self._telemetry()
+        self._observe_sim_rate(telemetry)
         armed = telemetry.armed
         self._observe_mode(telemetry.mode, armed)
         if self._previous_armed is True and not armed:
@@ -578,6 +610,10 @@ class HorusExecutor:
                 return
             try:
                 completed = self._step(task)
+            except _TaskBlocked as exc:
+                self._safe_hold()
+                self._finish_running(task, "blocked", str(exc))
+                return
             except Exception as exc:
                 self._safe_hold()
                 self._finish_running(task, "failed", str(exc))
@@ -796,7 +832,11 @@ class HorusExecutor:
                 return True
             task._phase = "control"
         if task.skill in ("take_off", "goto", "move"):
-            arrived = self._goto_step(task._target_pose)
+            arrived = self._goto_step(
+                task._target_pose,
+                task._yaw_hold_deg,
+                task if task.skill in ("goto", "move") else None,
+            )
             heading = task.executed_target.get("heading_deg")
             if arrived and heading is not None:
                 current = float(self._telemetry().heading_deg or 0.0)
@@ -826,6 +866,10 @@ class HorusExecutor:
         target = move_target(current, heading, offsets)
         require_above_home(target, "move")
         task._target_pose = target
+        # Hold this heading for the whole transit. The MCP contract promises that a relative
+        # move does not change the heading, and a stable nose keeps body-frame moves and the
+        # camera view predictable for the next agent call.
+        task._yaw_hold_deg = heading
         task.requested_target = {**offsets, "from_heading_deg": heading, "pose": target.as_dict()}
         task.executed_target = {"from_heading_deg": heading, "pose": target.as_dict()}
 
@@ -871,11 +915,76 @@ class HorusExecutor:
         self._command(self.flight.set_velocity_ned, 0.0, 0.0, 0.0, yaw_deg=setpoint % 360.0)
         return False
 
+    def _observe_sim_rate(self, telemetry: Telemetry) -> None:
+        """Measure wall seconds per autopilot second from consecutive SYSTEM_TIME samples.
+
+        SITL at RTF 0.18 advances ``time_boot_ms`` ~5.5x slower than the wall clock. The estimate
+        sizes default goto/move TTLs so a normal leg does not expire merely because the simulator
+        is slow; on a real vehicle (RTF 1) it stays at 1.0 and leaves the configured TTL alone.
+        """
+        if telemetry.time_boot_updated_monotonic is None or telemetry.time_boot_ms is None:
+            return
+        sim_s = self._sim_time_s(telemetry)
+        if sim_s is None:
+            return
+        wall = float(telemetry.time_boot_updated_monotonic)
+        previous = self._sim_clock_sample
+        if previous is None:
+            self._sim_clock_sample = (wall, sim_s)
+            return
+        wall_dt = wall - previous[0]
+        sim_dt = sim_s - previous[1]
+        # Keep the baseline over short windows so high-rate SYSTEM_TIME still accumulates a
+        # measurable interval; only an autopilot-clock reset starts a new window immediately.
+        if sim_dt <= 0.0:
+            self._sim_clock_sample = (wall, sim_s)
+            return
+        if wall_dt < self.SIM_RATE_MIN_WALL_S:
+            return
+        self._sim_clock_sample = (wall, sim_s)
+        # A jump far faster than wall time is not the slow sim this TTL margin is for.
+        if sim_dt >= wall_dt * 2.0:
+            return
+        wall_factor = min(self.SIM_RATE_MAX_WALL_FACTOR, max(1.0, wall_dt / sim_dt))
+        if self._sim_wall_factor is None:
+            self._sim_wall_factor = wall_factor
+        else:
+            self._sim_wall_factor = 0.5 * self._sim_wall_factor + 0.5 * wall_factor
+
     def _fresh_sim_time_s(self, telemetry: Telemetry) -> float | None:
         """Autopilot time in seconds, or ``None`` when the SYSTEM_TIME sample is stale/absent."""
         if not self._fresh(telemetry.time_boot_updated_monotonic):
             return None
         return self._sim_time_s(telemetry)
+
+    def _default_leg_ttl_s(self, skill: str, executed: Mapping[str, Any]) -> float:
+        """Wall-clock TTL sized to fly this leg at the measured sim slowdown.
+
+        Only goto/move have a straight-line distance available before the leg starts. An
+        explicit ``ttl_s`` always wins; this only raises the configured default.
+        """
+        if skill == "goto":
+            current = self._current_pose()
+            if current is None:
+                return 0.0
+            target = parse_pose(executed)
+            horizontal = math.hypot(target.north_m - current.north_m, target.east_m - current.east_m)
+            vertical = abs(target.up_m - current.up_m)
+            target_up = target.up_m
+        elif skill == "move":
+            forward = float(executed.get("forward_m", 0.0))
+            right = float(executed.get("right_m", 0.0))
+            up = float(executed.get("up_m", 0.0))
+            horizontal = math.hypot(forward, right)
+            vertical = abs(up)
+            current = self._current_pose()
+            target_up = None if current is None else current.up_m + up
+        else:
+            return 0.0
+        horizontal_speed = max(0.1, self._horizontal_speed(target_up))
+        vertical_speed = max(0.1, self.settings.vertical_speed_m_s)
+        flight_s = horizontal / horizontal_speed + vertical / vertical_speed
+        return flight_s * (self._sim_wall_factor or 1.0) * self.LEG_TTL_MARGIN + self.LEG_TTL_GRACE_S
 
     def _horizontal_speed(self, target_altitude_m: float | None = None) -> float:
         """Horizontal speed for the current leg: the gated cruise speed or ``speed_m_s``.
@@ -898,7 +1007,12 @@ class HorusExecutor:
             return self.settings.speed_m_s
         return cruise
 
-    def _goto_step(self, target: Pose) -> bool:
+    def _goto_step(
+        self,
+        target: Pose,
+        yaw_hold_deg: float | None = None,
+        task: SkillTask | None = None,
+    ) -> bool:
         current = self._current_pose()
         if current is None:
             raise RuntimeError("local vehicle pose unavailable; refusing open-loop movement")
@@ -907,8 +1021,13 @@ class HorusExecutor:
         north, east, up = target.north_m - current.north_m, target.east_m - current.east_m, target.up_m - current.up_m
         horizontal = math.hypot(north, east)
         vertical = abs(up)
+        if task is not None and (
+            horizontal > self.settings.arrival_tolerance_m
+            or vertical > self.settings.arrival_tolerance_m
+        ):
+            self._check_move_progress(task, math.hypot(horizontal, vertical))
         if horizontal <= self.settings.arrival_tolerance_m and vertical <= self.settings.arrival_tolerance_m:
-            self._command_zero_velocity()
+            self._command_zero_velocity(yaw_hold_deg)
             vel = getattr(telemetry, "velocity", None)
             if vel is None:
                 return True
@@ -931,9 +1050,38 @@ class HorusExecutor:
             vu = math.copysign(vu_mag, up)
         else:
             vu = 0.0
-        # Velocity-only SET_POSITION_TARGET_LOCAL_NED is the only translation command.
-        self._command(self.flight.set_velocity_ned, vn, ve, -vu)
+        # SET_POSITION_TARGET_LOCAL_NED is the only translation command. A held yaw keeps the
+        # nose (and the body-frame meaning of forward/right) fixed for a relative move.
+        self._command(self.flight.set_velocity_ned, vn, ve, -vu, yaw_deg=yaw_hold_deg)
         return False
+
+    def _check_move_progress(self, task: SkillTask, remaining_m: float) -> None:
+        """Finish a goto/move as ``blocked`` once it stops closing on its target.
+
+        A tree, boulder or wall in the straight line leaves the autopilot hovering while the
+        executor keeps commanding velocity, so the old behavior only surfaced at the command TTL
+        (30-60 s). A short no-progress window tells the agent to reroute immediately.
+        """
+        # A mode change can take ~5.5 s of wall time to confirm on a slow SITL; do not count that
+        # (or any interval when GUIDED is not in control) as a failure to make progress.
+        if not self._mode_confirmed("GUIDED") or self._telemetry().mode.strip().upper() != "GUIDED":
+            task._progress_at = None
+            return
+        now = time.monotonic()
+        if task._progress_at is None or task._progress_best_m is None:
+            task._progress_at = now
+            task._progress_best_m = remaining_m
+            return
+        if remaining_m < task._progress_best_m - self.BLOCKED_PROGRESS_M:
+            task._progress_at = now
+            task._progress_best_m = remaining_m
+            return
+        if now - task._progress_at >= self.BLOCKED_STALL_S:
+            raise _TaskBlocked(
+                f"no progress toward the target for {self.BLOCKED_STALL_S:.0f}s "
+                f"({remaining_m:.1f} m remaining); the straight line is likely obstructed. "
+                "Reroute with goto around the obstacle instead of retrying the same move."
+            )
 
     def _require_fresh(self, updated_monotonic: float | None, label: str) -> None:
         if not self._fresh(updated_monotonic):
@@ -948,8 +1096,8 @@ class HorusExecutor:
         value = float(telemetry.time_boot_ms) / 1000.0
         return value if math.isfinite(value) and value > 0 else None
 
-    def _command_zero_velocity(self) -> None:
-        self._command(self.flight.set_velocity_ned, 0.0, 0.0, 0.0)
+    def _command_zero_velocity(self, yaw_hold_deg: float | None = None) -> None:
+        self._command(self.flight.set_velocity_ned, 0.0, 0.0, 0.0, yaw_deg=yaw_hold_deg)
 
     def _gimbal_pitch(self, requested: float) -> float:
         """``requested`` clamped to the gimbal's pitch range (call only with a gimbal)."""

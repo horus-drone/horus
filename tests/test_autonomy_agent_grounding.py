@@ -260,6 +260,27 @@ def test_snapshot_image_is_the_clean_coordinate_frame() -> None:
     assert grid_decoded is not None and grid_decoded.shape == raw.shape
 
 
+def test_guidance_is_world_agnostic() -> None:
+    from horus.mcp_server.guidance import (
+        autonomy_commander_guidance,
+        commander_guidance,
+        flight_guide,
+        mcp_server_instructions,
+    )
+
+    texts = (
+        mcp_server_instructions("autonomy"),
+        mcp_server_instructions("classic"),
+        autonomy_commander_guidance(30.0),
+        commander_guidance(30.0),
+        flight_guide(),
+    )
+    for text in texts:
+        lowered = text.lower()
+        for word in ("forest", "gazebo", "gta", "tent", "campsite", "simulator"):
+            assert word not in lowered, f"{word!r} leaked into general agent guidance"
+
+
 def test_guidance_includes_capture_first_delay_awareness_and_clean_frame() -> None:
     from horus.mcp_server.guidance import autonomy_commander_guidance, commander_guidance
 
@@ -410,6 +431,10 @@ def test_agent_mode_locate_and_lock_and_target_lost_handover(monkeypatch) -> Non
     # If DAM4SAM goes out_of_view mid-flight during approach, the loop holds still for the
     # out-of-view wait timeout (0 cloud calls), then returns target_lost cleanly.
     skills.lock_target(point=[0.5, 0.5], description="injured hiker")
+    # Force the loop path: the fake normally reports 2.0 m, which is now already inside the
+    # approach band and would (correctly) return success without flying.
+    assert vision._locked is not None
+    vision._locked.distance_m = 12.0
     snap_calls = 0
     orig_latest = vision.latest_snapshot
 
@@ -612,8 +637,48 @@ def test_measure_distance_two_points_and_bbox() -> None:
     ctrl.close()
 
 
+def test_zoom_frame_magnifies_and_maps_back_to_the_original_frame() -> None:
+    vision = _FakeVision(width=400, height=400)
+    vision._snap.depth_map_m = np.full((400, 400), 5.0, dtype=np.float32)
+    vision._snap.capture_heading_deg = 0.0
+    vision._snap.capture_gimbal_pitch_deg = 0.0
+    vision._snap.capture_gimbal_yaw_deg = 0.0
+
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl, hfov_deg=90.0)  # type: ignore[arg-type]
+
+    res = skills.zoom_frame(point=[0.4, 0.6], zoom=4.0)
+    assert res["status"] == "success"
+    assert res["zoom"] == 4.0
+    assert res["frame_id"] == 7
+    assert res["lock_point"] == [0.4, 0.6]
+    assert res["crop_center"] == [0.4, 0.6]
+    assert res["crop_norm"] == [0.275, 0.475, 0.525, 0.725]
+    assert res["distance_m"] == 5.0
+    assert isinstance(res["world_pose"], dict)
+    assert "frame_id=7" in res["next"]
+    assert res.get("snapshot_jpeg")
+
+    # At a frame edge the crop slides inward but lock_point stays the requested target.
+    edge = skills.zoom_frame(point=[0.02, 0.5], zoom=4.0, include_image=False)
+    assert edge["lock_point"] == [0.02, 0.5]
+    assert edge["crop_center"] == [0.125, 0.5]
+    assert edge["crop_norm"][0] == 0.0
+
+    bbox_res = skills.zoom_frame(bbox=[0.42, 0.55, 0.48, 0.65], zoom=4.0)
+    assert bbox_res["status"] == "success"
+    assert bbox_res["crop_norm"][0] <= 0.42 and bbox_res["crop_norm"][2] >= 0.48
+    assert bbox_res["crop_norm"][1] <= 0.55 and bbox_res["crop_norm"][3] >= 0.65
+
+    no_image = skills.zoom_frame(point=[0.4, 0.6], include_image=False)
+    assert "snapshot_jpeg" not in no_image
+    ctrl.close()
+
+
 def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path) -> None:
     assert "measure_distance" in AUTONOMY_TOOLS
+    assert "zoom_frame" in AUTONOMY_TOOLS
     store = StudioSettingsStore(tmp_path)
     flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
     cmm = ControlModeManager(
@@ -650,6 +715,30 @@ def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path) -> None:
         meta_no_img = json.loads(blocks_no_img[0].text)
         assert meta_no_img["status"] == "success"
 
+        # A stale inspected frame is refused instead of measuring the live frame silently.
+        stale = await autonomy_tools.measure_distance(ctx, point=[0.5, 0.5], frame_id=6)
+        stale_meta = json.loads(stale[0].text)
+        assert stale_meta["status"] == "stale_frame"
+        assert stale_meta["requested_frame_id"] == 6 and stale_meta["current_frame_id"] == 7
+        fresh = await autonomy_tools.measure_distance(
+            ctx, point=[0.5, 0.5], frame_id=7, include_image=False
+        )
+        assert json.loads(fresh[0].text)["status"] == "success"
+
+        # zoom_frame returns the same frame magnified and maps the crop back to the original.
+        assert "zoom_frame" in tools
+        zoom_blocks = await autonomy_tools.zoom_frame(ctx, point=[0.5, 0.5], zoom=4.0)
+        assert len(zoom_blocks) == 2
+        zoom_meta = json.loads(zoom_blocks[1].text)
+        assert zoom_meta["status"] == "success"
+        assert zoom_meta["zoom"] == 4.0
+        assert zoom_meta["lock_point"] == [0.5, 0.5]
+        assert zoom_meta["crop_norm"] == [0.375, 0.375, 0.625, 0.625]
+        zoom_no_img = await autonomy_tools.zoom_frame(ctx, point=[0.5, 0.5], include_image=False)
+        assert len(zoom_no_img) == 1
+        zoom_stale = await autonomy_tools.zoom_frame(ctx, point=[0.5, 0.5], frame_id=999)
+        assert json.loads(zoom_stale[0].text)["status"] == "stale_frame"
+
         # depth_map_m=None returns depth_unavailable cleanly
         cmm.vision._snap.depth_map_m = None  # type: ignore[union-attr]
         unavail_blocks = await autonomy_tools.measure_distance(ctx, point=[0.5, 0.5])
@@ -659,3 +748,63 @@ def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path) -> None:
 
     asyncio.run(_check())
     cmm.close()
+
+
+def test_approach_target_returns_immediately_when_the_lock_is_already_in_the_stop_band() -> None:
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        lock = skills.lock_target(point=[0.5, 0.5], description="person")
+        assert lock["status"] == "success"
+
+        # _FakeVision reports 2.0 m, so stop=2.0 / max=2.45 is already satisfied. The skill must
+        # report success without flying another leg (and must not back away to "reach" the stop).
+        res = skills.approach_target(
+            track_id=lock["lock"]["track_id"],
+            stop_distance_m=2.0,
+            max_distance_m=2.45,
+            timeout_s=1.0,
+        )
+
+        assert res["status"] == "success"
+        assert res["already_in_range"] is True
+        assert res["traveled_m"] == 0.0
+        assert res["lock"]["distance_m"] == 2.0
+        assert "Do NOT fly a new search leg" in res["next"]
+        assert res["lock"]["world_pose"] is not None
+    finally:
+        ctrl.close()
+
+
+def test_current_heading_uses_telemetry_heading_not_a_missing_pose_yaw() -> None:
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    flight._telemetry.heading_deg = 123.4
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        # Pose only carries north/east/up, so the old pose.yaw_deg lookup always returned 0.
+        assert skills._current_heading_deg() == pytest.approx(123.4)
+    finally:
+        ctrl.close()
+
+
+def test_look_around_labels_views_with_the_real_telemetry_heading(monkeypatch) -> None:
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    flight._telemetry.heading_deg = 90.0
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        # Skip the real 90-degree physical turns; we only care about the reported headings.
+        monkeypatch.setattr(skills, "_yaw_step", lambda cancel, step: None)
+        res = skills.look_around(num_views=4, pitch_deg=-20.0)
+        assert res["status"] == "success"
+        assert [v["heading_deg"] for v in res["views"]] == [90.0, 180.0, 270.0, 0.0]
+        assert [v["relative_deg"] for v in res["views"]] == [0.0, 90.0, 180.0, 270.0]
+        assert res["views"][0]["tile_origin_px"] == [0, 0]
+        assert res["views"][3]["tile_origin_px"] == [640, 480]
+    finally:
+        ctrl.close()

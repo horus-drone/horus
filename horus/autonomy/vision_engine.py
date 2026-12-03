@@ -482,49 +482,6 @@ def _state_color(phase: str, health: str = "healthy") -> tuple[int, int, int]:
     return _COLOR_EMERALD
 
 
-def _draw_translucent_pill(
-    canvas: np.ndarray,
-    text: str,
-    x: int,
-    y: int,
-    *,
-    bg_bgr: tuple[int, int, int] = (15, 23, 42),
-    text_bgr: tuple[int, int, int] = (241, 245, 249),
-    border_bgr: tuple[int, int, int] | None = None,
-    alpha: float = 0.72,
-    font_scale: float = 0.46,
-) -> tuple[int, int, int, int]:
-    """Draw a compact translucent pill with anti-aliased ASCII text."""
-    h, w = canvas.shape[:2]
-    safe_text = text.encode("ascii", errors="replace").decode("ascii")
-    (tw, th), baseline = cv2.getTextSize(safe_text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, 1)
-    pad_x, pad_y = 8, 5
-    pw = tw + pad_x * 2
-    ph = th + baseline + pad_y * 2
-    px1 = max(4, min(max(4, w - pw - 4), int(x)))
-    py1 = max(4, min(max(4, h - ph - 4), int(y)))
-    px2 = min(w - 2, px1 + pw)
-    py2 = min(h - 2, py1 + ph)
-
-    roi = canvas[py1:py2, px1:px2]
-    if roi.size > 0:
-        overlay = np.full_like(roi, bg_bgr, dtype=np.uint8)
-        cv2.addWeighted(overlay, alpha, roi, 1.0 - alpha, 0.0, roi)
-    if border_bgr is not None:
-        cv2.rectangle(canvas, (px1, py1), (px2, py2), border_bgr, 1, cv2.LINE_AA)
-    cv2.putText(
-        canvas,
-        safe_text,
-        (px1 + pad_x, py1 + pad_y + th),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        font_scale,
-        text_bgr,
-        1,
-        cv2.LINE_AA,
-    )
-    return (px1, py1, px2, py2)
-
-
 def _draw_corner_brackets(
     canvas: np.ndarray,
     x1: int,
@@ -533,10 +490,11 @@ def _draw_corner_brackets(
     y2: int,
     color: tuple[int, int, int],
     *,
-    thickness: int = 2,
-    tint_alpha: float = 0.06,
+    thickness: int = 1,
+    tint_alpha: float = 0.0,
+    arm_px: int | None = None,
 ) -> None:
-    """Draw clean anti-aliased L-shaped corner brackets with subtle inner tint."""
+    """Draw four small L-shaped corner marks with no fill over the target."""
     h, w = canvas.shape[:2]
     x1 = max(1, min(w - 3, x1))
     y1 = max(1, min(h - 3, y1))
@@ -549,7 +507,8 @@ def _draw_corner_brackets(
             tint = np.full_like(roi, color, dtype=np.uint8)
             cv2.addWeighted(tint, tint_alpha, roi, 1.0 - tint_alpha, 0.0, roi)
 
-    arm = max(10, min(32, int(round(0.22 * min(x2 - x1, y2 - y1)))))
+    arm = arm_px or max(8, min(14, int(round(0.18 * min(x2 - x1, y2 - y1)))))
+    arm = max(4, min(arm, (x2 - x1) // 2, (y2 - y1) // 2))
     cv2.line(canvas, (x1, y1), (x1 + arm, y1), color, thickness, cv2.LINE_AA)
     cv2.line(canvas, (x1, y1), (x1, y1 + arm), color, thickness, cv2.LINE_AA)
     cv2.line(canvas, (x2, y1), (x2 - arm, y1), color, thickness, cv2.LINE_AA)
@@ -558,6 +517,62 @@ def _draw_corner_brackets(
     cv2.line(canvas, (x1, y2), (x1, y2 - arm), color, thickness, cv2.LINE_AA)
     cv2.line(canvas, (x2, y2), (x2 - arm, y2), color, thickness, cv2.LINE_AA)
     cv2.line(canvas, (x2, y2), (x2, y2 - arm), color, thickness, cv2.LINE_AA)
+
+
+def _draw_outlined_text(
+    canvas: np.ndarray,
+    text: str,
+    x: int,
+    y: int,
+    color: tuple[int, int, int],
+    *,
+    font_scale: float = 0.44,
+) -> tuple[int, int, int, int]:
+    """Draw small text with a thin dark outline; no filled background over the scene."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(canvas, text, (int(x), int(y)), font, font_scale, (15, 23, 42), 3, cv2.LINE_AA)
+    cv2.putText(canvas, text, (int(x), int(y)), font, font_scale, color, 1, cv2.LINE_AA)
+    (tw, th), base = cv2.getTextSize(text, font, font_scale, 1)
+    return (int(x) - 3, int(y) - th - 3, int(x) + tw + 3, int(y) + base + 3)
+
+
+def _draw_status_line(
+    canvas: np.ndarray,
+    text: str,
+    color: tuple[int, int, int],
+    *,
+    avoid: tuple[int, int, int, int] | None = None,
+    prefer: str = "top_left",
+) -> None:
+    """Place one compact status line in a corner that does not cover the target box."""
+    h, w = canvas.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    font_scale = 0.44
+    (tw, th), base = cv2.getTextSize(text, font, font_scale, 1)
+    pad = 8
+    y_top = pad + th
+    y_bottom = h - pad - base
+    candidates = {
+        "top_left": (pad, y_top),
+        "top_right": (w - tw - pad, y_top),
+        "bottom_left": (pad, y_bottom),
+        "bottom_right": (w - tw - pad, y_bottom),
+    }
+    order = [prefer] + [k for k in candidates if k != prefer]
+    if avoid is None:
+        score = {k: 0 for k in candidates}
+    else:
+        ax1, ay1, ax2, ay2 = avoid
+        score = {}
+        for key, (x, y) in candidates.items():
+            tx1, ty1, tx2, ty2 = x - 3, y - th - 3, x + tw + 3, y + base + 3
+            overlap = max(0, min(tx2, ax2) - max(tx1, ax1)) * max(
+                0, min(ty2, ay2) - max(ty1, ay1)
+            )
+            score[key] = overlap
+    key = min(order, key=lambda k: (score[k], order.index(k)))
+    x, y = candidates[key]
+    _draw_outlined_text(canvas, text, x, y, color, font_scale=font_scale)
 
 
 def _draw_dashed_line(
@@ -748,24 +763,6 @@ def draw_coord_grid(canvas: np.ndarray) -> np.ndarray:
     return canvas
 
 
-def _overlay_mask_tint(
-    canvas: np.ndarray,
-    mask: np.ndarray,
-    color: tuple[int, int, int],
-    alpha: float = 0.18,
-) -> None:
-    """Blend a subtle translucent mask fill onto `canvas` inside `mask`."""
-    h, w = canvas.shape[:2]
-    bmask = np.asarray(mask, dtype=bool)
-    if bmask.shape[:2] != (h, w):
-        bmask = cv2.resize(bmask.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
-    if not np.any(bmask):
-        return
-    fill = np.full(canvas.shape, color, dtype=np.uint8)
-    blended = cv2.addWeighted(fill, float(alpha), canvas, 1.0 - float(alpha), 0.0)
-    canvas[bmask] = blended[bmask]
-
-
 def _classify_offscreen_direction(dx: float, dy: float) -> str | None:
     """Map a normalized offset from frame center `(dx, dy)` to an 8-way screen direction."""
     if math.hypot(dx, dy) < 0.04:
@@ -857,11 +854,17 @@ def render_hud_frame(
     smoothed_bbox_xyxy: Sequence[float] | None = None,
     lock_anim_frame: int = 8,
     coord_grid: bool = False,
+    show_status: bool = True,
 ) -> np.ndarray:
-    """Render modern minimal anti-aliased HUD onto a copy of `bgr_frame`.
+    """Render a minimal HUD: thin corner marks on the target and one small status line.
 
-    Completely clean raw video when `phase == 'idle'`, `target is None`, and `coord_grid is False`.
-    When `target` is out of view (`not target.visible`), hides the box and shows an out-of-view pill.
+    The subject is never covered by a filled box, mask tint, center dot or tether. Agent
+    snapshots pass ``show_status=False`` and keep only the thin corner marks, because the
+    metadata already carries the track id, distance and confidence. The live video overlay
+    keeps one compact corner status line; it moves to another corner if it would cover the box.
+    Completely clean raw video when ``phase == 'idle'``, ``target is None`` and ``coord_grid`` is
+    False. An out-of-view target hides the box and draws only an edge pointer plus, for the live
+    overlay, one status line.
     """
     norm_phase = (phase or "idle").strip().lower()
     if norm_phase == "idle" and target is None and not coord_grid:
@@ -872,99 +875,74 @@ def render_hud_frame(
         draw_coord_grid(canvas)
 
     h, w = canvas.shape[:2]
-    center_x, center_y = w // 2, h // 2
     target_health = target.health if target is not None else "healthy"
-    eff_phase = "out_of_view" if (target is not None and not target.visible and norm_phase not in {"blocked", "stalled", "override"}) else norm_phase
+    eff_phase = (
+        "out_of_view"
+        if (target is not None and not target.visible and norm_phase not in {"blocked", "stalled", "override"})
+        else norm_phase
+    )
     color = _state_color(eff_phase, target_health)
 
-    if norm_phase != "idle" or target is not None:
-        cross_arm = 10
-        cross_overlay = canvas.copy()
-        cv2.line(cross_overlay, (center_x - cross_arm, center_y), (center_x + cross_arm, center_y), (226, 232, 240), 1, cv2.LINE_AA)
-        cv2.line(cross_overlay, (center_x, center_y - cross_arm), (center_x, center_y + cross_arm), (226, 232, 240), 1, cv2.LINE_AA)
-        cv2.addWeighted(cross_overlay, 0.38, canvas, 0.62, 0.0, canvas)
-
     if target is not None and target.visible:
-        if target.mask is not None:
-            _overlay_mask_tint(canvas, target.mask, color, alpha=0.18)
-
         raw_box = smoothed_bbox_xyxy if smoothed_bbox_xyxy is not None else target.bbox_xyxy
         x1, y1, x2, y2 = (float(raw_box[0]), float(raw_box[1]), float(raw_box[2]), float(raw_box[3]))
+        margin = 2
+        ax1 = max(1, int(round(x1)) - margin)
+        ay1 = max(1, int(round(y1)) - margin)
+        ax2 = min(w - 2, int(round(x2)) + margin)
+        ay2 = min(h - 2, int(round(y2)) + margin)
+        _draw_corner_brackets(
+            canvas,
+            ax1,
+            ay1,
+            ax2,
+            ay2,
+            color,
+            thickness=1,
+            tint_alpha=0.0,
+            arm_px=10,
+        )
 
-        anim_idx = max(1, min(8, int(lock_anim_frame)))
-        t_anim = max(0.0, float(8 - anim_idx) / 7.0)
-        pad = int(round(min(18.0, 0.35 * min(x2 - x1, y2 - y1)) * t_anim))
-        ax1 = int(round(x1)) - pad
-        ay1 = int(round(y1)) - pad
-        ax2 = int(round(x2)) + pad
-        ay2 = int(round(y2)) + pad
-
-        _draw_corner_brackets(canvas, ax1, ay1, ax2, ay2, color, thickness=2, tint_alpha=0.05)
-
-        tcx = int(round(0.5 * (x1 + x2)))
-        tcy = int(round(0.5 * (y1 + y2)))
-        cv2.circle(canvas, (tcx, tcy), 3, color, -1, cv2.LINE_AA)
-
-        if t_anim > 0.05:
-            ring_overlay = canvas.copy()
-            ring_r = int(round(12 + 20 * t_anim))
-            cv2.circle(ring_overlay, (tcx, tcy), ring_r, color, 1, cv2.LINE_AA)
-            cv2.addWeighted(ring_overlay, 0.45 * t_anim, canvas, 1.0 - 0.45 * t_anim, 0.0, canvas)
-
-        dist_center = math.hypot((tcx - center_x) / max(1.0, float(w)), (tcy - center_y) / max(1.0, float(h)))
-        if dist_center > 0.08:
-            tether = canvas.copy()
-            cv2.line(tether, (center_x, center_y), (tcx, tcy), color, 1, cv2.LINE_AA)
-            cv2.addWeighted(tether, 0.35, canvas, 0.65, 0.0, canvas)
-
-        desc_short = target.description.strip()
-        if len(desc_short) > 22:
-            desc_short = desc_short[:19] + "..."
-        parts = [desc_short or f"Target #{target.track_id}"]
-        if target.distance_m is not None:
-            parts.append(f"{target.distance_m:.1f}m")
-        parts.append(f"{int(round(max(0.0, min(1.0, target.tracking_score)) * 100))}%")
-        pill_text = " | ".join(parts)
-        pill_y = max(4, int(round(y1)) - pad - 28)
-        if int(round(y1)) - pad < 34:
-            pill_y = min(h - 28, int(round(y2)) + pad + 4)
-        _draw_translucent_pill(canvas, pill_text, max(4, ax1), pill_y, border_bgr=color, font_scale=0.45)
-
+        if show_status:
+            desc_short = target.description.strip()
+            if len(desc_short) > 20:
+                desc_short = desc_short[:17] + "..."
+            parts = [norm_phase.upper() if norm_phase != "idle" else "LOCKED"]
+            parts.append(f"#{target.track_id} {desc_short}".strip())
+            if target.distance_m is not None:
+                parts.append(f"{target.distance_m:.1f}m")
+            parts.append(f"{int(round(max(0.0, min(1.0, target.tracking_score)) * 100))}%")
+            status = "  ".join(parts)
+            if note:
+                status += f"  · {note[:24]}"
+            _draw_status_line(
+                canvas,
+                status,
+                color,
+                avoid=(ax1, ay1, ax2, ay2),
+                prefer="top_left",
+            )
     elif target is not None and not target.visible:
         lsc = getattr(target, "last_seen_center_norm", None)
         off_dir = getattr(target, "offscreen_direction", None)
         lsb = getattr(target, "last_seen_bearing_deg", None)
         if lsc is not None:
             _draw_offscreen_pointer(canvas, lsc, _COLOR_AMBER)
-        if off_dir:
-            dir_lbl = str(off_dir).upper()
-            if lsb is not None:
-                oov_text = f"Target out of view | {dir_lbl} ({float(lsb):+.0f} deg)"
+        if show_status:
+            if off_dir:
+                dir_lbl = str(off_dir).upper()
+                if lsb is not None:
+                    oov_text = f"TARGET OUT OF VIEW  ·  {dir_lbl} ({float(lsb):+.0f}°)"
+                else:
+                    oov_text = f"TARGET OUT OF VIEW  ·  {dir_lbl}"
             else:
-                oov_text = f"Target out of view | {dir_lbl}"
-        else:
-            oov_text = "Target out of view | Waiting"
-        (tw, _), _ = cv2.getTextSize(oov_text, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
-        pill_x = max(8, (w - (tw + 16)) // 2)
-        oov_y = max(36, h - 38)
-        _draw_translucent_pill(canvas, oov_text, pill_x, oov_y, border_bgr=_COLOR_AMBER, font_scale=0.48)
-
-    if norm_phase != "idle":
-        phase_label = norm_phase.upper()
-        if note:
-            phase_label = f"{phase_label} : {note[:28]}"
-        elif (
-            target is not None
-            and target.visible
-            and target.distance_m is not None
-            and norm_phase in {"approaching", "following", "orbiting"}
-        ):
-            phase_label = f"{phase_label} : {target.distance_m:.1f}m"
+                oov_text = "TARGET OUT OF VIEW  ·  WAITING"
+            _draw_status_line(canvas, oov_text, _COLOR_AMBER, prefer="bottom_left")
+    elif show_status and norm_phase != "idle":
+        status = norm_phase.upper()
         if spotter_label:
-            phase_label = f"{phase_label} | {spotter_label[:26]}"
-        (tw, _), _ = cv2.getTextSize(phase_label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
-        pill_x = max(8, (w - (tw + 16)) // 2)
-        _draw_translucent_pill(canvas, phase_label, pill_x, 10, border_bgr=color, font_scale=0.48)
+            status += f"  ·  {spotter_label[:26]}"
+        _draw_status_line(canvas, status, color, prefer="top_left")
 
     return canvas
 
@@ -979,10 +957,11 @@ def render_hud_jpeg(
     smoothed_bbox_xyxy: Sequence[float] | None = None,
     lock_anim_frame: int = 8,
     coord_grid: bool = False,
+    show_status: bool = True,
     quality: int = 85,
     **_: Any,
 ) -> bytes:
-    """Render modern HUD onto `bgr_frame` and encode JPEG."""
+    """Render the live HUD onto `bgr_frame` and encode JPEG."""
     target: TrackedTarget | None
     if isinstance(target_or_objects, TrackedTarget):
         target = target_or_objects
@@ -1000,6 +979,7 @@ def render_hud_jpeg(
         smoothed_bbox_xyxy=smoothed_bbox_xyxy,
         lock_anim_frame=target.lock_anim_frame if target is not None and smoothed_bbox_xyxy is None else lock_anim_frame,
         coord_grid=coord_grid,
+        show_status=show_status,
     )
     ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
     if not ok:
@@ -1014,9 +994,10 @@ def render_target_snapshot_jpeg(
     phase: str = "locked",
     note: str = "",
     coord_grid: bool = False,
+    show_status: bool = False,
     quality: int = 85,
 ) -> bytes:
-    """Render an annotated DAM4SAM snapshot returned in tool results."""
+    """Render an agent snapshot with only thin target marks and no text over the subject."""
     eff_phase = phase if target is not None or phase != "idle" else "idle"
     if target is not None and not target.visible and eff_phase == "locked":
         eff_phase = "out_of_view"
@@ -1027,6 +1008,7 @@ def render_target_snapshot_jpeg(
         note=note,
         lock_anim_frame=8,
         coord_grid=coord_grid,
+        show_status=show_status,
         quality=quality,
     )
 
@@ -1054,14 +1036,16 @@ def render_depth_measurements_jpeg(
             by1 = max(1, min(h - 2, int(round(float(bbox_norm[1]) * h))))
             bx2 = max(bx1 + 2, min(w - 1, int(round(float(bbox_norm[2]) * w))))
             by2 = max(by1 + 2, min(h - 1, int(round(float(bbox_norm[3]) * h))))
-            cv2.rectangle(canvas, (bx1, by1), (bx2, by2), _COLOR_CYAN, 2, cv2.LINE_AA)
-            _draw_translucent_pill(
+            _draw_corner_brackets(
+                canvas, bx1, by1, bx2, by2, _COLOR_CYAN, thickness=1, arm_px=10
+            )
+            _draw_outlined_text(
                 canvas,
                 f"BOX {float(dist_m):.2f}m",
                 bx1,
-                max(6, by1 - 26),
-                border_bgr=_COLOR_CYAN,
-                font_scale=0.44,
+                max(12, by1 - 6),
+                _COLOR_CYAN,
+                font_scale=0.42,
             )
 
     if (
@@ -1074,16 +1058,16 @@ def render_depth_measurements_jpeg(
         if isinstance(pt0, (list, tuple)) and isinstance(pt1, (list, tuple)) and len(pt0) == 2 and len(pt1) == 2:
             p0 = (max(0, min(w - 1, int(round(float(pt0[0]) * (w - 1))))), max(0, min(h - 1, int(round(float(pt0[1]) * (h - 1))))))
             p1 = (max(0, min(w - 1, int(round(float(pt1[0]) * (w - 1))))), max(0, min(h - 1, int(round(float(pt1[1]) * (h - 1))))))
-            cv2.line(canvas, p0, p1, _COLOR_SKY, 2, cv2.LINE_AA)
+            cv2.line(canvas, p0, p1, _COLOR_SKY, 1, cv2.LINE_AA)
             mx = int(round(0.5 * (p0[0] + p1[0])))
             my = int(round(0.5 * (p0[1] + p1[1])))
-            _draw_translucent_pill(
+            _draw_outlined_text(
                 canvas,
                 f"{float(between_points['distance_3d_m']):.2f}m",
                 mx + 6,
-                max(6, my - 12),
-                border_bgr=_COLOR_SKY,
-                font_scale=0.45,
+                max(12, my - 6),
+                _COLOR_SKY,
+                font_scale=0.42,
             )
 
     for m in measurements:
@@ -1095,19 +1079,19 @@ def render_depth_measurements_jpeg(
         px = max(0, min(w - 1, int(round(float(pt[0]) * (w - 1)))))
         py = max(0, min(h - 1, int(round(float(pt[1]) * (h - 1)))))
         color = _COLOR_EMERALD if m.get("distance_m") is not None else _COLOR_ROSE
-        cv2.circle(canvas, (px, py), 6, color, 2, cv2.LINE_AA)
-        cv2.line(canvas, (max(0, px - 10), py), (min(w - 1, px + 10), py), color, 1, cv2.LINE_AA)
-        cv2.line(canvas, (px, max(0, py - 10)), (px, min(h - 1, py + 10)), color, 1, cv2.LINE_AA)
+        cv2.circle(canvas, (px, py), 3, color, 1, cv2.LINE_AA)
+        cv2.line(canvas, (max(0, px - 7), py), (min(w - 1, px + 7), py), color, 1, cv2.LINE_AA)
+        cv2.line(canvas, (px, max(0, py - 7)), (px, min(h - 1, py + 7)), color, 1, cv2.LINE_AA)
         label = str(m.get("label") or "P")
         dist_val = m.get("distance_m")
         pill_text = f"{label}: {float(dist_val):.2f}m" if dist_val is not None else f"{label}: N/A"
-        _draw_translucent_pill(
+        _draw_outlined_text(
             canvas,
             pill_text,
-            px + 10,
-            max(6, py - 12),
-            border_bgr=color,
-            font_scale=0.44,
+            px + 9,
+            max(12, py - 6),
+            color,
+            font_scale=0.42,
         )
 
     ok, buf = cv2.imencode(".jpg", canvas, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
@@ -1127,8 +1111,12 @@ def build_compass_panorama(
     *,
     quality: int = 85,
 ) -> bytes:
-    """Stitch up to 4 `(heading_deg, rel_deg, bgr_frame, clearance_m)` frames into a 960x540 2x2 JPEG grid."""
-    tile_w, tile_h = 480, 270
+    """Stitch up to 4 `(heading_deg, rel_deg, bgr_frame, clearance_m)` frames into a 1280x960 2x2 JPEG grid.
+
+    The tiles stay at the camera's 640x480 resolution (instead of 480x270) so a person or object
+    that is small in a wide frame is still recognizable when the agent inspects the panorama.
+    """
+    tile_w, tile_h = 640, 480
     canvas = np.full((tile_h * 2, tile_w * 2, 3), 18, dtype=np.uint8)
 
     for idx in range(min(4, len(views))):
@@ -1140,11 +1128,11 @@ def build_compass_panorama(
         else:
             tile = np.full((tile_h, tile_w, 3), 24, dtype=np.uint8)
 
-        clear_txt = f"Clear: {clearance_m:.1f}m" if clearance_m is not None else "Clear: n/a"
+        clear_txt = f"{clearance_m:.1f}m" if clearance_m is not None else "clear n/a"
         border = _COLOR_ROSE if (clearance_m is not None and clearance_m < 1.8) else _COLOR_SKY
         card = _heading_cardinal(heading_deg)
-        badge = f"{rel_deg:+.0f}deg ({heading_deg % 360:.0f} {card}) | {clear_txt}"
-        _draw_translucent_pill(tile, badge, 10, 10, border_bgr=border, font_scale=0.45)
+        badge = f"{rel_deg:+.0f}° ({heading_deg % 360:.0f} {card})  {clear_txt}"
+        _draw_outlined_text(tile, badge, 10, 22, border, font_scale=0.42)
         canvas[y0 : y0 + tile_h, x0 : x0 + tile_w] = tile
 
     cv2.line(canvas, (tile_w, 0), (tile_w, tile_h * 2), (51, 65, 85), 1)

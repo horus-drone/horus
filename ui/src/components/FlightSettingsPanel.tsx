@@ -521,7 +521,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Command Lease TTL"
-              hint="Longest time a single move command may run before it is cancelled as timed out."
+              hint="Minimum wall-clock lease for a queued or active move. Long legs raise it automatically to cover their flight time and a slow simulator; an obstructed leg still stops after a few seconds without progress."
               value={draft.commandTtl}
               valueLabel={`${Math.round(draft.commandTtl)} s`}
               min={5}

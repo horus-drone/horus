@@ -94,6 +94,9 @@ class GimbalSettings:
 @dataclass(frozen=True, slots=True)
 class ExecutorSettings:
     control_hz: float = 15.0
+    # Minimum wall-clock command lease. ``goto``/``move`` raise it from the leg's flight time and
+    # the measured sim slowdown, so a slow SITL leg does not expire mid-flight; a leg that stops
+    # closing on its target still ends as ``blocked`` after ~6 s without progress.
     command_ttl_s: float = 30.0
     # Go-to controller speeds. GUIDED velocity setpoints bypass ArduPilot's waypoint speed
     # parameters, so the controller flies its legs at these speeds; they are not safety limits.
