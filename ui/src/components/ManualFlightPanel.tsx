@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, RotateCcw, RotateCw } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, LocateFixed, RotateCcw, RotateCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { horusApi } from "../api";
 import { cameraAlignedMove, type ScreenDirection } from "../lib/cameraAlignedMove";
@@ -14,6 +14,13 @@ const bodyMoves: Record<ScreenDirection, Record<string, number>> = {
   right: { right_m: 1.5 },
 };
 
+export interface GimbalAim {
+  pitch: number;
+  yaw: number;
+}
+
+export const GIMBAL_CENTER: GimbalAim = { pitch: -15, yaw: 0 };
+
 interface Props {
   token: string;
   running: boolean;
@@ -21,6 +28,8 @@ interface Props {
   spectatorHeadingReady: boolean;
   getSpectatorHeading: () => number | null;
   droneHeading?: number;
+  gimbal: GimbalAim;
+  onGimbalChange: (aim: GimbalAim) => void;
   onManualMove: (action: string, params: Record<string, unknown>) => Promise<boolean> | void;
   onHold: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
@@ -28,7 +37,7 @@ interface Props {
 
 export function ManualFlightPanel({
   token, running, spectatorActive, spectatorHeadingReady, getSpectatorHeading, droneHeading,
-  onManualMove, onHold, onOpenSettings,
+  gimbal, onGimbalChange, onManualMove, onHold, onOpenSettings,
 }: Props) {
   const [vocab, setVocab] = useState("red backpack, injured person");
   const [vocabBusy, setVocabBusy] = useState(false);
@@ -48,6 +57,17 @@ export function ManualFlightPanel({
     if (cameraHeading === null || droneHeading === undefined || !Number.isFinite(droneHeading)) return;
     void onManualMove("move", cameraAlignedMove(direction, 1.5, cameraHeading, droneHeading));
   };
+
+  const aimGimbal = (aim: GimbalAim) => {
+    onGimbalChange(aim);
+    void onManualMove("look", { pitch_deg: aim.pitch, yaw_deg: aim.yaw });
+  };
+
+  const nudgeGimbal = (dp: number, dy: number) =>
+    aimGimbal({
+      pitch: Math.max(-90, Math.min(45, gimbal.pitch + dp)),
+      yaw: Math.max(-160, Math.min(160, gimbal.yaw + dy)),
+    });
 
   useEffect(() => {
     horusApi.getGrounder(token).then(setGrounder).catch(() => {});
@@ -188,6 +208,46 @@ export function ManualFlightPanel({
             <RotateCw size={13} /> Turn Right 45°
           </Button>
         </div>
+      </div>
+
+      {/* Gimbal */}
+      <div className="flex flex-col items-center gap-2 rounded-[10px] border border-border bg-canvas p-4">
+        <div className="flex w-full items-center justify-between gap-2">
+          <span className="text-[12.5px] font-medium text-secondary">Gimbal</span>
+          <span className="font-mono text-[12px] text-secondary tabular-nums">
+            {gimbal.pitch}° pitch · {gimbal.yaw}° yaw
+          </span>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          <div />
+          <Button size="sm" disabled={!running} onClick={() => nudgeGimbal(15, 0)} aria-label="Pitch gimbal up">
+            <ArrowUp size={14} /> Up
+          </Button>
+          <div />
+          <Button size="sm" disabled={!running} onClick={() => nudgeGimbal(0, -25)} aria-label="Pan gimbal left">
+            <ArrowLeft size={14} /> Left
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            disabled={!running}
+            onClick={() => aimGimbal(GIMBAL_CENTER)}
+            aria-label="Center gimbal"
+          >
+            <LocateFixed size={14} /> Center
+          </Button>
+          <Button size="sm" disabled={!running} onClick={() => nudgeGimbal(0, 25)} aria-label="Pan gimbal right">
+            Right <ArrowRight size={14} />
+          </Button>
+          <div />
+          <Button size="sm" disabled={!running} onClick={() => nudgeGimbal(-15, 0)} aria-label="Pitch gimbal down">
+            <ArrowDown size={14} /> Down
+          </Button>
+          <div />
+        </div>
+        <Button size="sm" disabled={!running} onClick={() => aimGimbal({ pitch: -90, yaw: 0 })}>
+          Look Down
+        </Button>
       </div>
 
       {/* Tracked Labels + Visual Grounder quick bar */}

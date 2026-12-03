@@ -15,7 +15,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { horusApi, initToken, saveToken, subscribeEvents } from "./api";
 import { BenchmarksView } from "./components/BenchmarksView";
 import { FlightSettingsPanel } from "./components/FlightSettingsPanel";
-import { ManualFlightPanel } from "./components/ManualFlightPanel";
+import { GIMBAL_CENTER, type GimbalAim, ManualFlightPanel } from "./components/ManualFlightPanel";
 import { MissionChatPanel } from "./components/MissionChatPanel";
 import { PhoneView } from "./components/PhoneView";
 import { PreflightPanel } from "./components/PreflightPanel";
@@ -108,6 +108,8 @@ export function App() {
     if (wasReady !== (heading !== null)) setSpectatorHeadingReady(heading !== null);
   }, []);
   const [flightPanelTab, setFlightPanelTab] = useState<FlightPanelTab>("mission");
+  // Kept here, not in ManualFlightPanel, so the aim survives switching Flight Deck tabs.
+  const [gimbal, setGimbal] = useState<GimbalAim>(GIMBAL_CENTER);
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const [loadingPreflight, setLoadingPreflight] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -934,8 +936,6 @@ export function App() {
                       studioStatus={studioStatus}
                       frame={frame}
                       events={events}
-                      controlsDisabled={!running}
-                      onManualMove={manualMove}
                       onSpectatorHeading={onSpectatorHeading}
                     />
                   )}
@@ -1043,6 +1043,8 @@ export function App() {
                       spectatorHeadingReady={spectatorHeadingReady}
                       getSpectatorHeading={() => spectatorHeading.current}
                       droneHeading={droneState?.vehicle?.pose?.yaw_deg ?? liveMap?.heading_deg}
+                      gimbal={gimbal}
+                      onGimbalChange={setGimbal}
                       onManualMove={manualMove}
                       onHold={() => void sendEmergency("hold")}
                       onOpenSettings={openSettings}
