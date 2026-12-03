@@ -72,17 +72,15 @@ The paper is for people. **The drone never sees it.** It only gets the task in w
 1. the prompt and the place
 2. each objective, whether it is static or dynamic, and its look-alikes
 3. a small map of where everything is
-4. the difficulty label
-5. the seed
+4. what counts as success for each objective: proof, timing and accuracy
+5. the difficulty label
+6. the seed
 
 ## Scoring
 
 1. **The drone decides when it is done.** It says "done" and gives one answer per objective it found.
 2. **The game checks each answer.** GTA V knows where everything really is, so the answer is simply true or false.
-3. **The kind of answer depends on the objective.** The mission file says, for each objective, what the drone must give:
-   1. a spot on the map, true if the real objective is near it
-   2. a box on a camera photo, true if the box is on the real objective
-   3. or both
+3. **Each objective sets its own rules before the run.** The game checks the proof using the timing and accuracy written in the mission file.
 4. The drone may find the objectives in any order.
 5. **Score = objectives found ÷ objectives total.** Finding 2 of 3 scores 0.67.
 6. **Wrong picks cost nothing.** Marking a look-alike just earns no points.
@@ -117,24 +115,10 @@ The paper is for people. **The drone never sees it.** It only gets the task in w
 7. Timed and untimed missions.
 8. A rule for how many runs are enough.
 
-## Still open
+## What counts as success?
 
-**1. How does the drone prove it found each objective?**
+1. **Proof:** Each objective says what the drone must show. A map spot or a camera photo might be enough; the task decides.
+2. **Timing:** Finding a moving objective can be checked at the moment of the sighting. Tracking it for 30 seconds must be checked over those 30 seconds. One sighting is not enough.
+3. **Accuracy:** Each objective says how precise the answer must be. There is no single distance that counts as close enough for every task.
 
-- [ ] It points to a spot on the map
-- [ ] It draws a box around it on a camera photo
-- [ ] Both
-
-Example: a parked car → map spot? A person in a crowd → photo box?
-
-**2. A moving objective keeps moving. When do we check where it really is?**
-
-- [ ] When the drone gives its answer
-- [ ] When the drone says "done"
-
-**3. How close does the drone's map spot need to be?**
-
-- [ ] 2 m
-- [ ] 3 m
-- [ ] 5 m
-- [ ] Depends on the size of the objective
+The mission file sets these rules before the run. The objective paper explains them in plain words.
