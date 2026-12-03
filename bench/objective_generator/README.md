@@ -49,12 +49,11 @@ flowchart LR
    1. every objective is on solid ground, not in water or inside a wall
    2. the drone can reach and see every objective
    3. the mission matches the prompt (a "night" prompt really is at night)
-   4. the difficulty label is right
 5. **The objective paper is written.**
 
 ## Difficulty
 
-Every mission is labeled **easy**, **medium** or **hard**. The checker counts the points. The agent does not choose the label. Each of these adds points:
+The mission editor labels each mission **easy**, **medium** or **hard**. It can consider:
 
 1. dynamic objectives
 2. look-alikes
@@ -62,8 +61,6 @@ Every mission is labeled **easy**, **medium** or **hard**. The checker counts th
 4. night, rain or fog
 5. crowds and traffic
 6. more objectives
-
-A few points is easy, more is medium, a lot is hard.
 
 ## The objective paper
 
@@ -93,7 +90,7 @@ The paper is for people. **The drone never sees it.** It only gets the task in w
 1. **Same seed, same mission.** Every drone and every HORUS version can be tested on exactly the same mission.
 2. **Seed saving.** Every run stores the prompt, the mission file, the seed, the objective paper and the result.
 3. **Replays reuse the saved mission file.** The agent gives a different answer each time it is asked, so a replay never asks it again.
-4. **Enough runs.** One run proves nothing. A mission is run with many seeds until the scores settle into a steady spread, the usual bell curve. Results are reported per difficulty level.
+4. **20 runs for now.** Run each mission 20 times with 20 different seeds, one per run. Save each seed with its result and report results by difficulty.
 
 ## What already exists
 
@@ -109,11 +106,11 @@ The paper is for people. **The drone never sees it.** It only gets the task in w
 1. The agent that turns a prompt into a mission file.
 2. Picking any place on the map. Today there are 14 hand-picked spots in [`bench/gta_spots.yaml`](../gta_spots.yaml).
 3. Weather and time of day in the mission file. Today they are set once in `HorusGta.ini`.
-4. The checker and the difficulty points.
+4. The automatic checker and the mission editor’s difficulty label.
 5. The objective paper.
 6. Scoring for several objectives in any order, with an answer type per objective.
 7. Timed and untimed missions.
-8. A rule for how many runs are enough.
+8. A runner that uses 20 different seeds per mission and saves each seed with its result.
 
 ## What counts as success?
 
