@@ -16,7 +16,7 @@ from typing import Any, Mapping, Sequence
 
 from horus.studio.proc import ManagedProcess, ProcessGroup
 from horus.studio.settings import StudioSettingsStore
-from horus.world.sitl import probe_tcp_port
+from horus.world.sitl import probe_tcp_port, sitl_serial_ready
 
 logger = logging.getLogger(__name__)
 
@@ -133,8 +133,14 @@ def wait_for_process_port(
     timeout_s: float,
     log_path: Path,
     label: str,
+    *,
+    sitl_serial: bool = False,
 ) -> None:
-    """Wait for `proc` to accept TCP connections on `host:port`, failing early if `proc` exits."""
+    """Wait for `proc` to accept TCP connections on `host:port`, failing early if `proc` exits.
+
+    `sitl_serial` marks an ArduPilot SITL `--serialN tcp:<port>:wait` port: on Windows it is
+    checked without connecting, because Cygwin SITL exits when that first connection closes (#48).
+    """
     deadline = time.monotonic() + timeout_s
     last_err: str | None = None
     while True:
@@ -149,7 +155,10 @@ def wait_for_process_port(
             err_note = f" (last probe error: {last_err})" if last_err else ""
             detail = f"\n{tail}" if tail else ""
             raise RuntimeError(f"{label} did not open {host}:{port} within {timeout_s:g}s{err_note}.{detail}")
-        ok, err = probe_tcp_port(host, port, timeout_s=min(0.4, remaining))
+        if sitl_serial:
+            ok, err = sitl_serial_ready(host, port, proc.pid, timeout_s=min(0.4, remaining))
+        else:
+            ok, err = probe_tcp_port(host, port, timeout_s=min(0.4, remaining))
         if ok:
             return
         last_err = err

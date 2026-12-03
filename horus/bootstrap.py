@@ -44,6 +44,18 @@ class AssetSpec:
     binary_relpath: str | None = None
     default_parm_relpath: str | None = None
     optional: bool = False
+    # Files an archive's binary needs beside it, such as the Cygwin runtime DLLs of ArduCopter.exe.
+    required_files: tuple[str, ...] = ()
+
+
+# The Cygwin runtime ArduCopter.exe imports; the first Windows zip lacked the last two (#48).
+WINDOWS_SITL_DLLS = (
+    "cygwin1.dll",
+    "cyggcc_s-seh-1.dll",
+    "cygstdc++-6.dll",
+    "cygiconv-2.dll",
+    "cygintl-8.dll",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +124,7 @@ def _sitl_asset_for_platform(key: str | None = None) -> AssetSpec:
             kind="sitl_archive",
             binary_relpath="ArduCopter.exe",
             default_parm_relpath="copter-default.parm",
+            required_files=WINDOWS_SITL_DLLS,
         )
     if key == "linux-aarch64":
         return AssetSpec(
@@ -223,13 +236,21 @@ def _resolve_sitl(cache_dir: Path, spec: AssetSpec, *, check_repo: bool = True) 
 
     # Check repo-local models/sitl or system PATH for developer checkouts.
     bin_name = spec.binary_relpath or _sitl_binary_name()
+    incomplete: list[str] = []
+
+    def complete(candidate: Path) -> bool:
+        missing = [name for name in spec.required_files if not (candidate.parent / name).is_file()]
+        if missing:
+            incomplete.append(f"incomplete SITL build in {candidate.parent}: missing {', '.join(missing)}")
+        return not missing
+
     if check_repo:
         repo_candidate = _repo_models_dir() / "sitl" / bin_name
-        if repo_candidate.is_file():
+        if repo_candidate.is_file() and complete(repo_candidate):
             return AssetStatus("sitl", True, repo_candidate, "repo", True, f"repo {repo_candidate}")
 
     cache_candidate = cache_dir / "sitl" / bin_name
-    if cache_candidate.is_file():
+    if cache_candidate.is_file() and complete(cache_candidate):
         src = "repo" if _is_project_models_root(cache_dir) else "cache"
         label = f"repo {cache_candidate}" if src == "repo" else f"cached {cache_candidate}"
         return AssetStatus("sitl", True, cache_candidate, src, True, label)
@@ -238,7 +259,9 @@ def _resolve_sitl(cache_dir: Path, spec: AssetSpec, *, check_repo: bool = True) 
     if path_bin:
         return AssetStatus("sitl", True, Path(path_bin), "env", True, f"PATH {path_bin}")
 
-    return AssetStatus("sitl", False, None, "missing", False, f"missing {spec.filename}")
+    # The repo's models/sitl and the cache can be one folder: report it once.
+    detail = "; ".join(dict.fromkeys(incomplete)) if incomplete else f"missing {spec.filename}"
+    return AssetStatus("sitl", False, None, "missing", False, detail)
 
 
 def _resolve_model(

@@ -58,7 +58,10 @@ def test_ensure_assets_downloads_verifies_sha256_and_reports_progress(tmp_path: 
     monkeypatch.delenv("HORUS_REID_MODEL", raising=False)
 
     sitl_archive = _tar_gz_bytes({"arducopter": b"ELF-MOCK", "copter-default.parm": b"FRAME_CLASS 1\n"})
-    sitl_zip = _zip_bytes({"ArduCopter.exe": b"PE-MOCK", "copter-default.parm": b"FRAME_CLASS 1\n"})
+    sitl_zip = _zip_bytes(
+        {"ArduCopter.exe": b"PE-MOCK", "copter-default.parm": b"FRAME_CLASS 1\n"}
+        | {name: b"DLL-MOCK" for name in WINDOWS_SITL_DLLS}
+    )
     yolo_bytes = b"ONNX-YOLO-MOCK"
     reid_bytes = b"ONNX-REID-MOCK"
 
@@ -134,7 +137,10 @@ def test_ensure_assets_skips_optional_reid_when_missing_from_release(tmp_path: P
     monkeypatch.delenv("HORUS_REID_MODEL", raising=False)
 
     sitl_archive = _tar_gz_bytes({"arducopter": b"ELF-MOCK", "copter-default.parm": b"FRAME_CLASS 1\n"})
-    sitl_zip = _zip_bytes({"ArduCopter.exe": b"PE-MOCK", "copter-default.parm": b"FRAME_CLASS 1\n"})
+    sitl_zip = _zip_bytes(
+        {"ArduCopter.exe": b"PE-MOCK", "copter-default.parm": b"FRAME_CLASS 1\n"}
+        | {name: b"DLL-MOCK" for name in WINDOWS_SITL_DLLS}
+    )
     yolo_bytes = b"ONNX-YOLO-MOCK"
 
     files = {
@@ -203,3 +209,68 @@ def test_ensure_assets_downloads_optional_reid_even_when_omitted_from_sha256sums
     assert statuses["reid"].available is True
     assert statuses["reid"].path == tmp_path / "models" / "osnet_x0_25_msmt17.onnx"
     assert statuses["reid"].path.read_bytes() == reid_bytes
+
+
+# A Windows SITL build needs these Cygwin runtime DLLs next to ArduCopter.exe (#48). The first
+# release zip lacked the last two, so ArduCopter.exe exited with STATUS_DLL_NOT_FOUND.
+OLD_ZIP_DLLS = ("cygwin1.dll", "cyggcc_s-seh-1.dll", "cygstdc++-6.dll")
+WINDOWS_SITL_DLLS = OLD_ZIP_DLLS + ("cygiconv-2.dll", "cygintl-8.dll")
+
+
+def _windows_sitl_dir(root: Path, dlls: tuple[str, ...]) -> Path:
+    sitl = root / "sitl"
+    sitl.mkdir(parents=True)
+    (sitl / "ArduCopter.exe").write_bytes(b"PE-MOCK")
+    (sitl / "copter-default.parm").write_text("FRAME_CLASS 1\n", encoding="utf-8")
+    for name in dlls:
+        (sitl / name).write_bytes(b"DLL-MOCK")
+    return sitl
+
+
+def _as_windows(monkeypatch) -> None:
+    monkeypatch.setattr("horus.bootstrap.platform_key", lambda: "windows-x86_64")
+    monkeypatch.delenv("HORUS_SITL_BIN", raising=False)
+
+
+def test_windows_sitl_missing_cygwin_dlls_is_not_ready(tmp_path: Path, monkeypatch) -> None:
+    _as_windows(monkeypatch)
+    _windows_sitl_dir(tmp_path, OLD_ZIP_DLLS)
+
+    status = check_assets(tmp_path)["sitl"]
+
+    assert status.available is False
+    assert "cygiconv-2.dll" in status.detail and "cygintl-8.dll" in status.detail
+
+
+def test_windows_sitl_with_all_cygwin_dlls_is_ready(tmp_path: Path, monkeypatch) -> None:
+    _as_windows(monkeypatch)
+    sitl = _windows_sitl_dir(tmp_path, WINDOWS_SITL_DLLS)
+
+    status = check_assets(tmp_path)["sitl"]
+
+    assert status.available is True
+    assert status.path == sitl / "ArduCopter.exe"
+
+
+def test_ensure_assets_replaces_a_windows_sitl_build_missing_dlls(tmp_path: Path, monkeypatch) -> None:
+    _as_windows(monkeypatch)
+    monkeypatch.setenv("HORUS_ASSETS_BASE_URL", "https://assets.example.test/release")
+    sitl = _windows_sitl_dir(tmp_path, OLD_ZIP_DLLS)
+    fixed_zip = _zip_bytes(
+        {"ArduCopter.exe": b"PE-MOCK", "copter-default.parm": b"FRAME_CLASS 1\n"}
+        | {name: b"DLL-MOCK" for name in WINDOWS_SITL_DLLS}
+    )
+    files = {"/release/arducopter-4.7.1-windows-x86_64.zip": fixed_zip}
+    files["/release/SHA256SUMS.txt"] = (
+        f"{hashlib.sha256(fixed_zip).hexdigest()}  arducopter-4.7.1-windows-x86_64.zip\n".encode()
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = files.get(request.url.path)
+        return httpx.Response(404) if body is None else httpx.Response(200, content=body)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        statuses = ensure_assets(cache_dir=tmp_path, client=client, include_models=False)
+
+    assert statuses["sitl"].available is True
+    assert (sitl / "cygiconv-2.dll").is_file() and (sitl / "cygintl-8.dll").is_file()

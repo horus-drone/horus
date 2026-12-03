@@ -216,6 +216,7 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
             25.0,
             sitl_log,
             "ArduCopter SITL",
+            sitl_serial=True,
         )
 
         st = ctx.settings_store.load_settings()
