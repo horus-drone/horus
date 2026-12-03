@@ -77,8 +77,18 @@ The paper is for people. **The drone never sees it.** It only gets the task in w
 
 ## Scoring
 
-1. The drone may find the objectives in any order.
-2. **Score = objectives found ÷ objectives total.** Finding 2 of 3 scores 0.67.
+1. **The drone decides when it is done.** It says "done" and gives one answer per objective it found.
+2. **The game checks each answer.** GTA V knows where everything really is, so the answer is simply true or false.
+3. **The kind of answer depends on the objective.** The mission file says, for each objective, what the drone must give:
+   1. a spot on the map, true if the real objective is near it
+   2. a box on a camera photo, true if the box is on the real objective
+   3. or both
+4. The drone may find the objectives in any order.
+5. **Score = objectives found ÷ objectives total.** Finding 2 of 3 scores 0.67.
+6. **Wrong picks cost nothing.** Marking a look-alike just earns no points.
+7. **Timed or untimed.** Each mission is one of the two:
+   1. **Timed:** objectives still unfound when time runs out count as missed.
+   2. **Untimed:** the mission runs until the drone says "done".
 
 ## Fair, repeatable tests
 
@@ -103,11 +113,12 @@ The paper is for people. **The drone never sees it.** It only gets the task in w
 3. Weather and time of day in the mission file. Today they are set once in `HorusGta.ini`.
 4. The checker and the difficulty points.
 5. The objective paper.
-6. Scoring for several objectives in any order.
-7. A rule for how many runs are enough.
+6. Scoring for several objectives in any order, with an answer type per objective.
+7. Timed and untimed missions.
+8. A rule for how many runs are enough.
 
 ## Still open
 
-1. What counts as "found": a mark close to the real spot, flying close to it, or both?
-2. Does marking a look-alike as an objective cost points?
-3. Does a mission have a time limit?
+1. Which objectives need a map spot, which need a photo box, and which need both.
+2. For a dynamic objective, at what moment its real position is checked: when the drone gives the answer, or when it says "done".
+3. How near the map spot must be to count as true.
