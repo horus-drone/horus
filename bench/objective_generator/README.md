@@ -119,6 +119,22 @@ The paper is for people. **The drone never sees it.** It only gets the task in w
 
 ## Still open
 
-1. Which objectives need a map spot, which need a photo box, and which need both.
-2. For a dynamic objective, at what moment its real position is checked: when the drone gives the answer, or when it says "done".
-3. How near the map spot must be to count as true.
+**1. How does the drone prove it found each objective?**
+
+- [ ] It points to a spot on the map
+- [ ] It draws a box around it on a camera photo
+- [ ] Both
+
+Example: a parked car → map spot? A person in a crowd → photo box?
+
+**2. A moving objective keeps moving. When do we check where it really is?**
+
+- [ ] When the drone gives its answer
+- [ ] When the drone says "done"
+
+**3. How close does the drone's map spot need to be?**
+
+- [ ] 2 m
+- [ ] 3 m
+- [ ] 5 m
+- [ ] Depends on the size of the objective
