@@ -65,6 +65,11 @@ class TrackedTarget:
     last_seen_center_norm: tuple[float, float] | None = None
     last_seen_bearing_deg: float | None = None
     offscreen_direction: str | None = None
+    # How the seed reached the current frame: prompt | forward | template | prompt_fallback
+    seed_source: str = "prompt"
+    seed_match_score: float | None = None
+    seed_area_ratio: float | None = None
+    seed_stale: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -82,7 +87,13 @@ class TrackedTarget:
             "visible": self.visible,
             "health": self.health,
             "tracking_ok": self.tracking_ok,
+            "seed_source": self.seed_source,
+            "seed_stale": self.seed_stale,
         }
+        if self.seed_match_score is not None:
+            d["seed_match_score"] = round(float(self.seed_match_score), 3)
+        if self.seed_area_ratio is not None:
+            d["seed_area_ratio"] = round(float(self.seed_area_ratio), 2)
         if self.last_seen_center_norm is not None:
             d["last_seen_center_norm"] = [
                 round(float(self.last_seen_center_norm[0]), 4),
@@ -460,7 +471,7 @@ def project_image_point_3d(
 
 def _state_color(phase: str, health: str = "healthy") -> tuple[int, int, int]:
     p = (phase or "idle").strip().lower()
-    if p in {"blocked", "stalled", "override", "error"}:
+    if p in {"blocked", "stalled", "override", "error", "no_lock"}:
         return _COLOR_ROSE
     if p in {"arrived"}:
         return _COLOR_CYAN
@@ -579,13 +590,112 @@ def _draw_dashed_line(
         pos += step
 
 
-def draw_coord_grid(canvas: np.ndarray) -> np.ndarray:
-    """Draw dual-contrast [0.0..1.0] 0.1/0.2 gridlines + all-4-edge rulers onto `canvas`.
+def relocalize_target_template(
+    seed_frame: np.ndarray,
+    latest_frame: np.ndarray,
+    *,
+    bbox_xyxy: Sequence[float] | None = None,
+    bbox_norm: Sequence[float] | None = None,
+    point_norm: Sequence[float] | None = None,
+    min_score: float = 0.80,
+    min_box_px: float = 24.0,
+) -> tuple[tuple[float, float], tuple[float, float, float, float], float] | None:
+    """Find the seed target's appearance in `latest_frame` by normalized template matching.
 
-    Preserves exact 1:1 image geometry (no outer margin padding) so agent coordinates
-    map directly onto DAM4SAM / SAM 2.1 input space without offset errors.
-    - Major solid lines at 0.2, 0.4, 0.6, 0.8 (labeled on all 4 edges).
-    - Minor dashed lines at 0.1, 0.3, 0.5, 0.7, 0.9 (labeled on all 4 edges when W >= 360, H >= 280).
+    This is the crop idea used as a *fallback*: cut the target patch (plus context) from the
+    clean seed frame the agent inspected, search for it in the clean current frame, and return
+    a fresh normalized center/box for SAM 2.1. SAM 2.1's `input_masks` can seed a mask at a
+    frame, but it cannot search a new frame for that appearance; the crop has to be matched
+    first, then SAM is re-seeded on the matched box. It only runs when SAM's forward memory step
+    from the pinned frame to the current frame fails, so it never overrides a healthy track.
+    Tiny crops are rejected (`min_box_px`) because they are mostly background and match road or
+    sky at moderate scores; a false re-localization is worse than asking the agent to re-capture.
+    """
+    sh, sw = seed_frame.shape[:2]
+    lh, lw = latest_frame.shape[:2]
+    if (sh, sw) != (lh, lw):
+        return None
+
+    x1 = y1 = x2 = y2 = None
+    if bbox_xyxy is not None and len(bbox_xyxy) == 4:
+        x1, y1, x2, y2 = (float(v) for v in bbox_xyxy)
+    elif bbox_norm is not None and len(bbox_norm) == 4:
+        x1, y1, x2, y2 = (
+            float(bbox_norm[0]) * sw,
+            float(bbox_norm[1]) * sh,
+            float(bbox_norm[2]) * sw,
+            float(bbox_norm[3]) * sh,
+        )
+    elif point_norm is not None and len(point_norm) == 2:
+        cx, cy = float(point_norm[0]) * sw, float(point_norm[1]) * sh
+        bw, bh = max(12.0, 0.12 * sw), max(12.0, 0.18 * sh)
+        x1, y1, x2, y2 = cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2
+    else:
+        return None
+
+    x1 = max(0.0, min(float(sw - 2), x1))
+    y1 = max(0.0, min(float(sh - 2), y1))
+    x2 = max(x1 + 2.0, min(float(sw), x2))
+    y2 = max(y1 + 2.0, min(float(sh), y2))
+    bw, bh = x2 - x1, y2 - y1
+    # Tiny crops are mostly background/context, so a normalized template match is not
+    # trustworthy: a 20 px person can "match" an empty patch of road. Let SAM's own
+    # memory handle those and report the failure instead of re-localizing a false box.
+    if bw < float(min_box_px) or bh < float(min_box_px):
+        return None
+
+    pad_x, pad_y = max(4.0, 0.25 * bw), max(4.0, 0.25 * bh)
+    cx1 = max(0, int(round(x1 - pad_x)))
+    cy1 = max(0, int(round(y1 - pad_y)))
+    cx2 = min(sw, int(round(x2 + pad_x)))
+    cy2 = min(sh, int(round(y2 + pad_y)))
+    template = seed_frame[cy1:cy2, cx1:cx2]
+    if template.shape[0] < 10 or template.shape[1] < 10:
+        return None
+
+    crop_w = float(cx2 - cx1)
+    crop_h = float(cy2 - cy1)
+    rel_x1 = (x1 - cx1) / crop_w
+    rel_y1 = (y1 - cy1) / crop_h
+    rel_x2 = (x2 - cx1) / crop_w
+    rel_y2 = (y2 - cy1) / crop_h
+
+    best: tuple[float, int, int, int, int] | None = None
+    for scale in (0.65, 0.8, 0.95, 1.1, 1.3, 1.55, 1.85):
+        tw = int(round(template.shape[1] * scale))
+        th = int(round(template.shape[0] * scale))
+        if tw < 10 or th < 10 or tw > lw or th > lh:
+            continue
+        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
+        tpl = cv2.resize(template, (tw, th), interpolation=interp)
+        try:
+            res = cv2.matchTemplate(latest_frame, tpl, cv2.TM_CCOEFF_NORMED)
+        except cv2.error:
+            continue
+        res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+        _, score, _, loc = cv2.minMaxLoc(res)
+        if best is None or float(score) > best[0]:
+            best = (float(score), int(loc[0]), int(loc[1]), tw, th)
+
+    if best is None or best[0] < float(min_score):
+        return None
+    score, mx, my, tw, th = best
+    tx1 = max(0.0, min(float(lw - 2), mx + rel_x1 * tw))
+    ty1 = max(0.0, min(float(lh - 2), my + rel_y1 * th))
+    tx2 = max(tx1 + 2.0, min(float(lw), mx + rel_x2 * tw))
+    ty2 = max(ty1 + 2.0, min(float(lh), my + rel_y2 * th))
+    center = (0.5 * (tx1 + tx2) / lw, 0.5 * (ty1 + ty2) / lh)
+    box = (tx1 / lw, ty1 / lh, tx2 / lw, ty2 / lh)
+    return center, box, score
+
+
+def draw_coord_grid(canvas: np.ndarray) -> np.ndarray:
+    """Draw a subtle normalized [0.0..1.0] grid directly on the image.
+
+    The image itself is the coordinate frame: there is no padding and no border, so a
+    normalized point maps directly to the pixels the agent sees. No numbers are drawn;
+    computer-use style agents localize against the same frame they receive.
+    - Solid lines every 0.2, dashed lines every 0.1, short ticks every 0.05.
     """
     h, w = canvas.shape[:2]
     if h < 32 or w < 32:
@@ -595,17 +705,17 @@ def draw_coord_grid(canvas: np.ndarray) -> np.ndarray:
     light_overlay = canvas.copy()
     dark_color = (15, 23, 42)
     major_color = (248, 250, 252)
-    minor_color = (210, 222, 236)
+    minor_color = (226, 234, 244)
     major = (0.2, 0.4, 0.6, 0.8)
     minor = (0.1, 0.3, 0.5, 0.7, 0.9)
 
     for frac in minor:
         px = max(1, min(w - 2, int(round(frac * w))))
         py = max(1, min(h - 2, int(round(frac * h))))
-        _draw_dashed_line(dark_overlay, (px, 0), (px, h - 1), dark_color, thickness=2, dash_px=5, gap_px=5)
-        _draw_dashed_line(dark_overlay, (0, py), (w - 1, py), dark_color, thickness=2, dash_px=5, gap_px=5)
-        _draw_dashed_line(light_overlay, (px, 0), (px, h - 1), minor_color, thickness=1, dash_px=5, gap_px=5)
-        _draw_dashed_line(light_overlay, (0, py), (w - 1, py), minor_color, thickness=1, dash_px=5, gap_px=5)
+        _draw_dashed_line(dark_overlay, (px, 0), (px, h - 1), dark_color, thickness=2, dash_px=6, gap_px=5)
+        _draw_dashed_line(dark_overlay, (0, py), (w - 1, py), dark_color, thickness=2, dash_px=6, gap_px=5)
+        _draw_dashed_line(light_overlay, (px, 0), (px, h - 1), minor_color, thickness=1, dash_px=6, gap_px=5)
+        _draw_dashed_line(light_overlay, (0, py), (w - 1, py), minor_color, thickness=1, dash_px=6, gap_px=5)
 
     for frac in major:
         px = max(1, min(w - 2, int(round(frac * w))))
@@ -615,44 +725,26 @@ def draw_coord_grid(canvas: np.ndarray) -> np.ndarray:
         cv2.line(light_overlay, (px, 0), (px, h - 1), major_color, 1, cv2.LINE_AA)
         cv2.line(light_overlay, (0, py), (w - 1, py), major_color, 1, cv2.LINE_AA)
 
-    for step in range(1, 10):
-        frac = step * 0.1
+    # Edge ticks every 0.05, longer on the 0.1 lines.
+    for step in range(1, 20):
+        frac = step * 0.05
         px = max(1, min(w - 2, int(round(frac * w))))
         py = max(1, min(h - 2, int(round(frac * h))))
-        tlen = 9 if (step % 2 == 0) else 6
+        tlen = 10 if step % 2 == 0 else 5
         cv2.line(light_overlay, (px, 0), (px, min(h - 1, tlen)), major_color, 1, cv2.LINE_AA)
         cv2.line(light_overlay, (px, max(0, h - 1 - tlen)), (px, h - 1), major_color, 1, cv2.LINE_AA)
         cv2.line(light_overlay, (0, py), (min(w - 1, tlen), py), major_color, 1, cv2.LINE_AA)
         cv2.line(light_overlay, (max(0, w - 1 - tlen), py), (w - 1, py), major_color, 1, cv2.LINE_AA)
 
-    # Subtle center (0.5, 0.5) tick cross to anchor visual symmetry
+    # Center (0.5, 0.5) cross, the visual symmetry anchor.
     cx, cy = w // 2, h // 2
     cv2.line(dark_overlay, (cx - 8, cy), (cx + 8, cy), dark_color, 2, cv2.LINE_AA)
     cv2.line(dark_overlay, (cx, cy - 8), (cx, cy + 8), dark_color, 2, cv2.LINE_AA)
     cv2.line(light_overlay, (cx - 8, cy), (cx + 8, cy), major_color, 1, cv2.LINE_AA)
     cv2.line(light_overlay, (cx, cy - 8), (cx, cy + 8), major_color, 1, cv2.LINE_AA)
 
-    cv2.addWeighted(dark_overlay, 0.16, canvas, 0.84, 0.0, canvas)
-    cv2.addWeighted(light_overlay, 0.24, canvas, 0.76, 0.0, canvas)
-
-    # Edge axis tag + readable numeric ruler labels along all 4 edges (top/bottom X, left/right Y)
-    _draw_translucent_pill(canvas, "X>Yv", 2, 2, alpha=0.72, font_scale=0.33)
-    show_minor_labels = w >= 360 and h >= 280
-    fractions = tuple(round(0.1 * i, 1) for i in range(1, 10)) if show_minor_labels else major
-    bottom_y = max(4, h - 18)
-    right_x = max(4, w - 30)
-    for frac in fractions:
-        is_major = int(round(frac * 10)) % 2 == 0
-        label = f"{frac:.1f}"
-        font_scale = 0.35 if is_major else 0.31
-        alpha_pill = 0.70 if is_major else 0.56
-        text_bgr = (255, 255, 255) if is_major else (208, 220, 234)
-        px = max(34, min(w - 36, int(round(frac * w)) - 13))
-        py = max(22, min(h - 24, int(round(frac * h)) - 7))
-        _draw_translucent_pill(canvas, label, px, 2, text_bgr=text_bgr, alpha=alpha_pill, font_scale=font_scale)
-        _draw_translucent_pill(canvas, label, px, bottom_y, text_bgr=text_bgr, alpha=alpha_pill, font_scale=font_scale)
-        _draw_translucent_pill(canvas, label, 2, py, text_bgr=text_bgr, alpha=alpha_pill, font_scale=font_scale)
-        _draw_translucent_pill(canvas, label, right_x, py, text_bgr=text_bgr, alpha=alpha_pill, font_scale=font_scale)
+    cv2.addWeighted(dark_overlay, 0.22, canvas, 0.78, 0.0, canvas)
+    cv2.addWeighted(light_overlay, 0.40, canvas, 0.60, 0.0, canvas)
     return canvas
 
 
@@ -854,7 +946,8 @@ def render_hud_frame(
             oov_text = "Target out of view | Waiting"
         (tw, _), _ = cv2.getTextSize(oov_text, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
         pill_x = max(8, (w - (tw + 16)) // 2)
-        _draw_translucent_pill(canvas, oov_text, pill_x, max(36, h - 38), border_bgr=_COLOR_AMBER, font_scale=0.48)
+        oov_y = max(36, h - 38)
+        _draw_translucent_pill(canvas, oov_text, pill_x, oov_y, border_bgr=_COLOR_AMBER, font_scale=0.48)
 
     if norm_phase != "idle":
         phase_label = norm_phase.upper()
@@ -944,7 +1037,7 @@ def render_depth_measurements_jpeg(
     *,
     bbox_measurement: Mapping[str, Any] | None = None,
     between_points: Mapping[str, Any] | None = None,
-    coord_grid: bool = True,
+    coord_grid: bool = False,
     quality: int = 85,
 ) -> bytes:
     """Render Depth Anything V2 point/bbox distance markers and optional 3D separation overlay."""
@@ -1148,6 +1241,9 @@ class VisionEngine:
         self._last_raw_depth_map: np.ndarray | None = None
         self._last_depth_map: np.ndarray | None = None
         self._recent_frames: deque[tuple[int, float, np.ndarray, np.ndarray | None]] = deque(maxlen=12)
+        # Frames actually returned to an agent. The live ring holds <1 s at 30 fps, while an
+        # agent needs the exact inspected frame seconds later when it calls lock_target.
+        self._pinned_frames: deque[tuple[int, float, np.ndarray, np.ndarray | None]] = deque(maxlen=8)
         self._frame_counter = 0
 
         self._vision_times: deque[float] = deque(maxlen=30)
@@ -1379,14 +1475,40 @@ class VisionEngine:
         """No-op compatibility helper."""
         return tuple(str(c).strip().lower() for c in (base_classes or ()) if str(c).strip())
 
-    def get_frame_by_id(
-        self, frame_id: int, max_age_s: float = 8.0
-    ) -> tuple[np.ndarray, np.ndarray | None] | None:
-        """Look up a recent retained frame by `frame_id` if still within `max_age_s`."""
+    def pin_frame(self, frame_id: int) -> bool:
+        """Retain the frame an agent is inspecting so a later `lock_target(frame_id=...)` is exact.
+
+        The live ring is intentionally tiny (12 frames), so a snapshot read by a vision model
+        would otherwise expire before the lock call. Pinned frames keep the BGR image and depth
+        map (a few MB each) for the last 8 inspected frames.
+        """
+        fid = int(frame_id)
         now = time.monotonic()
         with self._lock:
-            for fid, ts, bgr, depth in reversed(self._recent_frames):
-                if fid == int(frame_id) and (now - ts) <= max_age_s:
+            if any(p[0] == fid for p in self._pinned_frames):
+                return True
+            for recent_id, _ts, bgr, depth in reversed(self._recent_frames):
+                if recent_id == fid:
+                    self._pinned_frames.append((fid, now, bgr, depth))
+                    return True
+            snap = self._latest_snapshot
+            if snap is not None and int(snap.frame_id) == fid:
+                self._pinned_frames.append((fid, now, snap.bgr_frame, snap.depth_map_m))
+                return True
+        return False
+
+    def get_frame_by_id(
+        self, frame_id: int, max_age_s: float = 8.0, *, pinned_max_age_s: float = 90.0
+    ) -> tuple[np.ndarray, np.ndarray | None] | None:
+        """Look up a retained frame by `frame_id` (pinned agent snapshots first, then the live ring)."""
+        fid = int(frame_id)
+        now = time.monotonic()
+        with self._lock:
+            for recent_id, ts, bgr, depth in reversed(self._pinned_frames):
+                if recent_id == fid and (now - ts) <= pinned_max_age_s:
+                    return bgr, depth
+            for recent_id, ts, bgr, depth in reversed(self._recent_frames):
+                if recent_id == fid and (now - ts) <= max_age_s:
                     return bgr, depth
         return None
 
@@ -1716,18 +1838,76 @@ class VisionEngine:
                 point_norm=point_norm,
                 bbox_norm=bbox_norm,
             )
+            seed_source = "prompt"
+            seed_match_score: float | None = None
+            seed_area_ratio: float | None = None
+            seed_stale = False
+            init_area = float(getattr(step, "area_frac", 0.0) or 0.0)
+            seed_bbox_xyxy = getattr(step, "bbox_xyxy", None)
             if init_frame_bgr is not None and init_frame_bgr is not latest_frame:
                 fwd_step = self._tracker.track_frame(latest_frame)
                 if getattr(fwd_step, "visible", False):
                     step = fwd_step
+                    seed_source = "forward"
+                    # A mask that explodes across the frame jump has almost certainly leaked
+                    # onto the background. Re-check the clean crop at a strict match score;
+                    # never silently trust a ballooned mask.
+                    if init_area > 0.0:
+                        seed_area_ratio = float(fwd_step.area_frac) / init_area
+                        if seed_area_ratio >= 20.0 and float(fwd_step.area_frac) >= 0.02:
+                            reloc = relocalize_target_template(
+                                seed_frame,
+                                latest_frame,
+                                bbox_xyxy=seed_bbox_xyxy,
+                                bbox_norm=bbox_norm,
+                                point_norm=point_norm,
+                                min_score=0.80,
+                            )
+                            if reloc is not None:
+                                rel_point, rel_bbox, rel_score = reloc
+                                re_step = self._tracker.init_track(
+                                    latest_frame,
+                                    point_norm=rel_point,
+                                    bbox_norm=rel_bbox,
+                                )
+                                if getattr(re_step, "visible", False):
+                                    step = re_step
+                                    seed_source = "template"
+                                    seed_match_score = rel_score
+                                    seed_area_ratio = None
                 elif getattr(step, "visible", False):
-                    # Target shifted too far during LLM turn latency; re-seed at latest frame prompt
-                    re_step = self._tracker.init_track(
+                    # SAM's memory lost the target across the drone's movement. Before falling
+                    # back to the stale prompt, cut the target patch from the seed frame and
+                    # look for that appearance in the current clean frame (the crop idea).
+                    reloc = relocalize_target_template(
+                        seed_frame,
                         latest_frame,
-                        point_norm=point_norm,
+                        bbox_xyxy=getattr(step, "bbox_xyxy", None),
                         bbox_norm=bbox_norm,
+                        point_norm=point_norm,
                     )
-                    step = re_step
+                    if reloc is not None:
+                        rel_point, rel_bbox, rel_score = reloc
+                        re_step = self._tracker.init_track(
+                            latest_frame,
+                            point_norm=rel_point,
+                            bbox_norm=rel_bbox,
+                        )
+                        if getattr(re_step, "visible", False):
+                            step = re_step
+                            seed_source = "template"
+                            seed_match_score = rel_score
+                    if seed_source != "template":
+                        # Last resort: re-seed at the original normalized prompt so the returned
+                        # image shows what SAM sees, but mark the seed stale: the agent's point
+                        # may no longer be on the target after the drone moved.
+                        step = self._tracker.init_track(
+                            latest_frame,
+                            point_norm=point_norm,
+                            bbox_norm=bbox_norm,
+                        )
+                        seed_source = "prompt_fallback"
+                        seed_stale = True
 
             now = time.monotonic()
             self._track_seq += 1
@@ -1761,6 +1941,10 @@ class VisionEngine:
                 capture_attitude=cap_att,
                 capture_pose=cap_pose,
             )
+            target.seed_source = seed_source
+            target.seed_match_score = seed_match_score
+            target.seed_area_ratio = seed_area_ratio
+            target.seed_stale = seed_stale
             self._locked_target = target
             self._ema_bbox = target.bbox_xyxy if target.visible else None
 
@@ -2035,6 +2219,7 @@ class VisionEngine:
         note: str | None = None,
         spotter_label: str = "",
         quality: int = 85,
+        coord_grid: bool = False,
     ) -> bytes | None:
         with self._lock:
             snap = self._latest_snapshot
@@ -2053,6 +2238,7 @@ class VisionEngine:
             spotter_label=spotter_label,
             smoothed_bbox_xyxy=ema,
             lock_anim_frame=anim,
+            coord_grid=coord_grid,
             quality=quality,
         )
 

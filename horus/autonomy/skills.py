@@ -41,29 +41,59 @@ from horus.autonomy.vision_engine import (
 logger = logging.getLogger(__name__)
 
 COORD_GUIDE_TEXT = (
-    "Normalized [0.0..1.0] (X left-to-right across top/bottom rulers, Y top-to-bottom along left/right "
-    "rulers; solid lines at 0.2/0.4/0.6/0.8, dashed lines at 0.1/0.3/0.5/0.7/0.9). Bracket the center of "
-    "the target's solid body between its two nearest vertical X lines and two nearest horizontal Y lines, "
-    "interpolate [x, y], and pass point=[x, y] or bbox=[x1, y1, x2, y2] to approach_target()/"
-    "follow_target()/orbit_target() (or measure_distance() to measure Depth Anything V2 distances without "
-    "moving, or lock_target() to hold a lock without flying)."
+    "COORDINATE CONTRACT: the returned image itself is the coordinate frame. There is NO border "
+    "and NO padding, so [0, 1] maps to the exact image you see. x = 0.0 at the LEFT edge, 1.0 at "
+    "the RIGHT edge; y = 0.0 at the TOP edge, 1.0 at the BOTTOM edge. Read [x, y] at the CENTER "
+    "of the target's visible body, never at an outer edge. The image is clean: no grid, no numbers "
+    "and no border, so estimate the fraction directly from the scene. Example: a body center just "
+    "right of 0.4 and just below 0.5 is point=[0.43, 0.52]. "
+    "Pass coord_space='norm' (the default) with point=[x, y] or bbox=[x1, y1, x2, y2]. If your "
+    "model emits 0..1000 coordinates pass coord_space='0_1000'; if it emits image pixels pass "
+    "coord_space='pixels'. Values are never auto-detected, because pixels and 0..1000 overlap. "
+    "Prefer norm when the client may resize the image; pixels are exact only at the original size. "
+    "For a small or distant target prefer a tight bbox, and pass frame_id=<capture_snapshot frame_id> so the "
+    "seed lands on the exact frame you inspected. Use measure_distance(point=[x, y]) for calibrated depth "
+    "without moving, or lock_target(point=[x, y], frame_id=...) to hold a lock without flying."
 )
 
 # Default timeout before an out-of-view DAM4SAM track escalates to VLM re-anchor or target_lost.
 OUT_OF_VIEW_TIMEOUT_S = 6.0
 
+# SAM 2.1 drifts to a similar-coloured patch when the seed mask is only a few pixels, which is
+# worse than a loud no_lock: the agent would fly to the wrong place and still see status=success.
+# Reject seeds below these bounds and tell the agent to move closer first.
+MIN_SEED_AREA_FRAC = 0.0005
+MIN_SEED_BOX_PX = 6.0
 
-def _normalize_agent_coords(
+
+def _normalize_agent_coords_ex(
     point: Sequence[float] | None,
     bbox: Sequence[float] | None,
     frame_shape: tuple[int, ...],
-    coord_space: str = "auto",
-) -> tuple[tuple[float, float] | None, tuple[float, float, float, float] | None]:
-    """Validate and normalize agent-supplied `point=[x, y]` and/or `bbox=[x1, y1, x2, y2]` into `[0, 1]`."""
+    coord_space: str = "norm",
+) -> tuple[
+    tuple[float, float] | None,
+    tuple[float, float, float, float] | None,
+    str,
+]:
+    """Validate agent coordinates and return ``(point_norm, bbox_norm, space_used)``.
+
+    The image is the coordinate frame: no border and no padding, so ``norm`` maps ``[0, 1]``
+    to the exact image the agent saw. ``0_1000`` and ``pixels`` are explicit alternatives for
+    models that emit those conventions. There is deliberately no auto-detection: pixel values
+    and 0..1000 values overlap on small images, so guessing can silently lock the wrong object.
+    """
     h, w = max(1, int(frame_shape[0])), max(1, int(frame_shape[1]))
-    space = str(coord_space or "auto").strip().lower()
-    if space not in {"auto", "norm", "0_1000", "pixels"}:
-        raise ValueError(f"coord_space must be 'auto', 'norm', '0_1000', or 'pixels', got {coord_space!r}")
+    space = str(coord_space or "norm").strip().lower()
+    if space == "auto":
+        raise ValueError(
+            "coord_space='auto' is ambiguous (pixel and 0..1000 values overlap); pass "
+            "'norm' (default), '0_1000', or 'pixels' explicitly."
+        )
+    if space not in {"norm", "0_1000", "pixels"}:
+        raise ValueError(
+            f"coord_space must be 'norm', '0_1000', or 'pixels', got {coord_space!r}"
+        )
 
     p_vals: tuple[float, float] | None = None
     b_vals: tuple[float, float, float, float] | None = None
@@ -88,21 +118,28 @@ def _normalize_agent_coords(
         all_vals.extend((bx1, by1, bx2, by2))
 
     if not all_vals:
-        return None, None
+        return None, None, space
 
-    if space == "auto":
-        max_v = max(abs(v) for v in all_vals)
-        if max_v <= 1.05:
-            space = "norm"
-        else:
-            x_candidates = ([p_vals[0]] if p_vals is not None else []) + ([b_vals[0], b_vals[2]] if b_vals is not None else [])
-            y_candidates = ([p_vals[1]] if p_vals is not None else []) + ([b_vals[1], b_vals[3]] if b_vals is not None else [])
-            max_x = max(x_candidates) if x_candidates else 0.0
-            max_y = max(y_candidates) if y_candidates else 0.0
-            if max_v <= 1000.0 and (max_x > float(w) or max_y > float(h)):
-                space = "0_1000"
-            else:
-                space = "pixels"
+    def _check_range(values: Sequence[float], lo: float, hi: float, name: str) -> None:
+        for v in values:
+            if v < lo or v > hi:
+                raise ValueError(
+                    f"coord_space={name!r} expects values in [{lo:g}, {hi:g}] for a "
+                    f"{w}x{h} image; got {v:g}. Pass 'norm' for [0,1], '0_1000' for the "
+                    "0..1000 convention, or 'pixels' for image pixels."
+                )
+
+    if space == "norm":
+        _check_range(all_vals, -0.05, 1.05, "norm")
+    elif space == "0_1000":
+        _check_range(all_vals, -50.0, 1050.0, "0_1000")
+    else:
+        if p_vals is not None:
+            _check_range((p_vals[0],), -2.0, float(w) + 2.0, "pixels")
+            _check_range((p_vals[1],), -2.0, float(h) + 2.0, "pixels")
+        if b_vals is not None:
+            _check_range((b_vals[0], b_vals[2]), -2.0, float(w) + 2.0, "pixels")
+            _check_range((b_vals[1], b_vals[3]), -2.0, float(h) + 2.0, "pixels")
 
     def _scale_xy(xv: float, yv: float) -> tuple[float, float]:
         if space == "norm":
@@ -130,6 +167,17 @@ def _normalize_agent_coords(
             ny2 = min(1.0, ny1 + 0.02)
         norm_box = (nx1, ny1, nx2, ny2)
 
+    return norm_pt, norm_box, space
+
+
+def _normalize_agent_coords(
+    point: Sequence[float] | None,
+    bbox: Sequence[float] | None,
+    frame_shape: tuple[int, ...],
+    coord_space: str = "norm",
+) -> tuple[tuple[float, float] | None, tuple[float, float, float, float] | None]:
+    """Validate and normalize agent-supplied `point=[x, y]` and/or `bbox=[x1, y1, x2, y2]` into `[0, 1]`."""
+    norm_pt, norm_box, _space = _normalize_agent_coords_ex(point, bbox, frame_shape, coord_space)
     return norm_pt, norm_box
 
 
@@ -230,7 +278,8 @@ class AutonomySkills:
         self._gimbal_last_cmd: tuple[float, float] | None = None
         self._state_lock = threading.RLock()
 
-    def _use_agent_coord_grid(self) -> bool:
+    def _use_agent_coord_guide(self) -> bool:
+        """Whether to attach the normalized coordinate guide text for agent grounding."""
         return str(getattr(self.grounding, "provider_name", "") or "").strip().lower() == "agent"
 
     def set_verify_interval(self, interval_s: float) -> None:
@@ -695,6 +744,10 @@ class AutonomySkills:
             "used_point_fallback": res.used_point_fallback,
             "reason": res.reason,
             "identity_unverified": False,
+            "seed_source": getattr(target, "seed_source", "prompt"),
+            "seed_match_score": getattr(target, "seed_match_score", None),
+            "seed_area_ratio": getattr(target, "seed_area_ratio", None),
+            "seed_stale": bool(getattr(target, "seed_stale", False)),
         }
         with self._state_lock:
             self._lock_info = lock
@@ -710,22 +763,32 @@ class AutonomySkills:
         bbox: Sequence[float] | None,
         description: str,
         box_size: float | None = None,
-        coord_space: str = "auto",
+        coord_space: str = "norm",
         frame_id: int | None = None,
         init_frame_bgr: np.ndarray | None = None,
         hud_phase: str = "locked",
-        coord_grid: bool = True,
+        coord_grid: bool = False,
         aim_gimbal: bool = True,
     ) -> tuple[TrackedTarget, dict[str, Any], bytes]:
         desc = str(description or "target").strip() or "target"
         init_frame_bgr = None
-        if frame_id is not None and int(frame_id) != int(snap.frame_id) and hasattr(self.vision, "get_frame_by_id"):
-            found = self.vision.get_frame_by_id(int(frame_id))
-            if found is not None:
-                init_frame_bgr, _hist_depth = found
+        seed_frame_id = int(snap.frame_id)
+        seed_frame_expired = False
+        if frame_id is not None and int(frame_id) != int(snap.frame_id):
+            if hasattr(self.vision, "get_frame_by_id"):
+                found = self.vision.get_frame_by_id(int(frame_id))
+                if found is not None:
+                    init_frame_bgr, _hist_depth = found
+                    seed_frame_id = int(frame_id)
+                else:
+                    seed_frame_expired = True
+            else:
+                seed_frame_expired = True
 
         coord_frame = init_frame_bgr if init_frame_bgr is not None else snap.bgr_frame
-        norm_pt, norm_box = _normalize_agent_coords(point, bbox, coord_frame.shape, coord_space=coord_space)
+        norm_pt, norm_box, space_used = _normalize_agent_coords_ex(
+            point, bbox, coord_frame.shape, coord_space=coord_space
+        )
         if norm_box is None and norm_pt is not None and box_size is not None and math.isfinite(float(box_size)):
             half = max(0.04, min(0.80, float(box_size))) * 0.5
             x1 = max(0.0, min(0.96, norm_pt[0] - half))
@@ -744,15 +807,64 @@ class AutonomySkills:
             provider="agent",
             used_point_fallback=(norm_box is None),
         )
-        return self._lock_from_locate_result(
+        target, lock, snap_jpeg = self._lock_from_locate_result(
             res,
             snap.bgr_frame,
             desc,
             hud_phase=hud_phase,
             init_frame_bgr=init_frame_bgr,
-            coord_grid=coord_grid and self._use_agent_coord_grid(),
+            coord_grid=coord_grid,
             aim_gimbal=aim_gimbal,
         )
+        lock["coord_space_used"] = space_used
+        lock["seed_frame_id"] = seed_frame_id
+        lock["seed_frame_expired"] = seed_frame_expired
+        lock["seed_area_frac"] = round(float(target.area_frac), 4)
+        seed_h, seed_w = coord_frame.shape[:2]
+        box_w = max(0.0, (target.bbox_norm[2] - target.bbox_norm[0]) * seed_w)
+        box_h = max(0.0, (target.bbox_norm[3] - target.bbox_norm[1]) * seed_h)
+        too_small = bool(
+            target.visible
+            and (
+                target.area_frac < MIN_SEED_AREA_FRAC
+                or min(box_w, box_h) < MIN_SEED_BOX_PX
+            )
+        )
+        lock["seed_too_small"] = too_small
+        lock["seed_box_px"] = [round(box_w, 1), round(box_h, 1)]
+        warning: str | None = None
+        if not target.visible:
+            warning = (
+                "SAM 2.1 did not confirm a mask at that point; pass a tighter bbox around the target "
+                "or re-read its center from a fresh capture_snapshot"
+            )
+        elif too_small:
+            warning = (
+                f"the confirmed mask is only {box_w:.0f}x{box_h:.0f} px "
+                f"({target.area_frac:.3%} of the frame); it is too small for reliable tracking - "
+                "move closer with goto/move and lock again"
+            )
+        elif target.area_frac > 0.35:
+            warning = (
+                "the seed mask covers more than 35% of the frame; the point may be on the background, "
+                "a tree or a large structure - pass a tight bbox around the target instead"
+            )
+        elif float(getattr(target, "seed_area_ratio", 0.0) or 0.0) >= 20.0:
+            warning = (
+                f"SAM's mask grew {float(target.seed_area_ratio):.0f}x between the seed frame and the "
+                "current frame, so it may include background; verify the returned image and re-lock "
+                "with a tight bbox if the box is larger than the target"
+            )
+        elif getattr(target, "seed_source", "") == "prompt_fallback":
+            warning = (
+                "SAM's memory could not follow the target to the current frame and the appearance "
+                "search was not confident; the original point was re-checked only to show what SAM "
+                "saw. Nothing is locked - re-capture and lock again."
+            )
+        elif seed_frame_expired:
+            warning = "frame_id expired in the ring buffer; seeded on the current frame instead"
+        lock["seed_warning"] = warning
+        return target, lock, snap_jpeg
 
     def lock_target(
         self,
@@ -760,7 +872,7 @@ class AutonomySkills:
         bbox: Sequence[float] | None = None,
         description: str = "target",
         box_size: float | None = None,
-        coord_space: str = "auto",
+        coord_space: str = "norm",
         frame_id: int | None = None,
         environment: Literal["indoor", "outdoor"] | None = None,
     ) -> dict[str, Any]:
@@ -776,6 +888,7 @@ class AutonomySkills:
             snap = self._wait_snapshot(cancel, timeout_s=1.2)
             if snap is None:
                 return _result("error", "No camera frames available from VisionEngine.")
+            self.vision.pin_frame(snap.frame_id)
             h, w = snap.bgr_frame.shape[:2]
             desc = str(description or "target").strip() or "target"
             try:
@@ -788,11 +901,63 @@ class AutonomySkills:
                     coord_space=coord_space,
                     frame_id=frame_id,
                     hud_phase="locked",
-                    coord_grid=True,
+                    coord_grid=False,
                 )
             except ValueError as exc:
                 return _result("error", str(exc))
 
+            extra = {
+                "airborne": None,
+                "image_size": [w, h],
+                "frame_id": snap.frame_id,
+                "coord_space": lock.get("coord_space_used", "norm"),
+                "coord_guide": COORD_GUIDE_TEXT,
+            }
+            telem = self.controller.flight.telemetry()
+            pose = getattr(telem, "pose", None)
+            up_m = float(getattr(pose, "up_m", 0.0)) if pose is not None else 0.0
+            airborne = bool(getattr(telem, "armed", False) or (pose is not None and up_m >= 0.35))
+            extra["airborne"] = airborne
+            if not target.visible or lock.get("seed_too_small") or lock.get("seed_stale"):
+                self.vision.clear_lock()
+                with self._state_lock:
+                    self._lock_info = None
+                    self._active_description = None
+                if lock.get("seed_stale"):
+                    no_lock_msg = (
+                        f"SAM 2.1 could not follow `{desc}` from the inspected frame to the current "
+                        f"frame, and the appearance search was not confident (frame "
+                        f"{lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
+                        "The lock would be on a stale point, so nothing was locked and nothing will "
+                        "fly. Call `capture_snapshot()` again and lock on the target's current "
+                        "position, or pass a tight bbox."
+                    )
+                elif lock.get("seed_too_small"):
+                    no_lock_msg = (
+                        f"The confirmed mask for `{desc}` is only {lock.get('seed_box_px')} px "
+                        f"(frame {lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
+                        "It is too small for SAM 2.1 to track reliably, so nothing was locked and nothing "
+                        "will fly. Move closer with `goto`/`move` (use `measure_distance(point=[x, y])` for "
+                        "the target's world pose), then `capture_snapshot()` and lock again; or pass a tight "
+                        "bbox=[x1, y1, x2, y2]."
+                    )
+                else:
+                    no_lock_msg = (
+                        f"SAM 2.1 could not confirm `{desc}` at point=[{lock.get('point_norm')}] "
+                        f"(frame {lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
+                        "Nothing was locked and nothing will fly. Inspect the returned image, put the "
+                        "point on the target's body center, or pass a tight bbox=[x1, y1, x2, y2]."
+                    )
+                return _result(
+                    "no_lock",
+                    no_lock_msg,
+                    lock=lock,
+                    snapshot_jpeg=render_target_snapshot_jpeg(
+                        snap.bgr_frame, target, phase="no_lock", coord_grid=False
+                    ),
+                    cloud_calls=0,
+                    extra=extra,
+                )
             locked_ok = True
             self._emit(
                 "target_locked",
@@ -800,30 +965,31 @@ class AutonomySkills:
                 lock,
             )
             dist_txt = f"{target.distance_m:.2f}m" if target.distance_m is not None else "unknown depth"
-            telem = self.controller.flight.telemetry()
-            pose = getattr(telem, "pose", None)
-            up_m = float(getattr(pose, "up_m", 0.0)) if pose is not None else 0.0
-            airborne = bool(getattr(telem, "armed", False) or (pose is not None and up_m >= 0.35))
             msg = (
-                f"Locked `{desc}` (#{target.track_id}) at {dist_txt}, bearing {target.bearing_deg:+.1f} deg. "
+                f"Locked `{desc}` (#{target.track_id}) at {dist_txt}, bearing {target.bearing_deg:+.1f} deg "
+                f"on frame {lock.get('seed_frame_id')} (coord_space={lock.get('coord_space_used')}). "
                 + (
-                    "Call `approach_target()`, `follow_target()`, or `orbit_target()`."
+                    f"Now call `approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
+                    "max_distance_m=4.5)` to fly to it."
                     if airborne
-                    else "Vehicle is still disarmed on the ground; call `take_off()` and `wait_for_task()` before calling `approach_target()`."
+                    else "Vehicle is still disarmed on the ground; call `take_off()` and `wait_for_task()` "
+                    "before calling `approach_target(track_id=...)`."
                 )
             )
+            if lock.get("seed_source") == "template":
+                msg += (
+                    " Re-localized the target by appearance after drone movement "
+                    f"(match {float(lock.get('seed_match_score') or 0.0):.2f})."
+                )
+            if lock.get("seed_warning"):
+                msg += f" Note: {lock['seed_warning']}."
             return _result(
                 "success",
                 msg,
                 lock=lock,
                 snapshot_jpeg=confirm_jpeg,
                 cloud_calls=0,
-                extra={
-                    "airborne": airborne,
-                    "image_size": [w, h],
-                    "frame_id": snap.frame_id,
-                    "coord_guide": COORD_GUIDE_TEXT,
-                },
+                extra=extra,
             )
         finally:
             if not locked_ok:
@@ -851,14 +1017,15 @@ class AutonomySkills:
                     "needs_agent_point",
                     (
                         "Direct Agent Vision mode is active (no external Visual Spotter). "
-                        f"Inspect the attached coordinate-grid frame for {description!r}, read one "
-                        f"`point=[x, y]`, and call `approach_target(point=[x, y], "
-                        f"description={description!r}, stop_distance_m=...)` to fly to it in one call "
-                        f"(or `lock_target(...)` with frame_id={snap.frame_id} to hold a lock without "
-                        "flying). If it is not in view, call `look_around()` / `yaw_and_scan()`."
+                        f"Inspect the attached image for {description!r}, read one "
+                        f"`point=[x, y]` at its body center, then call "
+                        f"`lock_target(point=[x, y], description={description!r}, "
+                        f"frame_id={snap.frame_id}, coord_space='norm')` and, after status='success', "
+                        f"`approach_target(track_id=<lock.track_id>, stop_distance_m=...)`. "
+                        "If it is not in view, call `look_around()` / `yaw_and_scan()`."
                     ),
                     snapshot_jpeg=render_target_snapshot_jpeg(
-                        snap.bgr_frame, snap.locked_target, phase="idle", coord_grid=True
+                        snap.bgr_frame, snap.locked_target, phase="idle", coord_grid=False
                     ),
                     cloud_calls=0,
                     extra={
@@ -1028,7 +1195,8 @@ class AutonomySkills:
         )
         oov_since: float | None = None
         reanchor_tried = False
-        use_grid = self._use_agent_coord_grid()
+        verify_mismatch_streak = 0
+        use_guide = self._use_agent_coord_guide()
 
         last_vision_frame_id: int | None = None
         est_world_yaw: float | None = None
@@ -1082,7 +1250,7 @@ class AutonomySkills:
                         snap.bgr_frame,
                         target,
                         phase="arrived" if mode in {"follow", "orbit"} else active_phase,
-                        coord_grid=(use_grid and mode == "approach"),
+                        coord_grid=False,
                     )
                     if snap is not None
                     else None
@@ -1106,7 +1274,7 @@ class AutonomySkills:
                     h_to, w_to = snap.bgr_frame.shape[:2]
                     timeout_extra["image_size"] = [w_to, h_to]
                     timeout_extra["frame_id"] = snap.frame_id
-                    if use_grid:
+                    if use_guide:
                         timeout_extra["coord_guide"] = COORD_GUIDE_TEXT
                 return _result(
                     "timeout",
@@ -1239,21 +1407,24 @@ class AutonomySkills:
                         f"DAM4SAM target `{desc_lbl}` remained out of view for "
                         f"{self._out_of_view_timeout_s:g} s. The vehicle is holding."
                     )
+                    self.vision.pin_frame(snap.frame_id)
                     lost_extra: dict[str, Any] = {
                         "image_size": [w_f, h_f],
                         "frame_id": snap.frame_id,
                     }
-                    if use_grid:
+                    if use_guide:
                         lost_msg += (
-                            f" Inspect the attached coordinate-grid frame (frame {snap.frame_id}) and, "
-                            "if the target is still there, pass its `point=[x, y]` to `approach_target(...)` again."
+                            f" Inspect the attached image (frame {snap.frame_id}): "
+                            "if the target is still there, call `lock_target(point=[x, y], "
+                            f"frame_id={snap.frame_id}, coord_space='norm')` and then "
+                            "`approach_target(track_id=<id>)`."
                         )
                         lost_extra["coord_guide"] = COORD_GUIDE_TEXT
                     return _result(
                         "target_lost",
                         lost_msg,
                         snapshot_jpeg=render_target_snapshot_jpeg(
-                            snap.bgr_frame, None, phase="idle", coord_grid=use_grid
+                            snap.bgr_frame, None, phase="idle", coord_grid=False
                         ),
                         cloud_calls=calls,
                         extra=lost_extra,
@@ -1291,38 +1462,55 @@ class AutonomySkills:
                 if not vres.cached:
                     calls += 1
                 if vres.error_kind is not None:
-                    self.controller.stop_and_hover()
-                    self._emit("grounding_unavailable", vres.error_message or vres.reason, {"error_kind": vres.error_kind})
-                    return _result(
-                        "grounding_unavailable",
+                    # A cloud verifier that is rate-limited, offline or returns malformed JSON is
+                    # not evidence that the SAM 2.1 track is wrong: keep flying on the lock.
+                    self._emit(
+                        "verify_unavailable",
                         vres.error_message or vres.reason,
-                        snapshot_jpeg=render_target_snapshot_jpeg(snap.bgr_frame, target, phase=active_phase),
-                        cloud_calls=calls,
-                        error_kind=vres.error_kind,
+                        {"error_kind": vres.error_kind, "track_id": target.track_id},
                     )
-                if vres.match is False:
-                    self.controller.stop_and_hover()
-                    self.vision.set_hud_state("reanchoring", "verify mismatch")
-                    re_res = self.grounding.locate_target(_raw_jpeg(snap.bgr_frame), description)
-                    last_cloud_call_ts = time.monotonic()
-                    last_verify_ts = last_cloud_call_ts
-                    if not re_res.cached:
-                        calls += 1
-                    if re_res.found and (re_res.bbox_norm is not None or re_res.point_norm is not None):
-                        target, _, _ = self._lock_from_locate_result(
-                            re_res, snap.bgr_frame, description, hud_phase=active_phase
-                        )
-                        stall_window_start = None
-                        self.controller.begin_streaming(require_perception=True)
-                    else:
-                        self.vision.clear_lock()
-                        self.vision.set_hud_state("idle")
-                        return _result(
-                            "target_lost",
-                            f"Mid-flight verification rejected track for `{description}` and re-anchoring found no matching target.",
-                            snapshot_jpeg=_raw_jpeg(snap.bgr_frame),
-                            cloud_calls=calls,
-                        )
+                elif vres.match is False:
+                    verify_mismatch_streak += 1
+                    self._emit(
+                        "verify_mismatch",
+                        f"Verifier disagreed with track #{target.track_id} "
+                        f"({verify_mismatch_streak}/3); keeping the DAM4SAM lock",
+                        {"track_id": target.track_id, "streak": verify_mismatch_streak},
+                    )
+                    # One VLM verdict is weak evidence on small/low-poly targets. Only after three
+                    # consecutive mismatches do we pause and ask the spotter for a better box; a
+                    # failed re-anchor keeps the existing lock instead of ending the mission.
+                    if verify_mismatch_streak >= 3:
+                        self.controller.stop_and_hover()
+                        self.vision.set_hud_state("reanchoring", "verify mismatch")
+                        re_res = self.grounding.locate_target(_raw_jpeg(snap.bgr_frame), description)
+                        last_cloud_call_ts = time.monotonic()
+                        last_verify_ts = last_cloud_call_ts
+                        if not re_res.cached:
+                            calls += 1
+                        if re_res.found and (re_res.bbox_norm is not None or re_res.point_norm is not None):
+                            target, _, _ = self._lock_from_locate_result(
+                                re_res, snap.bgr_frame, description, hud_phase=active_phase
+                            )
+                            stall_window_start = None
+                            self.controller.begin_streaming(require_perception=True)
+                            self._emit(
+                                "reanchor_success",
+                                f"Re-anchored `{description}` (#{target.track_id})",
+                                self.lock_info(),
+                            )
+                        else:
+                            self._emit(
+                                "verify_inconclusive",
+                                f"Re-anchor found no better box for `{description}`; keeping track "
+                                f"#{target.track_id}",
+                                {"track_id": target.track_id},
+                            )
+                            self.vision.set_hud_state(active_phase)
+                            self.controller.begin_streaming(require_perception=True)
+                        verify_mismatch_streak = 0
+                else:
+                    verify_mismatch_streak = 0
 
             effective_stop_m, effective_max_m, clamped = self._apply_env_and_bounds(
                 target_distance_m, max_distance_m, description or target.description, base_classes
@@ -1793,8 +1981,9 @@ class AutonomySkills:
                     f"Checkpoint after {last_traveled_m:.2f}m toward #{target.track_id} ({target.description})",
                     lock,
                 )
+                self.vision.pin_frame(snap.frame_id)
                 chk_jpeg = render_target_snapshot_jpeg(
-                    snap.bgr_frame, target, phase="locked", coord_grid=use_grid
+                    snap.bgr_frame, target, phase="locked", coord_grid=False
                 )
                 chk_extra: dict[str, Any] = {
                     "traveled_m": round(last_traveled_m, 2),
@@ -1804,7 +1993,7 @@ class AutonomySkills:
                     "image_size": [w_chk, h_chk],
                     "frame_id": snap.frame_id,
                 }
-                if use_grid:
+                if use_guide:
                     chk_extra["coord_guide"] = COORD_GUIDE_TEXT
                 dist_note = (
                     f" (~{dist_m:.2f}m from target)"
@@ -1841,16 +2030,17 @@ class AutonomySkills:
         cancel: threading.Event,
         point: Sequence[float] | None = None,
         bbox: Sequence[float] | None = None,
-        coord_space: str = "auto",
+        coord_space: str = "norm",
         frame_id: int | None = None,
     ) -> tuple[int, dict[str, Any] | None]:
         """Reuse healthy active DAM4SAM lock, seed from agent coords, or locate_target on raw frame."""
         norm_desc = (description or "").strip()
-        use_grid = self._use_agent_coord_grid()
+        use_guide = self._use_agent_coord_guide()
         if point is not None or bbox is not None:
             snap = self._wait_snapshot(cancel, timeout_s=1.2)
             if snap is None:
                 return 0, _result("error", "No camera frames available from VisionEngine.")
+            self.vision.pin_frame(snap.frame_id)
             desc = norm_desc or "target"
             try:
                 target, lock, _ = self._seed_agent_lock(
@@ -1861,11 +2051,54 @@ class AutonomySkills:
                     coord_space=coord_space,
                     frame_id=frame_id,
                     hud_phase="locked",
-                    coord_grid=True,
+                    coord_grid=False,
                     aim_gimbal=False,
                 )
             except ValueError as exc:
                 return 0, _result("error", str(exc))
+            if not target.visible or lock.get("seed_too_small") or lock.get("seed_stale"):
+                self.vision.clear_lock()
+                with self._state_lock:
+                    self._lock_info = None
+                    self._active_description = None
+                if lock.get("seed_stale"):
+                    no_lock_msg = (
+                        f"SAM 2.1 could not follow `{desc}` from the inspected frame to the current "
+                        f"frame, and the appearance search was not confident (frame "
+                        f"{lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
+                        "The lock would be on a stale point, so nothing is flying. Call "
+                        "`capture_snapshot()` again and lock on the target's current position, or "
+                        "pass a tight bbox."
+                    )
+                elif lock.get("seed_too_small"):
+                    no_lock_msg = (
+                        f"The confirmed mask for `{desc}` is only {lock.get('seed_box_px')} px "
+                        f"(frame {lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
+                        "It is too small for SAM 2.1 to track reliably, so nothing is flying. Move closer "
+                        "with `goto`/`move` (use `measure_distance(point=[x, y])` for the world pose), then "
+                        "`capture_snapshot()` and lock again; or pass a tight bbox=[x1, y1, x2, y2]."
+                    )
+                else:
+                    no_lock_msg = (
+                        f"SAM 2.1 could not confirm `{desc}` at point=[{lock.get('point_norm')}] "
+                        f"(frame {lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
+                        "Nothing is flying. Inspect the returned image and pass the target's body-center "
+                        "point again, or a tight bbox=[x1, y1, x2, y2]."
+                    )
+                return 0, _result(
+                    "no_lock",
+                    no_lock_msg,
+                    lock=lock,
+                    snapshot_jpeg=render_target_snapshot_jpeg(
+                        snap.bgr_frame, None, phase="idle", coord_grid=False
+                    ),
+                    extra={
+                        "image_size": [int(snap.bgr_frame.shape[1]), int(snap.bgr_frame.shape[0])],
+                        "frame_id": snap.frame_id,
+                        "coord_space": lock.get("coord_space_used", "norm"),
+                        "coord_guide": COORD_GUIDE_TEXT,
+                    },
+                )
             self._emit("target_locked", f"Agent locked #{target.track_id} ({desc})", lock)
             return 0, None
 
@@ -1882,17 +2115,19 @@ class AutonomySkills:
             snap = self._wait_snapshot(cancel, timeout_s=0.6)
             if getattr(self.grounding, "provider_name", "") == "agent":
                 if snap is not None:
+                    self.vision.pin_frame(snap.frame_id)
                     h_f, w_f = snap.bgr_frame.shape[:2]
                     return 0, _result(
                         "no_lock",
                         (
-                            "No active target lock. Inspect the attached coordinate-grid frame, read the "
-                            "target's `point=[x, y]`, and pass it straight to this skill: "
-                            "`approach_target(point=[x, y], description=...)`. The skill locks and flies "
-                            f"in one call (frame {snap.frame_id})."
+                            "No active target lock. Inspect the attached image, read the "
+                            "target's body-center `point=[x, y]`, and call "
+                            f"`lock_target(point=[x, y], frame_id={snap.frame_id}, coord_space='norm')`. "
+                            "After status='success', call `approach_target(track_id=<lock.track_id>)`. "
+                            "(You may also pass the point and frame_id straight to `approach_target`.)"
                         ),
                         snapshot_jpeg=render_target_snapshot_jpeg(
-                            snap.bgr_frame, None, phase="idle", coord_grid=use_grid
+                            snap.bgr_frame, None, phase="idle", coord_grid=False
                         ),
                         extra={
                             "image_size": [w_f, h_f],
@@ -1959,7 +2194,8 @@ class AutonomySkills:
         environment: Literal["indoor", "outdoor"] | None = None,
         point: Sequence[float] | None = None,
         bbox: Sequence[float] | None = None,
-        coord_space: str = "auto",
+        coord_space: str = "norm",
+        frame_id: int | None = None,
         max_distance_m: float | None = None,
         max_travel_m: float | None = None,
     ) -> dict[str, Any]:
@@ -1979,6 +2215,7 @@ class AutonomySkills:
                 point=point,
                 bbox=bbox,
                 coord_space=coord_space,
+                frame_id=frame_id,
             )
             calls += c
             if err_res is not None:
@@ -2012,7 +2249,8 @@ class AutonomySkills:
         environment: Literal["indoor", "outdoor"] | None = None,
         point: Sequence[float] | None = None,
         bbox: Sequence[float] | None = None,
-        coord_space: str = "auto",
+        coord_space: str = "norm",
+        frame_id: int | None = None,
     ) -> dict[str, Any]:
         cancel = self._begin_skill("follow_target", environment)
         calls = 0
@@ -2028,6 +2266,7 @@ class AutonomySkills:
                 point=point,
                 bbox=bbox,
                 coord_space=coord_space,
+                frame_id=frame_id,
             )
             calls += c
             if err_res is not None:
@@ -2059,7 +2298,8 @@ class AutonomySkills:
         environment: Literal["indoor", "outdoor"] | None = None,
         point: Sequence[float] | None = None,
         bbox: Sequence[float] | None = None,
-        coord_space: str = "auto",
+        coord_space: str = "norm",
+        frame_id: int | None = None,
     ) -> dict[str, Any]:
         cancel = self._begin_skill("orbit_target", environment)
         calls = 0
@@ -2075,6 +2315,7 @@ class AutonomySkills:
                 point=point,
                 bbox=bbox,
                 coord_space=coord_space,
+                frame_id=frame_id,
             )
             calls += c
             if err_res is not None:
@@ -2118,21 +2359,22 @@ class AutonomySkills:
             snap = self._wait_snapshot(cancel, timeout_s=1.0)
             if snap is None:
                 return _result("error", "No camera frames available from VisionEngine.")
+            self.vision.pin_frame(snap.frame_id)
             clr = None if snap.clearance_m is None else round(snap.clearance_m, 2)
             h_f, w_f = snap.bgr_frame.shape[:2]
-            use_grid = self._use_agent_coord_grid()
+            use_guide = self._use_agent_coord_guide()
             extra_scan: dict[str, Any] = {
                 "clearance_m": clr,
                 "image_size": [w_f, h_f],
                 "frame_id": snap.frame_id,
             }
-            if use_grid:
+            if use_guide:
                 extra_scan["coord_guide"] = COORD_GUIDE_TEXT
             return _result(
                 "success",
                 f"Yawed {delta_yaw_deg:+.0f} deg. Forward open clearance: {clr}m.",
                 snapshot_jpeg=render_target_snapshot_jpeg(
-                    snap.bgr_frame, snap.locked_target, phase="idle", coord_grid=use_grid
+                    snap.bgr_frame, snap.locked_target, phase="idle", coord_grid=False
                 ),
                 extra=extra_scan,
             )
@@ -2153,18 +2395,19 @@ class AutonomySkills:
             snap = self._wait_snapshot(cancel, timeout_s=1.2)
             if snap is None:
                 return _result("error", "No camera frames available from VisionEngine.")
+            self.vision.pin_frame(snap.frame_id)
             target = snap.locked_target
             clr = None if snap.clearance_m is None else round(snap.clearance_m, 2)
             cands = [target.to_candidate_dict()] if target is not None else []
             h_f, w_f = snap.bgr_frame.shape[:2]
-            use_grid = self._use_agent_coord_grid()
+            use_guide = self._use_agent_coord_guide()
             extra_cands: dict[str, Any] = {
                 "candidates": cands,
                 "clearance_m": clr,
                 "image_size": [w_f, h_f],
                 "frame_id": snap.frame_id,
             }
-            if use_grid:
+            if use_guide:
                 extra_cands["coord_guide"] = COORD_GUIDE_TEXT
             return _result(
                 "success",
@@ -2173,7 +2416,7 @@ class AutonomySkills:
                     snap.bgr_frame,
                     target,
                     phase="locked" if target is not None else "idle",
-                    coord_grid=use_grid,
+                    coord_grid=False,
                 ),
                 extra=extra_cands,
             )
@@ -2186,7 +2429,7 @@ class AutonomySkills:
         point_b: Sequence[float] | None = None,
         points: Sequence[Sequence[float]] | None = None,
         bbox: Sequence[float] | None = None,
-        coord_space: str = "auto",
+        coord_space: str = "norm",
         include_image: bool = True,
     ) -> dict[str, Any]:
         """Measure calibrated Depth Anything V2 metric distance to point(s), a bbox, or between two points.
@@ -2202,6 +2445,7 @@ class AutonomySkills:
                 "Depth Anything V2 depth map is not available yet.",
                 error_kind="depth_unavailable",
             )
+        self.vision.pin_frame(snap.frame_id)
 
         h_f, w_f = snap.bgr_frame.shape[:2]
         telem = self.controller.flight.telemetry()
@@ -2232,22 +2476,29 @@ class AutonomySkills:
 
         norm_points: list[tuple[str, tuple[float, float]]] = []
         norm_bbox: tuple[float, float, float, float] | None = None
+        space_used = "norm"
         try:
             if point is not None:
-                npt, _ = _normalize_agent_coords(point, None, snap.bgr_frame.shape, coord_space)
+                npt, _, space_used = _normalize_agent_coords_ex(point, None, snap.bgr_frame.shape, coord_space)
                 if npt is not None:
                     norm_points.append(("A" if point_b is not None else "P1", npt))
             if point_b is not None:
-                npt_b, _ = _normalize_agent_coords(point_b, None, snap.bgr_frame.shape, coord_space)
+                npt_b, _, space_used = _normalize_agent_coords_ex(
+                    point_b, None, snap.bgr_frame.shape, coord_space
+                )
                 if npt_b is not None:
                     norm_points.append(("B", npt_b))
             if points is not None:
                 for idx, raw_pt in enumerate(list(points)[:16]):
-                    npt_i, _ = _normalize_agent_coords(raw_pt, None, snap.bgr_frame.shape, coord_space)
+                    npt_i, _, space_used = _normalize_agent_coords_ex(
+                        raw_pt, None, snap.bgr_frame.shape, coord_space
+                    )
                     if npt_i is not None:
                         norm_points.append((f"P{idx + 1}", npt_i))
             if bbox is not None:
-                _, nbx = _normalize_agent_coords(None, bbox, snap.bgr_frame.shape, coord_space)
+                _, nbx, space_used = _normalize_agent_coords_ex(
+                    None, bbox, snap.bgr_frame.shape, coord_space
+                )
                 norm_bbox = nbx
         except ValueError as exc:
             return _result("error", str(exc), error_kind="invalid_coords")
@@ -2354,7 +2605,7 @@ class AutonomySkills:
                 measurements,
                 bbox_measurement=bbox_measurement,
                 between_points=between_points,
-                coord_grid=self._use_agent_coord_grid(),
+                coord_grid=False,
             )
 
         clr = None if snap.clearance_m is None else round(float(snap.clearance_m), 2)
@@ -2363,6 +2614,7 @@ class AutonomySkills:
             "frame_id": snap.frame_id,
             "image_size": [w_f, h_f],
             "environment_mode": snap.environment_mode,
+            "coord_space": space_used,
             "depth_scale": round(float(getattr(snap, "depth_scale", 1.0)), 4),
             "clearance_m": clr,
             "advisory_obstacle_m": adv,

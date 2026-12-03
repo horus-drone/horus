@@ -637,7 +637,9 @@ class ControlModeManager:
                 if reanchor_cooldown_s is not None and hasattr(self._skills, "set_reanchor_cooldown"):
                     self._skills.set_reanchor_cooldown(self._reanchor_cooldown_s)
 
-    def render_latest_frame(self, *, hud: bool = True) -> tuple[bytes, dict[str, Any]] | None:
+    def render_latest_frame(
+        self, *, hud: bool = True, coord_grid: bool = False
+    ) -> tuple[bytes, dict[str, Any]] | None:
         """Return `(jpeg_bytes, metadata)` from System 1 VisionEngine when active."""
         with self._lock:
             if self._control_system != "autonomy" or self._vision is None:
@@ -651,7 +653,9 @@ class ControlModeManager:
                     if self._grounding_provider_name == "local"
                     else ""
                 )
-                jpeg = self._vision.render_hud_snapshot_jpeg(spotter_label=spotter_badge)
+                jpeg = self._vision.render_hud_snapshot_jpeg(
+                    spotter_label=spotter_badge, coord_grid=coord_grid
+                )
             else:
                 # For AI inspection: show DAM4SAM overlay when locked, or raw frame when idle
                 phase = "locked" if snap.locked_target is not None else "idle"

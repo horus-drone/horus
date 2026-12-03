@@ -21,6 +21,7 @@ from horus.autonomy.vision_engine import (
     draw_coord_grid,
     estimate_clearance_m,
     pixel_offset_to_angles_deg,
+    relocalize_target_template,
     render_hud_frame,
     render_hud_jpeg,
     sample_mask_depth,
@@ -36,6 +37,222 @@ def _synthetic_scene(cx: int, cy: int, radius: int = 24, color=(30, 50, 220)) ->
         cv2.line(img, (0, y), (320, y), (55, 60, 65), 1)
     cv2.rectangle(img, (cx - radius, cy - radius), (cx + radius, cy + radius), color, -1)
     return img
+
+
+def test_pinned_agent_frame_survives_live_ring_eviction() -> None:
+    # The live ring holds only 12 frames (<1 s at 30 fps); an agent's inspected frame must
+    # remain addressable by frame_id after it has been evicted from that ring.
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    frame = _synthetic_scene(160, 120)
+    depth = np.ones((240, 320), dtype=np.float32)
+    now = time.monotonic()
+    with engine._lock:
+        engine._recent_frames.append((7, now, frame, depth))
+    assert engine.pin_frame(7) is True
+    with engine._lock:
+        engine._recent_frames.clear()
+    got = engine.get_frame_by_id(7)
+    assert got is not None
+    assert np.array_equal(got[0], frame)
+    assert got[1] is depth
+    assert engine.get_frame_by_id(8) is None
+
+
+def _template_scene(bg: int, x: int, y: int, w: int, h: int) -> np.ndarray:
+    img = np.full((360, 640, 3), bg, dtype=np.uint8)
+    cv2.rectangle(img, (x, y), (x + w, y + h), (20, 30, 200), -1)
+    cv2.line(img, (x + 4, y + 6), (x + w - 6, y + h - 8), (240, 240, 240), 4)
+    cv2.circle(img, (x + w // 2, y + h // 2), max(3, w // 8), (0, 200, 255), -1)
+    return img
+
+
+def test_template_relocalization_finds_the_agent_crop_after_movement() -> None:
+    seed = _template_scene(40, 100, 80, 40, 60)
+    latest = _template_scene(70, 260, 160, 48, 72)  # moved and 1.2x larger
+    res = relocalize_target_template(seed, latest, bbox_xyxy=(100, 80, 140, 140))
+    assert res is not None
+    center, box, score = res
+    assert score > 0.7
+    assert abs(center[0] - 284 / 640) < 0.02
+    assert abs(center[1] - 196 / 360) < 0.02
+    assert abs(box[0] - 260 / 640) < 0.02
+    assert abs(box[2] - 308 / 640) < 0.02
+
+    # A frame without the target must not produce a confident match.
+    empty = np.full_like(latest, 70)
+    cv2.rectangle(empty, (500, 20), (540, 60), (10, 10, 10), -1)
+    assert relocalize_target_template(seed, empty, bbox_xyxy=(100, 80, 140, 140)) is None
+
+
+def test_lock_target_reports_a_ballooned_forward_mask() -> None:
+    class _GrowingTracker:
+        def _result(self, mask: np.ndarray) -> Dam4SamStepResult:
+            h, w = mask.shape[:2]
+            ys, xs = np.where(mask)
+            bbox = None
+            if len(xs):
+                bbox = (float(xs.min()), float(ys.min()), float(xs.max() + 1), float(ys.max() + 1))
+            return Dam4SamStepResult(
+                frame_idx=0,
+                visible=True,
+                state="tracking",
+                object_score_logit=12.0,
+                tracking_score=1.0,
+                mask=mask,
+                bbox_xyxy=bbox,
+                area_frac=float(np.count_nonzero(mask)) / float(h * w),
+                ram_slots=0,
+                drm_slots=0,
+            )
+
+        def init_track(self, bgr_frame: np.ndarray, *, point_norm=None, bbox_norm=None):
+            h, w = bgr_frame.shape[:2]
+            mask = np.zeros((h, w), dtype=bool)
+            mask[100:120, 100:120] = True
+            return self._result(mask)
+
+        def track_frame(self, bgr_frame: np.ndarray):
+            h, w = bgr_frame.shape[:2]
+            mask = np.zeros((h, w), dtype=bool)
+            mask[20 : h - 20, 20 : w - 20] = True
+            return self._result(mask)
+
+        def reset(self) -> None:
+            pass
+
+        def unload(self) -> None:
+            pass
+
+    seed = _template_scene(40, 100, 80, 40, 60)
+    latest = np.full((360, 640, 3), 70, dtype=np.uint8)
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: _GrowingTracker())
+    target = engine.lock_target(
+        "red sign",
+        bbox_norm=(100 / 640, 80 / 360, 140 / 640, 140 / 360),
+        bgr_frame=latest,
+        init_frame_bgr=seed,
+    )
+    assert target.seed_source == "forward"
+    assert target.seed_area_ratio is not None and target.seed_area_ratio > 20.0
+
+
+def test_lock_target_marks_a_stale_prompt_fallback() -> None:
+    class _LostTracker:
+        def _result(self, frame: np.ndarray, *, visible: bool) -> Dam4SamStepResult:
+            h, w = frame.shape[:2]
+            mask = np.zeros((h, w), dtype=bool)
+            if visible:
+                mask[100:120, 100:120] = True
+            return Dam4SamStepResult(
+                frame_idx=0,
+                visible=visible,
+                state="tracking" if visible else "out_of_view",
+                object_score_logit=12.0 if visible else -4.0,
+                tracking_score=1.0 if visible else 0.0,
+                mask=mask if visible else None,
+                bbox_xyxy=(100.0, 100.0, 120.0, 120.0) if visible else None,
+                area_frac=float(np.count_nonzero(mask)) / float(h * w) if visible else 0.0,
+                ram_slots=0,
+                drm_slots=0,
+            )
+
+        def init_track(self, bgr_frame: np.ndarray, *, point_norm=None, bbox_norm=None):
+            return self._result(bgr_frame, visible=True)
+
+        def track_frame(self, bgr_frame: np.ndarray):
+            return self._result(bgr_frame, visible=False)
+
+        def reset(self) -> None:
+            pass
+
+        def unload(self) -> None:
+            pass
+
+    seed = _template_scene(40, 100, 80, 40, 60)
+    latest = np.full((360, 640, 3), 70, dtype=np.uint8)
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: _LostTracker())
+    target = engine.lock_target(
+        "red sign",
+        bbox_norm=(100 / 640, 80 / 360, 140 / 640, 140 / 360),
+        bgr_frame=latest,
+        init_frame_bgr=seed,
+    )
+    assert target.seed_source == "prompt_fallback"
+    assert target.seed_stale is True
+
+
+def test_lock_target_uses_the_template_when_sam_memory_loses_the_jump() -> None:
+    class _TemplateTracker:
+        def __init__(self) -> None:
+            self.failed_forward = False
+            self.init_boxes: list[tuple[float, float, float, float] | None] = []
+
+        def _step(self, frame: np.ndarray, box: tuple[float, float, float, float] | None):
+            h, w = frame.shape[:2]
+            if box is None:
+                box = (0.12, 0.18, 0.22, 0.32)
+            x1 = max(0, min(w - 2, int(round(box[0] * w))))
+            y1 = max(0, min(h - 2, int(round(box[1] * h))))
+            x2 = max(x1 + 2, min(w, int(round(box[2] * w))))
+            y2 = max(y1 + 2, min(h, int(round(box[3] * h))))
+            mask = np.zeros((h, w), dtype=bool)
+            mask[y1:y2, x1:x2] = True
+            return Dam4SamStepResult(
+                frame_idx=0,
+                visible=True,
+                state="tracking",
+                object_score_logit=12.0,
+                tracking_score=1.0,
+                mask=mask,
+                bbox_xyxy=(float(x1), float(y1), float(x2), float(y2)),
+                area_frac=float(np.count_nonzero(mask)) / float(h * w),
+                ram_slots=0,
+                drm_slots=0,
+            )
+
+        def init_track(self, bgr_frame: np.ndarray, *, point_norm=None, bbox_norm=None):
+            self.init_boxes.append(bbox_norm)
+            return self._step(bgr_frame, bbox_norm)
+
+        def track_frame(self, bgr_frame: np.ndarray):
+            if not self.failed_forward:
+                self.failed_forward = True
+                h, w = bgr_frame.shape[:2]
+                return Dam4SamStepResult(
+                    frame_idx=1,
+                    visible=False,
+                    state="out_of_view",
+                    object_score_logit=-4.0,
+                    tracking_score=0.0,
+                    mask=None,
+                    bbox_xyxy=None,
+                    area_frac=0.0,
+                    ram_slots=1,
+                    drm_slots=1,
+                )
+            return self._step(bgr_frame, None)
+
+        def reset(self) -> None:
+            pass
+
+        def unload(self) -> None:
+            pass
+
+    seed = _template_scene(40, 100, 80, 40, 60)
+    latest = _template_scene(70, 260, 160, 48, 72)
+    tracker = _TemplateTracker()
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: tracker)
+    target = engine.lock_target(
+        "red sign",
+        bbox_norm=(100 / 640, 80 / 360, 140 / 640, 140 / 360),
+        bgr_frame=latest,
+        init_frame_bgr=seed,
+    )
+    assert target.seed_source == "template"
+    assert target.seed_match_score is not None and target.seed_match_score > 0.7
+    assert abs(target.center_norm[0] - 284 / 640) < 0.03
+    assert abs(target.center_norm[1] - 196 / 360) < 0.03
+    assert len(tracker.init_boxes) == 2  # seed frame + template re-seed
 
 
 def test_eroded_mask_depth_sampling_clearance_and_readiness() -> None:
@@ -319,7 +536,7 @@ def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
     assert not np.array_equal(oov_arrow_frame[90:150, -45:], raw[90:150, -45:])
     assert np.array_equal(oov_arrow_frame[90:150, :45], raw[90:150, :45])
 
-    # Inner edge coordinate ruler keeps exact image dimensions and preserves input buffer
+    # The grid overlay keeps exact image dimensions and preserves the input buffer
     grid_img = draw_coord_grid(raw.copy())
     assert grid_img.shape == raw.shape
     assert not np.array_equal(grid_img, raw)

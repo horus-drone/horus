@@ -5,6 +5,18 @@ description: Complete reference of Drone board tools exposed to the AI model and
 
 The **Drone board** (`horus mcp`) exposes authenticated streamable-HTTP MCP tools at `http://127.0.0.1:8000/mcp`. Every HTTP request requires `Authorization: Bearer <HORUS_MCP_TOKEN>`. Studio management routes (`/api/studio/*`) are never exposed as MCP tools.
 
+## Find contract
+
+A request to find, locate, search for, check or go to a target is complete only after this sequence:
+
+1. `take_off(altitude_m=3.0)` + `wait_for_task` when the vehicle is grounded.
+2. `capture_snapshot()` and read `[x, y]` at the center of the target's visible body from the clean image.
+3. `lock_target(point=[x, y], description="...", frame_id=<frame_id>, coord_space="norm")` and require `status == "success"`. A point that does not confirm a mask, or a mask smaller than ~0.05% of the frame, returns `no_lock` and flies nothing; fly closer and lock again.
+4. `approach_target(track_id=<lock.track_id>, stop_distance_m=3.0, max_distance_m=4.5)` and require `status == "success"`.
+5. Report the tracker ID, metric distance and estimated world position (`measure_distance` / `get_drone_state`).
+
+Coordinates are normalized fractions of the returned image: x `0.0` left → `1.0` right, y `0.0` top → `1.0` bottom. The JPEG **is the coordinate frame**: it is clean, with no grid, numbers, border or padding, so `[0, 1]` maps to the exact image the agent sees. Always pass `coord_space="norm"` (the default); `0_1000` and `pixels` are explicit alternatives and are never auto-detected. Every tool result echoes the interpreted `coord_space`.
+
 ## Flight & gimbal moves
 
 One base flight move executes at a time; `hold`, `land`, and `rth` preempt active or queued tasks.
@@ -77,6 +89,7 @@ The **Drone board** also serves the following tools strictly for **Control app**
 
 ## Prompts & resources
 
+- **`horus_flight_guide`** (MCP prompt): the one-page control contract — find recipe, coordinate convention, tool map and status handling. Use this when an agent needs the minimum it must know.
 - **`horus_commander`** (MCP prompt): System safety and mission supervision guidance for MCP clients (adapts automatically to Classic Agent Mode vs Autonomous Vision Mode and any Studio custom system prompt).
 - **`horus://mission/brief`** (MCP resource): Current mission brief metadata.
 
@@ -86,13 +99,13 @@ When **Settings -> Flight Control Engine** is switched to **Autonomous Vision Mo
 
 | Tool | Signature | Description |
 | --- | --- | --- |
-| `capture_snapshot` | `capture_snapshot(include_hud=False, coord_grid=None)` | Return current JPEG with a 4-edge `0.1` dashed / `0.2` solid `[0.0..1.0]` coordinate grid (in Agent Vision mode), `image_size`, `clearance_m`, and active DAM4SAM `locked_target`. |
-| `measure_distance` | `measure_distance(point=None, point_b=None, points=None, bbox=None, coord_space="auto", include_image=True)` | Read-only calibrated Depth Anything V2 distance query for any point(s) or `bbox`, 3D/horizontal/vertical span between two points (`point` + `point_b`), and estimated `world_pose` (`north_m`, `east_m`, `up_m`). |
-| `approach_target` | `approach_target(description=None, track_id=None, stop_distance_m=3.0, max_distance_m=None, max_travel_m=None, timeout_s=45.0, environment=None, point=None, bbox=None, coord_space="auto")` | One-shot lock + smooth ArduCopter `GUIDED` approach or click-to-fly visual travel toward a landmark. Enforces hard `>= 1.0 m` standoff (`1.8 m` indoor / `2.5 m` outdoor for people), stops safely inside `[stop_distance_m, max_distance_m]`, supports bounded progress legs via `max_travel_m` returning `status == "checkpoint"` with a live snapshot, stabilizes the gimbal in world frame, and recovers automatically via SAM 2.1 memory. |
-| `follow_target` | `follow_target(description=None, track_id=None, follow_distance_m=3.0, duration_s=30.0, environment=None, point=None, bbox=None, coord_space="auto")` | One-shot lock + continuous target following at `follow_distance_m` (`>= 1.0 m`) with world-frame gimbal stabilization. |
-| `orbit_target` | `orbit_target(description=None, track_id=None, orbit_radius_m=3.0, duration_s=25.0, direction="cw", environment=None, point=None, bbox=None, coord_space="auto")` | One-shot lock + circular orbit around a target at `orbit_radius_m` (`>= 1.0 m`). |
-| `lock_target` | `lock_target(point=None, bbox=None, description="target", box_size=None, coord_space="auto", frame_id=None, environment=None)` | Seed DAM4SAM (SAM 2.1) + Depth Anything V2 on a target without starting flight motion. |
-| `locate_and_lock` | `locate_and_lock(description, base_classes=None, scan_360=True, environment=None)` | Locate via the configured external Visual Spotter (`moondream`, `gemini`, `local`); in Agent Vision mode returns `needs_agent_point` with a coordinate-grid frame. |
+| `capture_snapshot` | `capture_snapshot(include_hud=False)` | Return the current clean JPEG, `frame_id`, `image_size`, `clearance_m`, `coordinate_space`, the active DAM4SAM `locked_target`, and a `next` hint. The image is the coordinate frame itself: no grid, numbers, border or padding. |
+| `measure_distance` | `measure_distance(point=None, point_b=None, points=None, bbox=None, coord_space="norm", include_image=True)` | Read-only calibrated Depth Anything V2 distance query for any point(s) or `bbox`, 3D/horizontal/vertical span between two points (`point` + `point_b`), and estimated `world_pose` (`north_m`, `east_m`, `up_m`). |
+| `approach_target` | `approach_target(description=None, track_id=None, stop_distance_m=3.0, max_distance_m=None, max_travel_m=None, timeout_s=45.0, environment=None, point=None, bbox=None, coord_space="norm", frame_id=None)` | Fly to `stop_distance_m` from a locked target (`track_id`), or lock-and-fly from `point`/`bbox` in one call. Enforces hard `>= 1.0 m` standoff (`1.8 m` indoor / `2.5 m` outdoor for people), stops safely inside `[stop_distance_m, max_distance_m]`, supports bounded progress legs via `max_travel_m` returning `status == "checkpoint"` with a live snapshot, stabilizes the gimbal in world frame, and recovers via SAM 2.1 memory. A seed SAM 2.1 cannot confirm returns `no_lock` and flies nothing. |
+| `follow_target` | `follow_target(description=None, track_id=None, follow_distance_m=3.0, duration_s=30.0, environment=None, point=None, bbox=None, coord_space="norm", frame_id=None)` | Follow a locked target (`track_id`) or lock-and-follow from `point`/`bbox` at `follow_distance_m` (`>= 1.0 m`) with world-frame gimbal stabilization. |
+| `orbit_target` | `orbit_target(description=None, track_id=None, orbit_radius_m=3.0, duration_s=25.0, direction="cw", environment=None, point=None, bbox=None, coord_space="norm", frame_id=None)` | Orbit a locked target (`track_id`) or lock-and-orbit from `point`/`bbox` at `orbit_radius_m` (`>= 1.0 m`). |
+| `lock_target` | `lock_target(point=None, bbox=None, description="target", box_size=None, coord_space="norm", frame_id=None, environment=None)` | First step of a find: seed DAM4SAM (SAM 2.1) + Depth Anything V2 on a target without flight motion. Returns `success` + `track_id` only when a mask is confirmed; otherwise `no_lock` with a fresh image. `lock` also reports `coord_space_used`, `seed_frame_id`, `seed_area_frac`, `seed_source` (`prompt` / `forward` / `template` / `prompt_fallback`), `seed_match_score`, `seed_area_ratio` and a `seed_warning` when the mask is suspiciously large or ballooned across the frame jump. If SAM loses the target across the frame jump and the appearance search is not confident, the result is `no_lock` with `seed_source="prompt_fallback"` and `seed_stale=true`, so nothing flies on a stale point. |
+| `locate_and_lock` | `locate_and_lock(description, base_classes=None, scan_360=True, environment=None)` | Locate via the configured external Visual Spotter (`moondream`, `gemini`, `local`); in Agent Vision mode returns `needs_agent_point` with the current image. |
 | `look_around` | `look_around(num_views=4, pitch_deg=-15.0, environment=None)` | Capture a labeled 2x2 compass panorama (`0` cloud spotter calls) with per-heading Depth Anything V2 clearances. |
 | `yaw_and_scan` | `yaw_and_scan(classes=None, delta_yaw_deg=45.0, environment=None)` | Smoothly yaw in place and capture a fresh frame with Depth Anything V2 forward clearance. |
 | `scan_candidates` | `scan_candidates(classes=None, scan_if_empty=False, ignore_track_ids=None, environment=None)` | Return the latest frame, forward Depth Anything V2 clearance, and active DAM4SAM lock metadata. |

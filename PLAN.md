@@ -29,6 +29,8 @@ pairs a 20 Hz `GUIDED` flight/safety controller (`AutonomyFlightController`) wit
 (`SAM 2.1`) + periodic calibrated `Depth-Anything-V2-Metric-*-Small-hf` (stride 3 default, sampled inside eroded masks) +
 a one-shot `approach_target(point=[x, y], description=..., stop_distance_m=..., max_distance_m=..., max_travel_m=...)`
 contract with a hard `>= 1.0 m` minimum standoff (`1.8 m` indoor / `2.5 m` outdoor for people),
+and the explicit find contract `capture_snapshot -> lock_target(point, frame_id, coord_space="norm") ->
+approach_target(track_id=...)` with `no_lock` when SAM 2.1 cannot confirm a mask,
 acceleration/deceleration command shaping, EKF-validated stall guards, critically damped world-frame
 gimbal stabilization, and instant hover/zero-VLM out-of-view re-acquisition. Verified by the offline
 `tests/test_autonomy_*.py` + MCP suite and a closed-loop MuJoCo `urban_plaza` + CUDA harness; live
@@ -73,6 +75,7 @@ that sortie flew no return leg; the earlier recovery sortie is the one that land
 | 11 | HORUS-Bench: general evaluation bench | In progress 2026-11-23: Gazebo and GTA backends, generator and version campaigns built; Studio Benchmarks page built 2026-11-30 (issue #17) with a local built-in 3D backend (`bench/suites/builtin.yaml`); live Koko checks pending (LOOP_HORUS_BENCH.md) |
 | 12 | Standalone cross-platform HORUS Studio (`horus`), built-in 3D test world `#4e2c`, and one-line installers | Built and unit/ASGI/build-verified 2026-11-26 (12A, 12B, 12C). The SITL release workflow is ready (`assets-copter-4.7.1`). Latest-wins Studio manual flight and emergency Hold implemented (issue #5); per-viewer spectator orbit and camera-aligned manual controls implemented (issue #6). Issue #31 adds ArduPilot readiness and take-off wait and expiry reasons to the Control app (live GTA V Test world verification pending). |
 | 13 | Astro Starlight documentation site (`site/`) at `horus-drone.github.io/horus/` & modern `README.md` | Built and verified 2026-11-26 (`site/` build, `install.sh` / `install.ps1`, `.github/workflows/docs.yml`, `README.md`) |
+| 14 | Agent flight contract and coordinate hardening (`#03a1`, `#31b9`, `#61d9`) | Built 2026-12-03: explicit `lock_target -> approach_target(track_id)` find contract in the MCP instructions, `horus_commander` and the new `horus_flight_guide` prompt; `frame_id` forwarded through `approach_target`/`follow_target`/`orbit_target`; `no_lock` (nothing flies) when SAM 2.1 cannot confirm a seed; explicit `coord_space` with no auto-detection (the returned image is the clean coordinate frame, with no grid/numbers/border/padding); clean-crop appearance fallback across frame jumps with a stale-seed `no_lock` guard; cloud verifier mismatches/outages advisory instead of fatal. Verified by the offline autonomy + MCP test files. |
 
 ### Phase 2: control app
 
@@ -733,6 +736,52 @@ Steps:
 - Root `README.md` is concise, visually clean, uses the diagram's exact block names, and links every
   topic to `https://horus-drone.github.io/horus/`.
 - `docs/course/` and `docs/paf/` remain completely untouched (`git status docs/` clean).
+
+### Phase 14: agent flight contract and coordinate hardening (`#03a1`, `#31b9`, `#61d9`)
+
+**Goal:** make the AI-agent path deterministic and self-explanatory: one documented find flow, one
+coordinate convention, loud failures instead of silent mis-seeds, and a verifier that cannot kill a
+healthy track.
+
+Steps:
+1. **Find contract in every prompt surface.** `horus.mcp_server.guidance.mcp_server_instructions`,
+   `autonomy_commander_guidance`, the classic `commander_guidance` find paragraph, the new
+   `horus_flight_guide` MCP prompt, `capture_snapshot().next`, the tool docstrings and the site
+   reference all say: take off, capture, `lock_target(point, frame_id, coord_space="norm")`,
+   `approach_target(track_id)`, then report tracker ID + distance + `world_pose`.
+2. **Lock before motion.** `lock_target` and the point-seeded `approach_target` return `no_lock`
+   with a fresh image and fly nothing when SAM 2.1 does not confirm a mask, or when the
+   confirmed mask is smaller than `0.05%` of the frame / `6 px` on a side (SAM 2.1 drifts on tiny
+   targets; the agent must fly closer first). The lock result carries `coord_space_used`,
+   `seed_frame_id`, `seed_frame_expired`, `seed_area_frac`, `seed_box_px` and a `seed_warning` for
+   a suspiciously large or small mask.
+3. **Frame-exact seeds.** `frame_id` is forwarded through `approach_target`, `follow_target` and
+   `orbit_target`. `capture_snapshot`, `yaw_and_scan`, `scan_candidates`, `measure_distance`, the
+   lock/approach failure frames and checkpoints pin their frame, so an agent's inspected frame
+   stays addressable for 90 s instead of the `< 1 s` live ring; an expired id seeds the current
+   frame and says so. If SAM's forward memory step from the pinned frame to the current frame
+   fails, a clean-crop template match re-localizes the target in the current frame before the
+   stale-prompt fallback (`seed_source` = `template` / `prompt_fallback`). If the appearance
+   search is not confident, `prompt_fallback` is a `no_lock` with `seed_stale=true` instead of
+   trusting the old point. A forward mask that balloons past 20x its seed area is re-checked
+   against the crop at a strict match score and is always reported through `seed_area_ratio` /
+   `seed_warning`, so an agent can reject a lock that leaked onto the background.
+4. **Computer-use coordinates.** The returned JPEG is the coordinate frame: it is clean, with no
+   grid, numbers, border or padding, so normalized `[0, 1]`, `0_1000` and pixel values all refer to
+   the exact image the agent sees. `coord_space="norm"` is the default; `0_1000` and `pixels` are
+   explicit alternatives and are never auto-detected, because those ranges overlap on small images.
+   Every result echoes the interpreted space. A grid overlay remains only as an internal
+   render/test utility and is never part of the agent contract.
+5. **Advisory verification.** A cloud `verify_target` mismatch or error no longer stops the vehicle
+   or clears the lock. Three consecutive mismatches trigger one re-anchor attempt; a failed attempt
+   keeps the existing SAM 2.1 track.
+6. **Cold-start safety.** The built-in world adapter waits up to `150 s` for the Drone board,
+   because Autonomous Vision Mode loads SAM 2.1 + Depth Anything V2 before the board binds its
+   HTTP port; the old `30 s` limit failed a cold session even though the board was healthy.
+
+**Phase 14 done when:** the autonomy and MCP test files pass; a live Agent Vision run can go
+`capture_snapshot -> lock_target -> approach_target` with zero cloud calls; and the site reference,
+README, design-document table and this file agree on the same contract.
 
 ---
 

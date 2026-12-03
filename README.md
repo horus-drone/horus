@@ -230,11 +230,34 @@ HORUS separates **Layer 1 (The Brain)** (`AI Pilot` or external MCP agents like 
 | --- | --- | --- |
 | Control loop | Turn-based discrete moves (`goto`, `move`, `turn`) chosen by the AI one snapshot at a time | 20 Hz acceleration-limited `GUIDED` flight/safety loop (`AutonomyFlightController`) fed by streaming GPU `DAM4SAM` + periodic Depth V2 + 20 Hz ToF, critically damped world-frame gimbal tracking, and 360 panorama search (`look_around`, `approach_target`, `follow_target`, `orbit_target`) |
 | Local GPU vision | None required (0 GB CUDA VRAM) | Streaming CUDA `DAM4SAM` (`sam2.1-hiera-small`, RAM+DRM memory) + periodic `Depth-Anything-V2-Metric-*-Small-hf` (FP16, stride 3 default), `< 3 GB VRAM` auto-managed budget |
-| Visual spotter | Optional open-vocab grounder | Selectable: Agent Vision (`0.1` dashed / `0.2` solid 4-edge coordinate grid, default), Moondream Cloud (`moondream3.1-9B-A2B`), Gemini Robotics-ER 2 (`v1beta`), or Local Model (PC) via built-in managed `llama.cpp` (`llama-server`) or External Server |
+| Visual spotter | Optional open-vocab grounder | Selectable: Agent Vision (clean image, no grid/numbers/border/padding; the returned image itself is the coordinate frame; default), Moondream Cloud (`moondream3.1-9B-A2B`), Gemini Robotics-ER 2 (`v1beta`), or Local Model (PC) via built-in managed `llama.cpp` (`llama-server`) or External Server |
 | Studio controls | Selectable AI Pilot model, Stop AI turn button, persistent Studio MCP gateway (`:8000`), editable System Prompts | Same persistent Studio MCP gateway + AI Pilot brain + editable System Prompts + Stop AI turn + SAM 2.1 model selector (`tiny` / `small` / `base-plus`) + live OpenCV stream HUD (`spotter \| status \| depth \| dist`) |
 | Arrival & standoff | AI inspects telemetry/frames between moves | Eroded SAM 2.1 mask metric depth, rangefinder priority, configurable `max_distance_m` & `max_travel_m` click-to-fly checkpoints, hard `>= 1.0 m` minimum standoff (`1.8 m` indoor / `2.5 m` outdoor for people), stall/obstacle guard |
 
-Targeting is **one shot**: the AI pilot (or an external MCP agent such as Claude Code connected to Studio's persistent `:8000/mcp` gateway) inspects the initial view before maneuvering, reads one normalized `[x, y]` bracketed against the `0.1` dashed / `0.2` solid 4-edge grid on `capture_snapshot`, and passes it straight to `approach_target(point=[x, y], description="...", stop_distance_m=3.0, max_distance_m=4.5)` (or adds `max_travel_m=...` for bounded click-to-fly legs with live checkpoint snapshots). HORUS seeds GPU `DAM4SAM` (`SAM 2.1`) + periodic `Depth Anything V2` (sampling metric depth strictly inside the eroded mask) while `AutonomyFlightController` closes the 20 Hz `GUIDED` safety and velocity loop, so the agent spots once and never steers frame by frame. DAM4SAM maintains a pinned frame-0 anchor alongside a 3-slot Recent Appearance Memory (RAM) and 3-slot Distractor-Resolving Memory (DRM) with explicit per-step tensor pruning to keep VRAM bounded. When a target leaves the camera view or becomes occluded, HORUS pauses immediately in hover with the gimbal frozen (`Target out of view | Waiting`) and automatically re-acquires anywhere in frame with zero VLM calls, escalating only if `HORUS_OUT_OF_VIEW_TIMEOUT_S` (`6.0 s` default) expires.
+### How an AI agent flies HORUS (the control contract)
+
+The layers are deliberately separate, so an agent only has to learn one contract:
+
+| Layer | Who | Responsibility |
+| --- | --- | --- |
+| Mission | AI pilot or external MCP agent | Chooses the goal, reads frames, spots `[x, y]`, verifies results |
+| Skills | `AutonomySkills` | One call = one closed visual-servo task (`lock_target`, `approach_target`, ...) |
+| Flight loop | `AutonomyFlightController` | 20 Hz acceleration-shaped `GUIDED` velocity/yaw setpoints, stall and obstacle guards |
+| Autopilot | ArduPilot | Stabilization, 360 proximity avoidance, failsafes, RC override |
+
+**Find contract.** A request to find, locate, search for, check or go to a target is complete only after:
+
+1. `take_off(altitude_m=3.0)` + `wait_for_task` when the vehicle is grounded.
+2. `capture_snapshot()` and read `[x, y]` at the **center of the target's visible body**. The returned JPEG **is the coordinate frame**: it is clean, with no grid, numbers, border or padding, so `[0, 1]` maps to the exact image the agent sees (x `0.0` left → `1.0` right, y `0.0` top → `1.0` bottom).
+3. `lock_target(point=[x, y], description="...", frame_id=<snapshot frame_id>, coord_space="norm")` and require `status == "success"`. A seed SAM 2.1 cannot confirm returns `no_lock` with a fresh image and **flies nothing**. A mask smaller than ~0.05% of the frame (a few pixels) is also rejected: fly closer with `goto`/`move` and lock again, because SAM 2.1 drifts on tiny targets. If the drone moved while the agent was deciding, SAM forwards the pinned mask to the current frame; if that fails, a clean-crop appearance match re-seeds the target. When neither is confident, the result is `no_lock` with `seed_stale=true` (nothing flies) instead of trusting the old point.
+4. `approach_target(track_id=<lock.track_id>, stop_distance_m=3.0, max_distance_m=4.5)` and require `status == "success"`.
+5. Report the tracker ID, metric distance and estimated world position (`measure_distance(point=[x, y])` or `get_drone_state()`), with the returned image.
+
+If the target is not in view, sweep with `yaw_and_scan(delta_yaw_deg=45)` / `look_around()` / `move` and repeat. The one-call `approach_target(point=[x, y], frame_id=..., coord_space="norm", ...)` form still works, but the explicit lock-then-approach sequence is preferred because it proves the lock before motion. `follow_target(track_id=...)` and `orbit_target(track_id=...)` use the same contract.
+
+Coordinates are **normalized to the returned image** by default and every result echoes the interpreted `coord_space`; `0_1000` and `pixels` are explicit alternatives and are never auto-detected (their ranges overlap on small images). The snapshot frame is pinned for 90 s, so the `frame_id` an agent read survives model latency; the live camera ring alone would drop it in under a second. The full machine-readable contract is served as the `horus_flight_guide` MCP prompt and in the MCP `InitializeResult.instructions`.
+
+HORUS seeds GPU `DAM4SAM` (`SAM 2.1`) + periodic `Depth Anything V2` (sampling metric depth strictly inside the eroded mask) while `AutonomyFlightController` closes the 20 Hz `GUIDED` safety and velocity loop, so the agent spots once and never steers frame by frame. DAM4SAM maintains a pinned frame-0 anchor alongside a 3-slot Recent Appearance Memory (RAM) and 3-slot Distractor-Resolving Memory (DRM) with explicit per-step tensor pruning to keep VRAM bounded. When a target leaves the camera view or becomes occluded, HORUS pauses immediately in hover with the gimbal frozen (`Target out of view | Waiting`) and automatically re-acquires anywhere in frame with zero VLM calls, escalating only if `HORUS_OUT_OF_VIEW_TIMEOUT_S` (`6.0 s` default) expires. A cloud verifier that disagrees or is unavailable no longer tears down a healthy SAM 2.1 track; three consecutive mismatches trigger one re-anchor attempt and keep the lock if it fails.
 
 ### `./models/` Folder Layout & Local Setup (`Windows` & `Linux`)
 

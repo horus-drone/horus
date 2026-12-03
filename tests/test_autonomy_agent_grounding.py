@@ -5,7 +5,9 @@ import json
 from pathlib import Path
 import time
 
+import cv2
 import numpy as np
+import pytest
 
 from horus.config import HorusConfig
 from horus.flight import Pose
@@ -15,7 +17,11 @@ from horus.mcp_server.server import create_mcp
 from horus.autonomy.control_mode_manager import ControlModeManager
 from horus.autonomy.flight_controller import AutonomyFlightController
 from horus.autonomy.grounding_service import AgentGroundingProvider
-from horus.autonomy.skills import AutonomySkills, _normalize_agent_coords
+from horus.autonomy.skills import (
+    AutonomySkills,
+    _normalize_agent_coords,
+    _normalize_agent_coords_ex,
+)
 from horus.autonomy.vision_engine import (
     TrackedTarget,
     VisionSnapshot,
@@ -42,6 +48,7 @@ class _FakeVision:
         self._note = ""
         self._clearance_m = clearance_m
         self.lock_calls: list[dict] = []
+        self.frame_lookups: list[int] = []
         self._snap = VisionSnapshot(
             frame_id=7,
             timestamp=time.monotonic(),
@@ -132,6 +139,12 @@ class _FakeVision:
             init_frame_bgr=init_frame_bgr,
         )
 
+    def get_frame_by_id(self, frame_id: int):
+        self.frame_lookups.append(int(frame_id))
+        if int(frame_id) == 999:
+            return None
+        return self._snap.bgr_frame, self._snap.depth_map_m
+
     def clear_lock(self) -> None:
         self._locked = None
         self._snap.locked_target = None
@@ -150,6 +163,9 @@ class _FakeVision:
         self._snap.locked_target = self._locked
         return self._snap
 
+    def pin_frame(self, frame_id: int) -> bool:
+        return True
+
     def stats(self) -> dict:
         return {
             "vision_fps": 45.0,
@@ -164,6 +180,38 @@ class _FakeVision:
         }
 
 
+class _TinySeedVision(_FakeVision):
+    """A fake that confirms a mask only a few pixels wide (the drift case)."""
+
+    def lock_bbox(
+        self,
+        bbox_norm: tuple[float, float, float, float],
+        description: str,
+        *,
+        point_norm=None,
+        bgr_frame=None,
+        init_frame_bgr=None,
+    ) -> TrackedTarget:
+        h, w = self._snap.bgr_frame.shape[:2]
+        bw, bh = 3.0 / w, 4.0 / h
+        cx, cy = 0.5, 0.5
+        box = (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)
+        target = TrackedTarget(
+            track_id=99,
+            description=description,
+            bbox_norm=box,
+            bbox_xyxy=(box[0] * w, box[1] * h, box[2] * w, box[3] * h),
+            center_norm=(cx, cy),
+            area_frac=(3.0 * 4.0) / float(w * h),
+            tracking_score=0.9,
+            distance_m=30.0,
+            health="healthy",
+        )
+        self._locked = target
+        self._snap.locked_target = target
+        return target
+
+
 class _DummyExecutor:
     def note_supervisor_contact(self) -> None:
         pass
@@ -173,6 +221,9 @@ def test_draw_coord_grid_and_snapshot_do_not_mutate_raw_frame() -> None:
     raw = np.zeros((120, 160, 3), dtype=np.uint8)
     jpeg = render_target_snapshot_jpeg(raw, None, phase="idle", coord_grid=True)
     assert len(jpeg) > 200
+    decoded = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert decoded.shape == raw.shape
     assert int(raw.sum()) == 0
 
     drawn = draw_coord_grid(raw.copy())
@@ -182,7 +233,8 @@ def test_draw_coord_grid_and_snapshot_do_not_mutate_raw_frame() -> None:
     hd = np.zeros((480, 640, 3), dtype=np.uint8)
     drawn_hd = draw_coord_grid(hd.copy())
     assert drawn_hd.shape == (480, 640, 3)
-    # All 4 edges carry rulers and dashed/solid gridlines without altering dimensions
+    # The grid lines and edge ticks are on the image itself; no border is added, so the
+    # returned image stays the exact coordinate frame.
     assert int(drawn_hd[:24, :, :].sum()) > 0
     assert int(drawn_hd[-24:, :, :].sum()) > 0
     assert int(drawn_hd[:, :24, :].sum()) > 0
@@ -191,32 +243,119 @@ def test_draw_coord_grid_and_snapshot_do_not_mutate_raw_frame() -> None:
     assert int(drawn_hd[235:245, 315:325, :].sum()) > 0
 
 
-def test_guidance_includes_capture_first_delay_awareness_and_grid_bracketing() -> None:
+def test_snapshot_image_is_the_clean_coordinate_frame() -> None:
+    raw = np.full((120, 160, 3), 80, dtype=np.uint8)
+    raw[0, 0] = (0, 0, 255)  # unique marker to check that the scene is not shifted
+    jpeg = render_target_snapshot_jpeg(raw, None, phase="idle")
+    decoded = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    # No grid, border or padding: the JPEG the agent sees is the coordinate frame.
+    assert decoded.shape == raw.shape
+    # The marker is still at the top-left, so [0, 1] maps to this exact image.
+    assert int(decoded[0:3, 0:3, 2].max()) > int(decoded[0:3, 0:3, 0].max())
+
+    # The optional debug grid must not change the image dimensions either.
+    grid_jpeg = render_target_snapshot_jpeg(raw, None, phase="idle", coord_grid=True)
+    grid_decoded = cv2.imdecode(np.frombuffer(grid_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert grid_decoded is not None and grid_decoded.shape == raw.shape
+
+
+def test_guidance_includes_capture_first_delay_awareness_and_clean_frame() -> None:
     from horus.mcp_server.guidance import autonomy_commander_guidance, commander_guidance
 
     g_auto = autonomy_commander_guidance(30.0)
     assert "capture_snapshot()" in g_auto
     assert "BEFORE calling `yaw_and_scan`" in g_auto
     assert "wait_for_task" in g_auto
-    assert "look(pitch_deg, yaw_deg)" in g_auto
-    assert "dashed minor lines" in g_auto
+    assert "look(pitch_deg, yaw_deg, speed_deg_s" in g_auto
+    assert "no grid, numbers, border or padding" in g_auto
+    # The find contract is explicit: lock first, then approach by track id.
+    assert "lock_target(point=[x, y]" in g_auto
+    assert "approach_target(track_id=<lock.track_id>" in g_auto
+    assert "coord_space=\"norm\"" in g_auto
+    assert "frame_id" in g_auto
 
     g_classic = commander_guidance(30.0)
     assert "take real seconds" in g_classic
     assert "inspect your initial frame after `take_off` before turning" in g_classic
 
 
-def test_normalize_agent_coords_auto_detects_norm_0_1000_and_pixels() -> None:
+def test_normalize_agent_coords_requires_an_explicit_space() -> None:
+    # The default is normalized to the exact image; no border offset is applied.
     pt, box = _normalize_agent_coords([0.5, 0.25], [0.2, 0.1, 0.8, 0.9], (480, 640, 3))
     assert pt == (0.5, 0.25)
     assert box == (0.2, 0.1, 0.8, 0.9)
 
-    pt2, box2 = _normalize_agent_coords([800, 500], None, (480, 640, 3), coord_space="auto")
-    assert box2 is None
-    assert pt2 == (0.8, 0.5)
+    # 0..1000 and pixels are explicit alternatives, never guessed.
+    pt_1000, _, space_1000 = _normalize_agent_coords_ex([800, 500], None, (480, 640, 3), "0_1000")
+    assert space_1000 == "0_1000"
+    assert pt_1000 == (0.8, 0.5)
 
-    pt3, _ = _normalize_agent_coords([320, 240], None, (480, 640, 3), coord_space="pixels")
-    assert pt3 == (0.5, 0.5)
+    pt_px, _, space_px = _normalize_agent_coords_ex([320, 240], None, (480, 640, 3), "pixels")
+    assert space_px == "pixels"
+    assert pt_px == (0.5, 0.5)
+
+    # 'auto' was removed because pixel and 0..1000 values overlap on small images.
+    with pytest.raises(ValueError, match="ambiguous"):
+        _normalize_agent_coords_ex([320, 240], None, (480, 640, 3), "auto")
+
+    # Values outside the chosen range are rejected instead of silently clamped.
+    with pytest.raises(ValueError, match="coord_space='norm'"):
+        _normalize_agent_coords_ex([800, 500], None, (480, 640, 3), "norm")
+    with pytest.raises(ValueError, match="coord_space='pixels'"):
+        _normalize_agent_coords_ex([900, 240], None, (480, 640, 3), "pixels")
+
+
+def test_lock_target_seeds_on_the_requested_frame_and_reports_expiry() -> None:
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+
+    res = skills.lock_target(point=[0.5, 0.5], description="person", frame_id=123)
+    assert res["status"] == "success"
+    assert res["lock"]["seed_frame_id"] == 123
+    assert res["lock"]["seed_frame_expired"] is False
+    assert res["lock"]["coord_space_used"] == "norm"
+    assert vision.frame_lookups[-1] == 123
+    assert vision.lock_calls[-1]["used_init_frame"] is True
+
+    expired = skills.lock_target(point=[0.5, 0.5], description="person", frame_id=999)
+    assert expired["status"] == "success"
+    assert expired["lock"]["seed_frame_expired"] is True
+    assert "expired" in (expired["message"] or "").lower()
+
+    # approach_target forwards frame_id to the same seed path (clear first so it re-seeds).
+    vision.clear_lock()
+    app = skills.approach_target(
+        point=[0.5, 0.5], description="person", frame_id=123, stop_distance_m=2.0, timeout_s=4.0
+    )
+    assert app["status"] == "success"
+    assert vision.frame_lookups[-1] == 123
+    ctrl.close()
+
+
+def test_lock_target_rejects_a_few_pixel_seed_and_flies_nothing() -> None:
+    vision = _TinySeedVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="outdoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        res = skills.lock_target(point=[0.5, 0.5], description="distant person")
+        assert res["status"] == "no_lock"
+        assert res["lock"]["seed_too_small"] is True
+        assert res["lock"]["seed_box_px"] == [3.0, 4.0]
+        assert "too small" in res["message"]
+        assert vision.locked_target() is None
+
+        # The one-call approach must refuse the same seed instead of flying to pavement.
+        res2 = skills.approach_target(
+            point=[0.5, 0.5], description="distant person", stop_distance_m=3.0, timeout_s=3.0
+        )
+        assert res2["status"] == "no_lock"
+        assert "too small" in res2["message"]
+    finally:
+        ctrl.close()
 
 
 def test_lock_target_and_one_step_approach_under_agent_grounding() -> None:

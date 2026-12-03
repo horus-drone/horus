@@ -142,6 +142,9 @@ class _FakeVision:
         self._snap.locked_target = self._locked
         return self._snap
 
+    def pin_frame(self, frame_id: int) -> bool:
+        return True
+
     def stats(self) -> dict:
         return {
             "vision_fps": 42.0,
@@ -296,7 +299,7 @@ def test_locate_not_found_panorama_wall_skip_stall_and_reanchor(tmp_path: Path) 
         assert res_stall["status"] == "stalled"
         assert res_stall.get("snapshot_jpeg", b"").startswith(b"\xff\xd8\xff")
 
-        # 4. Mid-flight verify mismatch triggers immediate locate_target re-anchor
+        # 4. Three consecutive mid-flight verify mismatches trigger one locate_target re-anchor
         vision.clear_lock()
         verify_count = 0
         locate_calls = 0
@@ -570,7 +573,7 @@ class _OutOfViewVision(_FakeVision):
         return t
 
 
-def test_approach_holds_still_while_out_of_view_and_times_out_cleanly(
+def test_approach_refuses_an_out_of_view_seed_instead_of_flying(
     tmp_path: Path, monkeypatch
 ) -> None:
     from horus.autonomy import skills as skills_module
@@ -583,7 +586,6 @@ def test_approach_holds_still_while_out_of_view_and_times_out_cleanly(
     body_cmds: list[tuple[float, float, float, float]] = []
     flight.set_velocity_body = lambda vx, vy, vz, yr=0.0: body_cmds.append((vx, vy, vz, yr))  # type: ignore[attr-defined]
 
-    # When OUT_OF_VIEW_TIMEOUT_S expires, not_found re-anchor falls through to target_lost
     missed = LocateTargetResult(found=False, reason="not in view", provider="moondream")
     grounding = MockGroundingProvider(locate_fn=lambda _j, _d: missed)
 
@@ -591,7 +593,6 @@ def test_approach_holds_still_while_out_of_view_and_times_out_cleanly(
     ctrl.start()
     try:
         skills = AutonomySkills(vision, grounding, ctrl, hfov_deg=100.0, verify_interval_s=0.0)  # type: ignore[arg-type]
-        started = time.monotonic()
         res = skills.approach_target(
             point=[0.5, 0.5],
             description="person in blue",
@@ -599,13 +600,12 @@ def test_approach_holds_still_while_out_of_view_and_times_out_cleanly(
             timeout_s=5.0,
             environment="outdoor",
         )
-        elapsed = time.monotonic() - started
 
-        assert res["status"] == "target_lost"
-        assert elapsed >= 0.55
-        # Zero VLM calls until timeout; every streamed setpoint while out_of_view is zero hold.
-        assert res["cloud_calls"] <= 1
-        assert body_cmds, "the controller streamed while out_of_view"
+        # A seed SAM 2.1 cannot confirm must fail loudly and fly nothing.
+        assert res["status"] == "no_lock"
+        assert res["cloud_calls"] == 0
+        assert "Nothing is flying" in res["message"]
+        # The controller may stream zero holds, but it must never command motion.
         assert all(cmd == (0.0, 0.0, 0.0, 0.0) for cmd in body_cmds)
         assert vision.locked_target() is None
     finally:

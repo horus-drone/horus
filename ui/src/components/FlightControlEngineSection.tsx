@@ -691,7 +691,7 @@ export function FlightControlEngineSection({
                   </Field>
                   <div className="flex items-end pb-1 text-[12.5px] text-secondary">
                     {spotter === "agent"
-                      ? "Your multimodal AI Pilot or external MCP agent inspects 0.0..1.0 coordinate-ruler frames and locks DAM4SAM (SAM 2.1) + Depth Anything V2 directly via lock_target()."
+                      ? "Your multimodal AI Pilot or external MCP agent inspects clean 0.0..1.0 coordinate frames and locks DAM4SAM (SAM 2.1) + Depth Anything V2 directly via lock_target()."
                       : spotter === "moondream"
                         ? "Uses Moondream Cloud (moondream3.1-9B-A2B) for 756px tiled /detect, /point fallback, and spatial-ref verify."
                         : spotter === "gemini"
@@ -731,13 +731,17 @@ export function FlightControlEngineSection({
                     <p>
                       Snapshots from <code className="font-mono text-primary">capture_snapshot</code>,{" "}
                       <code className="font-mono text-primary">yaw_and_scan</code>, and{" "}
-                      <code className="font-mono text-primary">scan_candidates</code> include a subtle{" "}
-                      <code className="font-mono text-primary">0.0..1.0</code> coordinate ruler grid. Your AI
-                      agent calls <code className="font-mono text-primary">lock_target(point=[x, y])</code>{" "}
-                      (or passes <code className="font-mono text-primary">point</code> directly to{" "}
-                      <code className="font-mono text-primary">approach_target</code>), DAM4SAM (SAM 2.1)
-                      segments and tracks the mask across view changes while Depth Anything V2 samples
-                      metric distance inside the eroded mask.
+                      <code className="font-mono text-primary">scan_candidates</code> include a{" "}
+                      <code className="font-mono text-primary">0.0..1.0</code> coordinate frame. The
+                      returned image is clean, with no grid, numbers, border or padding, so the agent
+                      clicks the exact image it sees. The
+                      find flow is <code className="font-mono text-primary">lock_target(point=[x, y],
+                      frame_id=..., coord_space="norm")</code> then{" "}
+                      <code className="font-mono text-primary">approach_target(track_id=...)</code>. DAM4SAM
+                      (SAM 2.1) segments and tracks the mask across view changes while Depth Anything V2
+                      samples metric distance inside the eroded mask; a point that does not confirm a mask,
+                      or a mask only a few pixels wide, returns{" "}
+                      <code className="font-mono text-primary">no_lock</code> and flies nothing.
                     </p>
                   </div>
                 ) : spotter === "local" ? (

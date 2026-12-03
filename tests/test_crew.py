@@ -1601,7 +1601,7 @@ def test_commander_asks_the_planner_and_member_records_carry_its_role(monkeypatc
     _install_openai(monkeypatch, requests)
 
     @asynccontextmanager
-    async def fake_open_session(url, token):
+    async def fake_open_session(url, token, *, client_name=None):
         yield _DroneBoard(token, log)
 
     monkeypatch.setattr(agent_module, "open_session", fake_open_session)
@@ -2123,7 +2123,7 @@ def test_each_member_runs_the_commanders_provider_with_its_own_model_and_crew_se
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
-    async def _member_session(url, token):
+    async def _member_session(url, token, *, client_name=None):
         yield None
 
     # The API providers open a member session on the drone board; this test checks the wiring only.

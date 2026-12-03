@@ -33,6 +33,11 @@ from horus.worlds.base import (
     wait_for_process_port,
 )
 
+# Autonomous Vision Mode loads SAM 2.1 + Depth Anything V2 before the Drone board binds its
+# HTTP port, and a cold CUDA load can take well over a minute. Classic mode binds in a few
+# seconds, so this only affects the autonomy path.
+MCP_BOARD_START_TIMEOUT_S = 150.0
+
 
 def builtin_sim_config(
     st: StudioSettings,
@@ -275,7 +280,7 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
             mcp_proc,
             "127.0.0.1",
             mcp_port,
-            30.0,
+            MCP_BOARD_START_TIMEOUT_S,
             mcp_log,
             "Drone board (horus-mcp)",
         )

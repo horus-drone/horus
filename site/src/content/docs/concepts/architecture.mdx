@@ -14,7 +14,7 @@ HORUS separates high-level semantic reasoning (which runs in the cloud or on you
 | **AI model** | *(external)* | Reached via OpenAI/compatible APIs, Anthropic, Claude Code, or OMP; picks one base move at a time from what the camera shows. |
 | **Drone board** | `horus/mcp_server/` | Authenticated streamable-HTTP MCP server on the drone's companion computer (the AI's only control panel). |
 | **Flight moves** | `horus/executor/` | Executes one base move at a time (`take_off`, `goto`, `move`, `turn`, `look`, `hold`, `land`, `rth`) plus AprilTag precision landing, or yields velocity authority to `horus/autonomy/` during Autonomous Vision Mode skills. |
-| **Autonomous Vision Engine** | `horus/autonomy/` | Switchable Layer 2 visual-servoing engine combining a 20 Hz `GUIDED` flight/safety controller (`AutonomyFlightController`) with streaming GPU `DAM4SAM` (`SAM 2.1`) mask tracking and periodic `Depth-Anything-V2-Metric-*-Small-hf` (stride 3 default, fused with 20 Hz ToF, auto-managed `< 3 GB` VRAM budget), critically damped world-frame gimbal tracking, `>= 1.0 m` safety standoff (`max_distance_m` and `max_travel_m` configurable), 2x2 panorama search (`look_around`), and selectable Visual Spotter (`Agent Vision` with `0.1`/`0.2` 4-edge coordinate grid, `Moondream Cloud`, `Gemini Robotics-ER 2`, or local `llama.cpp` `llama-server` / OpenAI VLM). |
+| **Autonomous Vision Engine** | `horus/autonomy/` | Switchable Layer 2 visual-servoing engine combining a 20 Hz `GUIDED` flight/safety controller (`AutonomyFlightController`) with streaming GPU `DAM4SAM` (`SAM 2.1`) mask tracking and periodic `Depth-Anything-V2-Metric-*-Small-hf` (stride 3 default, fused with 20 Hz ToF, auto-managed `< 3 GB` VRAM budget), critically damped world-frame gimbal tracking, `>= 1.0 m` safety standoff (`max_distance_m` and `max_travel_m` configurable), 2x2 panorama search (`look_around`), and selectable Visual Spotter (`Agent Vision` with a clean returned image as the coordinate frame, no grid/numbers/border/padding, `Moondream Cloud`, `Gemini Robotics-ER 2`, or local `llama.cpp` `llama-server` / OpenAI VLM). Agent Vision returns `no_lock` and flies nothing when SAM 2.1 cannot confirm a seed, when the mask is only a few pixels, or when the target cannot be followed across the agent's frame latency; a clean-crop appearance match re-localizes the target before the stale-point fallback. |
 | **Camera vision** | `horus/perception/`, `horus/grounder/` | Detects, numbers, and tracks objects (YOLOv8n + OSNet ReID + CSRT + ring-buffer latency compensation + scene watches). |
 | **Autopilot link** | `horus/flight/` | Threaded `pymavlink` bridge to **ArduPilot**, sending `GUIDED` **velocity setpoints only** and caching timestamped telemetry. |
 | **ArduPilot** | *(external)* | Flight controller or SITL owning attitude stabilization, 7-beam ToF proximity avoidance (`AVOID_ENABLE`), failsafes, and hardware RC `PILOT` override. No geofence. |
@@ -38,6 +38,22 @@ HORUS separates high-level semantic reasoning (which runs in the cloud or on you
 ### Untrusted external strings
 
 To defend the **AI model** against prompt injection from labels, map names, or telemetry text, **Drone board** responses return detector labels, open-vocabulary spans, map names/kinds, and MAVLink `STATUSTEXT` as explicitly quoted untrusted strings (`horus/untrusted.py`).
+
+### How an AI agent flies: the find contract
+
+The agent never steers pixel by pixel. It chooses a mission, spots a target once, and HORUS closes the visual-servo loop. For any request that means find, locate, search, check or go to a target:
+
+1. `take_off(altitude_m=3.0)` + `wait_for_task` when grounded.
+2. `capture_snapshot()` and read `[x, y]` at the **center of the target's visible body** from the clean image.
+3. `lock_target(point=[x, y], description="...", frame_id=<frame_id>, coord_space="norm")`; require `status == "success"` and keep `lock.track_id`.
+4. `approach_target(track_id=<lock.track_id>, stop_distance_m=3.0, max_distance_m=4.5)`; require `status == "success"`.
+5. Report the tracker ID, metric distance and estimated world position (`measure_distance` or `get_drone_state`).
+
+If the target is not in view, sweep with `yaw_and_scan(delta_yaw_deg=45)` / `look_around()` / `move` and repeat. A find is never complete at a ground view, at a point that did not lock, or at `no_lock` / `not_found`.
+
+**Coordinates.** x `0.0` is the left edge and `1.0` the right edge; y `0.0` is the top edge and `1.0` the bottom edge. The returned JPEG **is the coordinate frame**: it is clean, with no grid, numbers, border or padding, so `[0, 1]` maps to the exact image the agent sees. Always pass `coord_space="norm"` (the default) and the snapshot's `frame_id`; `0_1000` and `pixels` are explicit alternatives and are never auto-detected. Every result echoes the interpreted `coord_space`.
+
+**Failures are explicit.** `no_lock` means the point did not segment (or the mask is only a few pixels, which SAM 2.1 cannot track reliably) and nothing flew. `target_lost` means the target stayed out of view and the drone is holding; the returned image shows where to re-spot. `blocked` / `stalled` mean the obstacle safety bubble is active; reroute with small moves. A cloud verifier mismatch or outage is advisory and does not tear down a healthy SAM 2.1 track.
 
 ### Built vs. planned
 
