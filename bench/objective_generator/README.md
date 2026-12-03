@@ -1,0 +1,113 @@
+# Objective generator
+
+Tell it what to test in plain words. It builds a mission in GTA V and the drone tries to find the objectives.
+
+Status: plan only. No code yet. Tracked in [issue #54](https://github.com/horus-drone/horus/issues/54).
+
+## The idea in one picture
+
+```mermaid
+flowchart LR
+  you(("You<br/>the tester<br/>write a prompt"))
+  agent(("Agent<br/>mission builder<br/>invents the mission"))
+  you -->|"red car, night"| agent
+  check(("Checker<br/>automatic<br/>tests the mission"))
+  agent -->|"mission file"| check
+  check -.->|"fix this"| agent
+  check -.->|"objective paper"| you
+  gta(("GTA V<br/>HORUS mod<br/>places objectives"))
+  check -->|"approved mission"| gta
+  drone(("Drone<br/>HORUS<br/>finds objectives"))
+  gta -->|"mission starts"| drone
+  drone -.->|"found 2 of 3"| you
+```
+
+## Words
+
+- **Objective:** something the drone has to find. It can be a person, a car, an animal, a sign, a box, or anything else the game can place.
+- **Static objective:** stays in one place.
+- **Dynamic objective:** moves around, either along a route or wandering.
+- **Look-alike:** something near an objective that looks like it, placed to make the search harder.
+- **Seed:** a number that decides the random details. The same seed always gives the same mission.
+- **Objective paper:** a one-page sheet that explains the mission to people.
+
+## How a mission is made
+
+1. **You write a prompt.**
+   1. It can be exact: "a red car parked at a gas station, at night, in the rain".
+   2. It can be loose: "a hard search in the city".
+2. **The agent fills in everything the prompt leaves out:**
+   1. a place anywhere on the GTA V map
+   2. one or more objectives, each static or dynamic
+   3. look-alikes nearby
+   4. weather and time of day
+3. **The seed shuffles the small details:**
+   1. exact positions
+   2. where moving objectives start
+   3. which other things stand nearby
+4. **The checker tests the mission.** It sends the mission back to the agent unless:
+   1. every objective is on solid ground, not in water or inside a wall
+   2. the drone can reach and see every objective
+   3. the mission matches the prompt (a "night" prompt really is at night)
+   4. the difficulty label is right
+5. **The objective paper is written.**
+
+## Difficulty
+
+Every mission is labeled **easy**, **medium** or **hard**. The checker counts the points. The agent does not choose the label. Each of these adds points:
+
+1. dynamic objectives
+2. look-alikes
+3. things blocking the view (trees, walls)
+4. night, rain or fog
+5. crowds and traffic
+6. more objectives
+
+A few points is easy, more is medium, a lot is hard.
+
+## The objective paper
+
+The paper is for people. **The drone never sees it.** It only gets the task in words, otherwise it would be cheating. The paper shows:
+
+1. the prompt and the place
+2. each objective, whether it is static or dynamic, and its look-alikes
+3. a small map of where everything is
+4. the difficulty label
+5. the seed
+
+## Scoring
+
+1. The drone may find the objectives in any order.
+2. **Score = objectives found ÷ objectives total.** Finding 2 of 3 scores 0.67.
+
+## Fair, repeatable tests
+
+1. **Same seed, same mission.** Every drone and every HORUS version can be tested on exactly the same mission.
+2. **Seed saving.** Every run stores the prompt, the mission file, the seed, the objective paper and the result.
+3. **Replays reuse the saved mission file.** The agent gives a different answer each time it is asked, so a replay never asks it again.
+4. **Enough runs.** One run proves nothing. A mission is run with many seeds until the scores settle into a steady spread, the usual bell curve. Results are reported per difficulty level.
+
+## What already exists
+
+1. The GTA mod's bench channel (`gta/horus_mod/src/Core/BenchRequest.cs`):
+   1. places up to 32 people, vehicles and props around a point
+   2. makes each one static or dynamic
+   3. clears the area of random city people and traffic
+   4. records where everything really was during the run
+2. Height data for almost the whole GTA V map (2,927 of 2,928 tiles).
+
+## What is missing
+
+1. The agent that turns a prompt into a mission file.
+2. Picking any place on the map. Today there are 14 hand-picked spots in [`bench/gta_spots.yaml`](../gta_spots.yaml).
+3. Weather and time of day in the mission file. Today they are set once in `HorusGta.ini`.
+4. The checker and the difficulty points.
+5. The objective paper.
+6. Scoring for several objectives in any order.
+7. A rule for how many runs are enough.
+
+## Still open
+
+1. What counts as "found": a mark close to the real spot, flying close to it, or both?
+2. Does marking a look-alike as an objective cost points?
+3. Does a mission have a time limit?
