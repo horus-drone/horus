@@ -9,6 +9,8 @@ Safety in HORUS never depends on LLM prompt compliance. Every critical boundary 
 
 **ArduCopter**'s simple proximity avoidance (`AVOID_ENABLE`) applies to `GUIDED` **velocity** targets, not position or attitude targets. All HORUS horizontal and vertical translations (`take_off`, `goto`, `move`) therefore run a closed-loop local pose-feedback controller inside **Flight moves** that sends velocity-only `SET_POSITION_TARGET_LOCAL_NED` messages at 10–20 Hz.
 
+The **Autopilot link** applies a snappier `GUIDED` tuning on connect (`WPNAV_JERK=7`, `WPNAV_ACCEL=500`, `WPNAV_ACCEL_Z=300`, `WP_YAW_BEHAVIOR=0`, `ATC_SLEW_YAW=10000`, `GUID_TIMEOUT=0.8`) and requests `ATTITUDE` and `LOCAL_POSITION_NED` at `40 Hz`. Autonomous body setpoints use the pure velocity + yaw-rate mask `1479` (`0x05C7`); every stop, hover, obstacle brake and out-of-view hold sends an explicit `(0, 0, 0, 0)` brake packet.
+
 HORUS intentionally **omits** the rest of ArduPilot's Guided and safety-bypass commands:
 - No raw attitude, rate, or position targets (which bypass simple proximity avoidance).
 - No flight termination, parachute deployment, geofence enable/disable, or reboot commands.
@@ -24,7 +26,7 @@ HORUS imposes no artificial boundary, altitude ceiling, or floor in any world or
 
 Every flight move returns a task ID with `requested_target`, `executed_target`, and one of five terminal reasons: `succeeded`, `clamped` (e.g. a `turn` sweep capped at ±360°), `expired` (TTL elapsed), `failed`, or `cancelled`.
 
-- **Freshness guard:** Translations require pose telemetry, and turns require a heading sample, no older than `executor.telemetry_max_age_s` (default `1.5` s wall time). The **Autopilot link** requests `ATTITUDE`, `LOCAL_POSITION_NED`, `GLOBAL_POSITION_INT`, and `SYSTEM_TIME` at 20 Hz of autopilot time so freshness holds down to a simulation real-time factor around `0.1`.
+- **Freshness guard:** Translations require pose telemetry, and turns require a heading sample, no older than `executor.telemetry_max_age_s` (default `1.5` s wall time). The **Autopilot link** requests `ATTITUDE` and `LOCAL_POSITION_NED` at `40 Hz` of autopilot time and `GLOBAL_POSITION_INT`/`SYSTEM_TIME` at `20 Hz`, so freshness holds down to a simulation real-time factor around `0.1`.
 - **Clean preemption:** On TTL expiry, cancellation, or completion, **Flight moves** commands zero velocity in `GUIDED`. When an emergency preempts an in-flight step, that step's completion or cleanup path is barred from sending any later `GUIDED` or velocity command.
 
 ## Operator lock & emergency grammar

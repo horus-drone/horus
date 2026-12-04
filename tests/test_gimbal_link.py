@@ -302,7 +302,7 @@ def test_status_rate_is_requested_once_on_the_first_device_heartbeat() -> None:
     assert (target_system, target_component) == DEVICE
     assert command == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
     assert message_id == mavlink.MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS
-    assert interval_us == pytest.approx(50_000)
+    assert interval_us == pytest.approx(25_000)
     assert gimbal.device_heartbeat_age_s() is not None
 
 

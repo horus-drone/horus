@@ -95,6 +95,10 @@ def test_sitl_process_composes_parms_and_direct_command(tmp_path: Path) -> None:
     assert "PRX1_TYPE 2" in text
     assert "RTL_ALT_M 2" in text
     assert "SIM_RATE_HZ 800" in text
+    assert "WPNAV_JERK 7.0" in text
+    assert "WPNAV_ACCEL 500" in text
+    assert "WP_YAW_BEHAVIOR 0" in text
+    assert "GUID_TIMEOUT 0.8" in text
 
     proc = SitlProcess(
         tmp_path / "run",

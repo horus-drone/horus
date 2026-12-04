@@ -191,7 +191,7 @@ def test_flight_only_cli_and_config_skip_camera(monkeypatch, tmp_path, argv, con
     calls = {}
 
     class Flight:
-        def __init__(self, settings):
+        def __init__(self, settings, **_kwargs):
             calls["flight_settings"] = settings
 
         def connect(self):

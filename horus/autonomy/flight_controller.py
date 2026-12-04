@@ -459,6 +459,31 @@ class AutonomyFlightController:
             self._last_perception_ts = float(perception_ts)
             self._advisory_depth_m = advisory_depth_m
 
+    def brake(self) -> None:
+        """Send one explicit zero body-velocity setpoint now (stop, hold or obstacle brake).
+
+        This is the immediate packet that stops the vehicle on the new short GUID_TIMEOUT; the
+        regular 20 Hz loop keeps sending the same zero while a skill holds.
+        """
+        with self._lock:
+            self._cmd_vx = 0.0
+            self._cmd_vy = 0.0
+            self._cmd_vz = 0.0
+            self._cmd_yaw_rate = 0.0
+            self._out_vx = 0.0
+            self._out_vy = 0.0
+            self._out_vz = 0.0
+            self._out_yaw_rate = 0.0
+        _send_body_or_ned(
+            self.flight,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            None,
+            1.0 / self._loop_hz,
+        )
+
     def stop_and_hover(self) -> None:
         """Immediately stop active velocity streaming and command zero velocity if still in GUIDED."""
         with self._lock:
@@ -482,15 +507,7 @@ class AutonomyFlightController:
                 mode = str(getattr(telem, "mode", "GUIDED") or "GUIDED").upper()
                 if mode == "GUIDED" or was_active:
                     if mode == "GUIDED":
-                        _send_body_or_ned(
-                            self.flight,
-                            0.0,
-                            0.0,
-                            0.0,
-                            0.0,
-                            getattr(telem, "heading_deg", None),
-                            1.0 / self._loop_hz,
-                        )
+                        self.brake()
             except Exception:
                 pass
         self._set_executor_external_control(False)

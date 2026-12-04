@@ -13,7 +13,7 @@ Always validate hardware, telemetry, and **ArduPilot** parameters in progressive
 
 ## 2. Core ArduPilot parameters (`common.parm`)
 
-Every HORUS profile expects MAVLink proximity and downward rangefinder settings matching `config/ardupilot/common.parm`:
+Every HORUS profile expects MAVLink proximity and downward rangefinder settings matching `config/ardupilot/common.parm`, plus snappy `GUIDED` velocity tracking:
 
 | Parameter | Value | Purpose |
 | --- | --- | --- |
@@ -23,6 +23,14 @@ Every HORUS profile expects MAVLink proximity and downward rangefinder settings 
 | `RNGFND1_TYPE` | `10` | MAVLink downward rangefinder |
 | `RNGFND1_ORIENT` | `25` | `PITCH_270` (downward) |
 | `RNGFND1_MIN` / `MAX` | `0.05` / `4.0` | Valid rangefinder bounds in meters |
+| `WPNAV_JERK` | `7.0` | Remove waypoint S-curve jerk lag for velocity targets |
+| `WPNAV_ACCEL` | `500` | `5.0 m/s²` horizontal acceleration |
+| `WPNAV_ACCEL_Z` | `300` | `3.0 m/s²` vertical acceleration |
+| `WP_YAW_BEHAVIOR` | `0` | Do not yaw into the travel direction; keep HORUS yaw commands |
+| `ATC_SLEW_YAW` | `10000` | Crisp yaw-rate tracking for visual servoing |
+| `GUID_TIMEOUT` | `0.8` | Stop quickly if `GUIDED` velocity commands pause |
+
+The **Autopilot link** also sends these `PARAM_SET` values once after the MAVLink heartbeat, so a live autopilot or an older SITL parameter file picks up the same tuning.
 
 :::note
 Verify proximity sensor orientations (`0, 1, 2, 4, 6, 7` horizontal, `25` downward) and `GUIDED` velocity avoidance in SITL or a props-off bench test before flying. HORUS does not enable an ArduPilot geofence (`FENCE_ENABLE 0`).

@@ -407,7 +407,10 @@ def main(argv: list[str] | None = None) -> None:
     event_log = JsonlEventLog(event_log_path)
     event_bus = EventBus()
 
-    flight = MavlinkFlightLink(config.flight)
+    flight = MavlinkFlightLink(
+        config.flight,
+        gimbal_active=config.gimbal.connection is not None,
+    )
     gimbal = (
         None if config.gimbal.connection is None
         else MavlinkGimbal(config.gimbal, flight.telemetry)

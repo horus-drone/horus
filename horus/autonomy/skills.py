@@ -75,6 +75,20 @@ OUT_OF_VIEW_TIMEOUT_S = 6.0
 # it reports `stalled`. Tests shorten this; flight keeps the conservative five seconds.
 APPROACH_STALL_WINDOW_S = 5.0
 
+# Visual-servo tuning, re-checked for the faster GUIDED loop (WPNAV_JERK 7, 40 Hz pose/attitude).
+# The yaw loop keeps a small center deadband and bounded integral/derivative terms so camera
+# jitter cannot hunt the nose now that ArduPilot tracks yaw rate crisply. The approach braking
+# envelope stays conservative, and the final creep is slow enough not to overfly the 0.3 m
+# arrival band.
+YAW_KP = 0.85
+YAW_KI = 0.12
+YAW_KD = 0.12
+YAW_DEADBAND_DEG = 0.8
+APPROACH_KP = 0.42
+APPROACH_DECEL_M_S2 = 0.35
+APPROACH_FINE_KP = 0.25
+APPROACH_FINE_MAX_M_S = 0.20
+
 # SAM 2.1 drifts to a similar-coloured patch when the seed mask is only a few pixels, which is
 # worse than a loud no_lock: the agent would fly to the wrong place and still see status=success.
 # Reject seeds below these bounds and tell the agent to move closer first.
@@ -1413,6 +1427,7 @@ class AutonomySkills:
                     stall_start_pose = None
                     last_vision_frame_id = None
                     self._hold_gimbal_current()
+                    self.controller.brake()
                     self.vision.set_hud_state("out_of_view", "Waiting")
                     self._emit(
                         "target_out_of_view",
@@ -1775,7 +1790,16 @@ class AutonomySkills:
                 int_bearing = max(-10.0, min(10.0, int_bearing + total_bearing_deg * dt))
 
             max_yaw_rate = float(self.controller.profile.max_yaw_rate_deg_s)
-            yaw_rate = 0.85 * total_bearing_deg + 0.12 * int_bearing + 0.12 * d_bearing_f
+            yaw_rate = (
+                YAW_KP * total_bearing_deg
+                + YAW_KI * int_bearing
+                + YAW_KD * d_bearing_f
+            )
+            if abs(total_bearing_deg) <= YAW_DEADBAND_DEG:
+                # Hold the nose still through the center band and bleed off integral windup,
+                # so a crisp yaw loop does not hunt on frame quantization.
+                yaw_rate = 0.0
+                int_bearing = 0.0
             yaw_rate = max(-max_yaw_rate, min(max_yaw_rate, yaw_rate))
             align_scale = max(0.0, 1.0 - abs(total_bearing_deg) / 30.0)
 
@@ -1846,15 +1870,18 @@ class AutonomySkills:
                     horiz_err = horiz_dist_m - effective_stop_m
                     v_mag = min(
                         self.controller.profile.max_vx_m_s,
-                        0.42 * abs(horiz_err),
-                        math.sqrt(2.0 * 0.35 * abs(horiz_err)),
+                        APPROACH_KP * abs(horiz_err),
+                        math.sqrt(2.0 * APPROACH_DECEL_M_S2 * abs(horiz_err)),
                     )
                     vx = v_mag * align_scale * pitch_scale
                 elif horiz_dist_m < max(1.0, effective_stop_m - 0.15):
                     back_err = effective_stop_m - horiz_dist_m
                     vx = -min(self.controller.profile.max_vx_m_s * 0.6, 0.45 * back_err)
                 elif horiz_dist_m > effective_stop_m + 0.15:
-                    vx = min(0.25, 0.30 * (horiz_dist_m - effective_stop_m)) * align_scale * pitch_scale
+                    vx = min(
+                        APPROACH_FINE_MAX_M_S,
+                        APPROACH_FINE_KP * (horiz_dist_m - effective_stop_m),
+                    ) * align_scale * pitch_scale
                 else:
                     vx = 0.0
             else:

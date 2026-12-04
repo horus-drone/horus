@@ -15,19 +15,41 @@ from horus.geo import ned_from_latlon
 from horus.mavlink import load_mavutil
 
 
-# Ignore position, acceleration, yaw and yaw-rate fields; only NED velocity is active.
+# MAV_POSITION_TARGET_TYPEMASK_* bits: a set bit means the field is ignored.
+#   position 1|2|4, velocity 8|16|32, acceleration 64|128|256, force 512, yaw 1024, yaw rate 2048.
+# Ignore position, acceleration, yaw and yaw-rate fields; only NED velocity is active (3527).
 VELOCITY_ONLY_MASK = (1 | 2 | 4 | 64 | 128 | 256 | 1024 | 2048)
-# Velocity plus absolute yaw: ArduCopter holds its current heading for velocity-only targets, which
-# cancels a separate CONDITION_YAW, so target-facing skills send yaw in the same setpoint.
+# Velocity plus absolute yaw (2503): ArduCopter holds its current heading for velocity-only
+# targets, which cancels a separate CONDITION_YAW, so target-facing skills send yaw in the
+# same setpoint.
 VELOCITY_YAW_MASK = (1 | 2 | 4 | 64 | 128 | 256 | 2048)
-# Body-frame velocity plus yaw-rate: enables vx, vy, vz and yaw_rate, ignores pos/accel/abs-yaw.
+# Pure body-frame velocity plus yaw-rate (1479 / 0x05C7): enable vx, vy, vz and yaw_rate,
+# ignore position, acceleration and absolute yaw. This is the autonomy controller's setpoint.
 BODY_VELOCITY_YAWRATE_MASK = (1 | 2 | 4 | 64 | 128 | 256 | 1024)
 # SET_MESSAGE_INTERVAL is in autopilot time, so in SITL the wall-clock rate scales with the
-# real-time factor. Every closed-loop control decision (pose, heading, vehicle clock) uses the
-# 20 Hz control group, whose wall gap (~0.28 s at RTF 0.18, ~0.5 s at RTF 0.1) stays inside the
-# executor's 1.5 s wall staleness guard; the remaining telemetry streams at 5 Hz.
+# real-time factor. ATTITUDE and LOCAL_POSITION_NED drive every closed-loop decision and are
+# requested at 40 Hz: the wall gap stays ~0.14 s at RTF 0.18 and ~0.25 s at RTF 0.1, well
+# inside the executor's 1.5 s wall staleness guard. The vehicle clock and global position stay
+# at 20 Hz, and the remaining telemetry streams at 5 Hz.
+POSE_STREAM_INTERVAL_US = 25_000
 CONTROL_STREAM_INTERVAL_US = 50_000
 TELEMETRY_STREAM_INTERVAL_US = 200_000
+# A configured gimbal has its own MAVLink endpoint (horus/gimbal/link.py), which requests this
+# rate itself; the flight link asks the autopilot too in case it relays the device status.
+GIMBAL_STREAM_INTERVAL_US = 25_000
+
+# ArduCopter's defaults are tuned for slow waypoint photography. HORUS flies GUIDED velocity
+# targets directly, so apply a snappier set once the heartbeat confirms the autopilot link:
+# remove the waypoint S-curve lag, raise horizontal/vertical acceleration, stop travel-direction
+# yaw override, allow crisp yaw-rate tracking, and stop quickly when commands pause.
+GUIDED_TUNING_PARAMS: tuple[tuple[str, float], ...] = (
+    ("WPNAV_JERK", 7.0),
+    ("WPNAV_ACCEL", 500.0),
+    ("WPNAV_ACCEL_Z", 300.0),
+    ("WP_YAW_BEHAVIOR", 0.0),
+    ("ATC_SLEW_YAW", 10000.0),
+    ("GUID_TIMEOUT", 0.8),
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,9 +174,16 @@ class Telemetry:
 class MavlinkFlightLink:
     """ArduPilot link. Motion commands are NED velocity setpoints, never position targets."""
 
-    def __init__(self, settings: FlightSettings, connection: Any | None = None):
+    def __init__(
+        self,
+        settings: FlightSettings,
+        connection: Any | None = None,
+        *,
+        gimbal_active: bool = False,
+    ):
         self.settings = settings
         self._connection = connection
+        self._gimbal_active = bool(gimbal_active)
         self._lock = threading.RLock()
         self._send_lock = threading.Lock()
         self._stop = threading.Event()
@@ -230,6 +259,7 @@ class MavlinkFlightLink:
                     self.connection.target_system, *global_origin
                 )
         self._request_telemetry()
+        self._apply_guided_tuning()
         self._reader = threading.Thread(target=self._read_loop, name="horus-mavlink", daemon=True)
         self._reader.start()
 
@@ -254,14 +284,16 @@ class MavlinkFlightLink:
         )
 
     def _request_telemetry(self) -> None:
-        """Request control-critical messages at 20 Hz and the rest at 5 Hz, in autopilot time."""
+        """Request 40 Hz pose/attitude, 20 Hz clock/global position, and 5 Hz housekeeping."""
         mavutil = load_mavutil()
 
         mavlink = mavutil.mavlink
-        control_message_ids = (
-            mavlink.MAVLINK_MSG_ID_SYSTEM_TIME,
+        pose_message_ids = (
             mavlink.MAVLINK_MSG_ID_ATTITUDE,
             mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED,
+        )
+        control_message_ids = (
+            mavlink.MAVLINK_MSG_ID_SYSTEM_TIME,
             mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT,
         )
         telemetry_message_ids = (
@@ -272,11 +304,20 @@ class MavlinkFlightLink:
             mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT,
             mavlink.MAVLINK_MSG_ID_STATUSTEXT,
         )
+        streams = [
+            *((message_id, POSE_STREAM_INTERVAL_US) for message_id in pose_message_ids),
+            *((message_id, CONTROL_STREAM_INTERVAL_US) for message_id in control_message_ids),
+            *((message_id, TELEMETRY_STREAM_INTERVAL_US) for message_id in telemetry_message_ids),
+        ]
+        if self._gimbal_active:
+            streams.append(
+                (
+                    getattr(mavlink, "MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS", 285),
+                    GIMBAL_STREAM_INTERVAL_US,
+                )
+            )
         try:
-            for message_id, interval_us in (
-                *((message_id, CONTROL_STREAM_INTERVAL_US) for message_id in control_message_ids),
-                *((message_id, TELEMETRY_STREAM_INTERVAL_US) for message_id in telemetry_message_ids),
-            ):
+            for message_id, interval_us in streams:
                 self.connection.mav.command_long_send(
                     self.connection.target_system,
                     self.connection.target_component,
@@ -293,6 +334,35 @@ class MavlinkFlightLink:
         except OSError:
             # The autopilot keeps its default stream rates; heartbeat/telemetry still arrive.
             return
+
+    def _apply_guided_tuning(self) -> None:
+        """Send the GUIDED velocity/yaw tuning once after the heartbeat, best effort.
+
+        A mock or recording connection without ``param_set_send`` is left untouched, and a
+        rejected write never prevents the flight link from coming up. The SITL parameter
+        fragments set the same values at boot; this covers a live autopilot and a SITL started
+        from an older parameter file.
+        """
+        mav = getattr(self.connection, "mav", None)
+        param_set = getattr(mav, "param_set_send", None)
+        if param_set is None:
+            return
+        mavutil = load_mavutil()
+        param_type = getattr(mavutil.mavlink, "MAV_PARAM_TYPE_REAL32", 9)
+        for name, value in GUIDED_TUNING_PARAMS:
+            try:
+                with self._send_lock:
+                    param_set(
+                        self.connection.target_system,
+                        self.connection.target_component,
+                        name.encode("ascii")[:16],
+                        float(value),
+                        param_type,
+                    )
+            except (AttributeError, OSError, TypeError, ValueError):
+                # Parameter writes are an optimization; the autopilot keeps its defaults if a
+                # mock/recording link or a read-only connection rejects them.
+                continue
 
     def _read_loop(self) -> None:
         while not self._stop.is_set():

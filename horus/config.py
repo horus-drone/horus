@@ -52,8 +52,9 @@ class GimbalSettings:
     pitch_min_deg: float = -90.0
     pitch_max_deg: float = 45.0
     yaw_limit_deg: float = 160.0
-    # GIMBAL_DEVICE_ATTITUDE_STATUS rate requested from the device.
-    status_rate_hz: float = 20.0
+    # GIMBAL_DEVICE_ATTITUDE_STATUS rate requested from the device. 40 Hz matches the pose
+    # stream, so visual servoing sees a fresh camera angle at the same cadence as the airframe.
+    status_rate_hz: float = 40.0
     # Smooth slew-rate defaults for point()/look() interpolation (deg/s).
     default_slew_rate_deg_s: float = 45.0
     max_slew_rate_deg_s: float = 120.0
@@ -116,8 +117,8 @@ class ExecutorSettings:
     default_gimbal_pitch_deg: float = 0.0
     link_loss_rth_delay_s: float = 30.0
     # Wall-clock freshness limit for pose, heading, forward-ToF and camera-frame samples driving
-    # motion. Real flight keeps the default; the flight link requests the control messages at
-    # 20 Hz (autopilot time) so the wall gap stays below it down to very low sim real-time factors.
+    # motion. Real flight keeps the default; the flight link requests pose and attitude at 40 Hz
+    # (autopilot time) so the wall gap stays below it down to very low sim real-time factors.
     telemetry_max_age_s: float = 1.5
     # Precision landing (RTH/LAND): while precision control owns the descent, hand back to the
     # autopilot LAND if altitude has not fallen at least precision_landing_min_descent_m_s for

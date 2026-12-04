@@ -30,6 +30,19 @@ WP_SPD_UP 4.0
 WP_ACC_Z 3.0
 WP_ACC 3.5
 
+# GUIDED velocity tracking. ArduCopter's defaults are tuned for slow waypoint photography:
+# WPNAV_JERK 1.0 and WPNAV_ACCEL 250 make every velocity change an S-curve, so GUIDED velocity
+# setpoints feel floaty and keep coasting after a stop. HORUS streams velocity targets directly,
+# so these remove the waypoint-planner lag. WP_YAW_BEHAVIOR 0 stops the autopilot from yawing
+# into the travel direction and overriding HORUS yaw commands; ATC_SLEW_YAW 10000 allows crisp
+# yaw-rate tracking; GUID_TIMEOUT 0.8 stops the vehicle quickly if HORUS commands pause.
+WPNAV_JERK 7.0
+WPNAV_ACCEL 500
+WPNAV_ACCEL_Z 300
+WP_YAW_BEHAVIOR 0
+ATC_SLEW_YAW 10000
+GUID_TIMEOUT 0.8
+
 # Simulated battery that never runs out (decided 2026-11-02): SITL's default 3.3 Ah pack drains
 # to 0 % in a few hours of hovering. 100,000 Ah lasts thousands of hours; the percentage stays
 # near 100 and no battery failsafe is configured.

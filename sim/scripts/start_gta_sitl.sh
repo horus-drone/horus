@@ -59,6 +59,8 @@ param_file="${run_dir}/sitl-overrides.parm"
   printf '\n# GTA physics: quad X, 800 Hz lockstep\nFRAME_CLASS 1\nFRAME_TYPE 1\nSIM_RATE_HZ 800\n'
   printf '\n# Proximity avoidance and the down rangefinder from /horus/config/ardupilot/common.parm\n'
   grep -E '^(PRX1_TYPE|AVOID_ENABLE|AVOID_MARGIN|RNGFND1_[A-Z]+)[[:space:]]' /horus/config/ardupilot/common.parm
+  printf '\n# GUIDED velocity tracking from /horus/config/ardupilot/common.parm\n'
+  grep -E '^(WPNAV_JERK|WPNAV_ACCEL|WPNAV_ACCEL_Z|WP_YAW_BEHAVIOR|ATC_SLEW_YAW|GUID_TIMEOUT)[[:space:]]' /horus/config/ardupilot/common.parm
   # ArduPilot low-pass filters each proximity face (PRX_FILT, default 0.25 Hz: a 0.64 s time
   # constant), so a wall approached at the profile's 3 m/s reads about 2 m farther than it is.
   # HorusGta's beams are exact ray casts, with nothing to smooth: 0 turns the filter off.

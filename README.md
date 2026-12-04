@@ -307,6 +307,7 @@ Built-in local VLM mode runs exclusively via managed `llama.cpp` (`llama-server`
 ### Safety Layers and Autopilot Backstops
 
 - **Pilot RC override yield:** Leaving ArduCopter `GUIDED` mode (`LOITER`, `BRAKE`, `STABILIZE`, `RTL`, `LAND`) immediately stops velocity streaming and yields control (`pilot_override`).
+- **Snappy GUIDED response:** The **Autopilot link** requests `ATTITUDE` and `LOCAL_POSITION_NED` at `40 Hz` and applies `WPNAV_JERK=7`, `WPNAV_ACCEL=500`, `WPNAV_ACCEL_Z=300`, `WP_YAW_BEHAVIOR=0`, `ATC_SLEW_YAW=10000`, and `GUID_TIMEOUT=0.8` on connect. Autonomous body setpoints use the pure velocity + yaw-rate mask `1479` (`0x05C7`), and stops, hovers, obstacle brakes and out-of-view holds send an explicit `(0, 0, 0, 0)` brake packet instead of letting commands lapse.
 - **Dead-man watchdogs:** Stale perception frames or stale skill velocity commands (`> 500 ms`) automatically command zero-velocity hover.
 - **Mode-aware safety profiles & standoff bounds:** Minimum `1.0 m` target standoff across all targets, with person targets clamped to at least `1.8 m` (Indoor: `0.6 m/s`, `1.2 m` obstacle brake) or `2.5 m` (Outdoor: `1.5 m/s`, `2.0 m` obstacle brake). `approach_target` accepts an optional `max_distance_m` to stop safely inside `[stop_distance_m, max_distance_m]` near obstacles or terrain.
 - **Rangefinder priority:** Fresh MAVLink `OBSTACLE_DISTANCE` / forward `DISTANCE_SENSOR` telemetry overrides advisory monocular depth.
