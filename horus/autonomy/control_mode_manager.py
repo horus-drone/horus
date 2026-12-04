@@ -676,6 +676,18 @@ class ControlModeManager:
         }
         return jpeg, meta
 
+    def render_latest_depth(self) -> tuple[bytes, dict[str, Any]] | None:
+        """Return `(jpeg_bytes, metadata)` for the latest Depth Anything map, or None.
+
+        Only Autonomous Vision Mode produces a depth map. The board renders the JPEG on
+        demand, so no work happens while no depth view is connected.
+        """
+        with self._lock:
+            if self._control_system != "autonomy" or self._vision is None:
+                return None
+            vision = self._vision
+        return vision.render_depth_snapshot_jpeg()
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             v_stats = self._vision.stats() if self._vision is not None else {}

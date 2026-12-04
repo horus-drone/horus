@@ -48,7 +48,7 @@ import type {
   TimelineEvent,
 } from "./types";
 
-type StageTab = "camera" | "3d" | "map" | "aiviews";
+type StageTab = "camera" | "depth" | "3d" | "map" | "aiviews";
 type FlightPanelTab = "mission" | "manual" | "preflight" | "settings";
 type ThemeMode = "system" | "dark" | "light";
 
@@ -931,6 +931,7 @@ export function App() {
                       {(
                         [
                           { id: "camera", label: "Camera" },
+                          { id: "depth", label: "Depth" },
                           { id: "3d", label: "3D View" },
                           { id: "map", label: "Map" },
                           { id: "aiviews", label: `AI Views (${aiViewsCount})` },

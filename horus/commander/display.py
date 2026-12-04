@@ -157,6 +157,24 @@ class DisplayReader:
             raise DisplayUnavailable(str(exc)) from exc
         return {**metadata, "image_base64": image.data, "mime_type": image.mimeType}
 
+    async def depth_frame(self) -> dict[str, Any]:
+        """The latest colorized Depth Anything map: base64 JPEG plus its depth metadata.
+
+        Only Autonomous Vision Mode produces a depth map. The board renders it on demand, so
+        this call does no work while no depth view is connected.
+        """
+        result = await self._call("get_depth_frame", {})
+        image = next(
+            (block for block in result.content if getattr(block, "type", None) == "image"), None
+        )
+        if image is None:
+            raise DisplayUnavailable("get_depth_frame returned no image")
+        try:
+            metadata = tool_json(result, "get_depth_frame")
+        except ValueError as exc:
+            raise DisplayUnavailable(str(exc)) from exc
+        return {**metadata, "image_base64": image.data, "mime_type": image.mimeType}
+
     async def map_index(self, known_version: str = "") -> dict[str, Any]:
         """The map's tile index, or only ``{"version", "unchanged": True}`` while it is still
         ``known_version``, so a cached copy costs the drone link almost nothing."""

@@ -182,6 +182,26 @@ def list_candidates(ctx: ToolContext, passive: bool = False) -> list[Any]:
     )
 
 
+def get_depth_frame(ctx: ToolContext, passive: bool = False) -> list[Any]:
+    """Return the latest Depth Anything V2 map as a colorized JPEG for the depth view.
+
+    This is a display read: it never counts as AI contact and never changes the tracker.
+    Only Autonomous Vision Mode produces a depth map, so classic mode raises a tool error.
+    """
+    from mcp.server.fastmcp.utilities.types import Image
+    from mcp.types import TextContent
+
+    mgr = getattr(ctx, "control_mode_manager", None)
+    rendered = mgr.render_latest_depth() if mgr is not None else None
+    if rendered is None:
+        raise RuntimeError("depth view unavailable: Autonomous Vision Mode is not running")
+    jpeg, meta = rendered
+    return [
+        Image(data=jpeg, format="jpeg"),
+        TextContent(type="text", text=to_json(meta)),
+    ]
+
+
 def point(
     ctx: ToolContext,
     frame_id: int,
@@ -255,5 +275,6 @@ def register(mcp: Any, ctx: ToolContext) -> None:
     ctx.tool(get_frame, structured_output=False)
     ctx.tool(get_raw_frame, structured_output=False)
     ctx.tool(list_candidates, structured_output=False)
+    ctx.tool(get_depth_frame, structured_output=False)
     for function in (point, set_vocabulary, set_mode):
         ctx.tool(function)

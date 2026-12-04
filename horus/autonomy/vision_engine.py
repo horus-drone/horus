@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import gc
 import logging
@@ -1192,6 +1193,13 @@ class VisionEngine:
             1,
             int(depth_stride if depth_stride is not None else os.environ.get("HORUS_DEPTH_STRIDE", "3")),
         )
+        # Depth view color range in metres. 0 means the loaded model's configured max_depth
+        # (20 m indoor / 80 m outdoor by default), so the label always matches the model.
+        view_range_env = os.environ.get("HORUS_DEPTH_VIEW_RANGE_M", "").strip()
+        try:
+            self._depth_view_range_m = max(0.0, float(view_range_env)) if view_range_env else 0.0
+        except ValueError:
+            self._depth_view_range_m = 0.0
         env_keep_both = os.environ.get("HORUS_DEPTH_KEEP_BOTH", "true").strip().lower()
         self._keep_both = (
             bool(keep_both_depth)
@@ -1209,6 +1217,7 @@ class VisionEngine:
 
         self._lock = threading.RLock()
         self._model_lock = threading.RLock()
+        self._depth_lock = threading.RLock()
         self._frame_lock = threading.Lock()
         self._frame_event = threading.Event()
         self._pending_frame: tuple[
@@ -1221,6 +1230,8 @@ class VisionEngine:
 
         self._depth_models: dict[str, tuple[Any, float]] = {}
         self._depth_residency_mode = "unloaded"
+        self._depth_executor: ThreadPoolExecutor | None = None
+        self._depth_future: Future[tuple[str, np.ndarray | None, np.ndarray | None]] | None = None
         self._models_loaded = False
 
         self._stop_event = threading.Event()
@@ -1237,6 +1248,11 @@ class VisionEngine:
         self._vision_times: deque[float] = deque(maxlen=30)
         self._depth_times: deque[float] = deque(maxlen=20)
         self._last_latency_ms = 0.0
+        # One rendered depth JPEG per depth update: the depth view polls faster than depth
+        # inference completes, so the same map is never colorized and encoded twice.
+        self._depth_jpeg_cache: tuple[float, bytes, dict[str, Any]] | None = None
+        # Bumped for every harvested depth map, so the depth stream can skip identical frames.
+        self._depth_seq = 0
 
         # Single-target DAM4SAM tracking state
         self._tracker: Any | None = None
@@ -1338,6 +1354,11 @@ class VisionEngine:
             else:
                 self._depth_residency_mode = "disabled"
 
+            if self._load_depth_enabled and self._depth_executor is None:
+                self._depth_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="horus-autonomy-depth"
+                )
+
             self._models_loaded = True
             return {
                 "device": self._device,
@@ -1366,6 +1387,11 @@ class VisionEngine:
             self._worker.join(timeout=2.0)
         self._worker = None
 
+        executor, self._depth_executor = self._depth_executor, None
+        if executor is not None:
+            executor.shutdown(wait=True)
+        self._depth_future = None
+
         with self._model_lock:
             self.clear_lock()
             if self._tracker is not None and hasattr(self._tracker, "unload"):
@@ -1374,11 +1400,13 @@ class VisionEngine:
                 except Exception:
                     pass
             self._tracker = None
-            self._depth_models.clear()
+            with self._depth_lock:
+                self._depth_models.clear()
             self._depth_residency_mode = "unloaded"
             self._models_loaded = False
             self._last_raw_depth_map = None
             self._last_depth_map = None
+            self._depth_jpeg_cache = None
             self._latest_snapshot = None
 
         gc.collect()
@@ -1426,28 +1454,30 @@ class VisionEngine:
             if changed:
                 self._last_raw_depth_map = None
                 self._last_depth_map = None
+                self._depth_jpeg_cache = None
             if not self._models_loaded or not self._load_depth_enabled:
                 return target
             if target not in self._depth_models:
-                for k in list(self._depth_models.keys()):
-                    if k != target:
-                        self._depth_models.pop(k, None)
-                gc.collect()
-                try:
-                    import torch
+                with self._depth_lock:
+                    for k in list(self._depth_models.keys()):
+                        if k != target:
+                            self._depth_models.pop(k, None)
+                    gc.collect()
+                    try:
+                        import torch
 
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
-                dpath = resolve_depth_model_path(target, self._models_dir)
-                if dpath is None:
-                    raise FileNotFoundError(f"{target} depth model missing in {self._models_dir}")
-                model, max_d = load_depth_model_offline(
-                    dpath, target, self._device, fp16=str(self._device).startswith("cuda")
-                )
-                self._depth_models[target] = (model, max_d)
-                self._depth_residency_mode = "swap_on_switch"
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    dpath = resolve_depth_model_path(target, self._models_dir)
+                    if dpath is None:
+                        raise FileNotFoundError(f"{target} depth model missing in {self._models_dir}")
+                    model, max_d = load_depth_model_offline(
+                        dpath, target, self._device, fp16=str(self._device).startswith("cuda")
+                    )
+                    self._depth_models[target] = (model, max_d)
+                    self._depth_residency_mode = "swap_on_switch"
         return target
 
     def set_hud_state(self, phase: str, note: str = "") -> None:
@@ -2051,43 +2081,90 @@ class VisionEngine:
             except Exception as exc:
                 logger.warning("Autonomous Vision frame processing error: %s", exc)
 
-    def _run_depth_if_due(self, bgr: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
-        if not self._load_depth_enabled or self._environment not in self._depth_models:
-            return self._last_depth_map, self._last_raw_depth_map
-        run_depth = (self._frame_counter % self._depth_stride == 1) or (self._last_raw_depth_map is None)
-        h, w = bgr.shape[:2]
-        scale = self._depth_calibrator.scale_for(
-            self._environment, width=w, height=h, hfov_deg=self._hfov_deg
-        )
-        if not run_depth:
-            if self._last_raw_depth_map is not None:
-                _, max_depth = self._depth_models[self._environment]
-                clamp_hi = 20.0 if self._environment == "indoor" else min(80.0, float(max_depth))
-                self._last_depth_map = np.clip(self._last_raw_depth_map * scale, 0.1, clamp_hi).astype(
-                    np.float32
-                )
-            return self._last_depth_map, self._last_raw_depth_map
-
-        import torch
-
-        depth_model, max_depth = self._depth_models[self._environment]
-        with torch.inference_mode():
-            inp = preprocess_depth_tensor(bgr).to(self._device)
-            if str(self._device).startswith("cuda"):
-                inp = inp.half()
-            out = depth_model(pixel_values=inp)
-            pred = out.predicted_depth
-            pred = torch.nn.functional.interpolate(
-                pred.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
-            ).squeeze()
-            raw_depth_np = pred.float().detach().cpu().numpy()
-        clamp_hi = 20.0 if self._environment == "indoor" else min(80.0, float(max_depth))
-        raw_depth_np = np.clip(raw_depth_np, 0.1, clamp_hi).astype(np.float32)
-        scaled_depth_np = np.clip(raw_depth_np * scale, 0.1, clamp_hi).astype(np.float32)
+    def _harvest_depth_result(self) -> None:
+        """Apply a finished background depth inference; never blocks the frame loop."""
+        future = self._depth_future
+        if future is None or not future.done():
+            return
+        self._depth_future = None
+        try:
+            env, raw_depth_np, scaled_depth_np = future.result()
+        except Exception:
+            logger.warning("Background depth inference failed", exc_info=True)
+            return
+        if env != self._environment or raw_depth_np is None or scaled_depth_np is None:
+            return
         self._last_raw_depth_map = raw_depth_np
         self._last_depth_map = scaled_depth_np
         self._depth_times.append(time.monotonic())
-        return scaled_depth_np, raw_depth_np
+        self._depth_seq += 1
+
+    def _depth_maps_now(self, width: int, height: int) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Return the newest completed depth map, rescaled for the current environment."""
+        raw = self._last_raw_depth_map
+        entry = self._depth_models.get(self._environment)
+        if raw is None or entry is None:
+            return self._last_depth_map, raw
+        _, max_depth = entry
+        scale = self._depth_calibrator.scale_for(
+            self._environment, width=width, height=height, hfov_deg=self._hfov_deg
+        )
+        clamp_hi = 20.0 if self._environment == "indoor" else min(80.0, float(max_depth))
+        self._last_depth_map = np.clip(raw * scale, 0.1, clamp_hi).astype(np.float32)
+        return self._last_depth_map, raw
+
+    def _queue_depth_if_due(self, bgr: np.ndarray) -> None:
+        """Queue Depth Anything V2 on a background worker; the frame loop never waits for it.
+
+        The model takes tens of milliseconds per inference. Running it inline used to stall the
+        vision loop every ``depth_stride`` frames, so the live snapshot advanced in bursts and
+        the camera stream sampled it down to roughly 20 fps. It is submitted after the tracker
+        has enqueued its work, so the current frame is never blocked on depth.
+        """
+        if not self._load_depth_enabled or self._environment not in self._depth_models:
+            return
+        if self._depth_executor is None or self._depth_future is not None:
+            return
+        due = (self._frame_counter % self._depth_stride == 1) or (self._last_raw_depth_map is None)
+        if not due:
+            return
+        h, w = bgr.shape[:2]
+        env = self._environment
+        scale = self._depth_calibrator.scale_for(env, width=w, height=h, hfov_deg=self._hfov_deg)
+        try:
+            self._depth_future = self._depth_executor.submit(
+                self._infer_depth, bgr.copy(), env, scale
+            )
+        except RuntimeError:
+            # The executor was shut down while the vision worker finished a frame.
+            self._depth_future = None
+
+    def _infer_depth(
+        self, bgr: np.ndarray, env: Literal["indoor", "outdoor"], scale: float
+    ) -> tuple[str, np.ndarray | None, np.ndarray | None]:
+        """Background worker: one Depth Anything V2 inference under the depth-model lock."""
+        import torch
+
+        with self._depth_lock:
+            entry = self._depth_models.get(env)
+            if entry is None:
+                return env, None, None
+            depth_model, max_depth = entry
+            h, w = bgr.shape[:2]
+            with torch.inference_mode():
+                inp = preprocess_depth_tensor(bgr).to(self._device)
+                if str(self._device).startswith("cuda"):
+                    inp = inp.half()
+                out = depth_model(pixel_values=inp)
+                pred = out.predicted_depth
+                pred = torch.nn.functional.interpolate(
+                    pred.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
+                ).squeeze()
+                raw_depth_np = pred.float().detach().cpu().numpy()
+        clamp_hi = 20.0 if env == "indoor" else min(80.0, float(max_depth))
+        raw_depth_np = np.clip(raw_depth_np, 0.1, clamp_hi).astype(np.float32)
+        scaled_depth_np = np.clip(raw_depth_np * scale, 0.1, clamp_hi).astype(np.float32)
+        return env, raw_depth_np, scaled_depth_np
 
     def _update_tracker(
         self,
@@ -2152,7 +2229,9 @@ class VisionEngine:
             if not self._models_loaded:
                 raise RuntimeError("VisionEngine models are not loaded")
             self._frame_counter += 1
-            depth_map, raw_depth_map = self._run_depth_if_due(raw_bgr)
+            self._harvest_depth_result()
+            h, w = raw_bgr.shape[:2]
+            depth_map, raw_depth_map = self._depth_maps_now(w, h)
             target = self._update_tracker(
                 raw_bgr,
                 depth_map,
@@ -2161,11 +2240,11 @@ class VisionEngine:
                 capture_attitude=cap_att,
                 capture_pose=cap_pose,
             )
+            self._queue_depth_if_due(raw_bgr)
 
         now = time.monotonic()
         advisory_obs_m = compute_advisory_corridor_depth(depth_map)
         clearance_m = estimate_clearance_m(depth_map)
-        h, w = raw_bgr.shape[:2]
         cur_scale = self._depth_calibrator.scale_for(
             self._environment, width=w, height=h, hfov_deg=self._hfov_deg
         )
@@ -2229,6 +2308,78 @@ class VisionEngine:
             coord_grid=coord_grid,
             quality=quality,
         )
+
+    def render_depth_snapshot_jpeg(self, *, quality: int = 80) -> tuple[bytes, dict[str, Any]] | None:
+        """Render the latest Depth Anything map as a colorized JPEG plus its metadata.
+
+        Warm colors are near and cool colors are far. The JPEG is only built when the depth
+        view asks for it, so the background depth model alone never spends time on encoding.
+        """
+        with self._lock:
+            snap = self._latest_snapshot
+            depth = snap.depth_map_m if snap is not None else self._last_depth_map
+            if depth is None:
+                depth = self._last_raw_depth_map
+            if depth is None:
+                return None
+            frame_id = int(snap.frame_id) if snap is not None else 0
+            timestamp = float(snap.timestamp) if snap is not None else time.monotonic()
+            environment = self._environment
+            depth_fps = _calc_fps(self._depth_times)
+            depth_at = self._depth_times[-1] if self._depth_times else 0.0
+            depth_seq = self._depth_seq
+            max_range_m = self._depth_view_range_m
+            if max_range_m <= 0:
+                entry = self._depth_models.get(environment)
+                configured = float(entry[1]) if entry is not None else 0.0
+                max_range_m = configured if configured > 0 else (20.0 if environment == "indoor" else 80.0)
+            cached = self._depth_jpeg_cache
+            if cached is not None and cached[0] == depth_at and cached[2].get("_quality") == quality:
+                meta = {key: value for key, value in cached[2].items() if key != "_quality"}
+                meta["frame_id"] = frame_id
+                return cached[1], meta
+        depth_array = np.asarray(depth, dtype=np.float32)
+        if depth_array.ndim != 2 or depth_array.size == 0:
+            return None
+        safe = np.nan_to_num(
+            depth_array, nan=max_range_m, posinf=max_range_m, neginf=max_range_m
+        )
+        normalized = np.clip(safe / max_range_m, 0.0, 1.0)
+        colored = cv2.applyColorMap(
+            (255.0 - normalized * 255.0).astype(np.uint8), cv2.COLORMAP_TURBO
+        )
+        height, width = colored.shape[:2]
+        label = f"DEPTH 0-{max_range_m:.0f} m  |  {depth_fps:.1f} fps"
+        cv2.rectangle(colored, (0, 0), (min(width, 340), 30), (18, 20, 24), -1)
+        cv2.putText(
+            colored,
+            label,
+            (10, 21),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (235, 240, 245),
+            1,
+            cv2.LINE_AA,
+        )
+        ok, buf = cv2.imencode(".jpg", colored, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if not ok:
+            raise RuntimeError("Failed to encode depth JPEG")
+        meta = {
+            "frame_id": frame_id,
+            "depth_seq": depth_seq,
+            "timestamp": timestamp,
+            "width": width,
+            "height": height,
+            "depth_fps": round(depth_fps, 1),
+            "max_range_m": max_range_m,
+            "environment_mode": environment,
+            "_quality": quality,
+        }
+        jpeg = buf.tobytes()
+        with self._lock:
+            self._depth_jpeg_cache = (depth_at, jpeg, meta)
+        public = {key: value for key, value in meta.items() if key != "_quality"}
+        return jpeg, public
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

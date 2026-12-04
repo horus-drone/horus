@@ -54,6 +54,7 @@ AUTONOMY_TOOLS = frozenset({
     "measure_distance",
     "zoom_frame",
     "capture_snapshot",
+    "get_depth_frame",
 })
 # Classic-only discrete perception/grounding tools hidden from list_tools() in Autonomous Vision Mode.
 # Navigation & camera tools (`goto`, `move`, `turn`, `look`, map tools) remain unlocked.

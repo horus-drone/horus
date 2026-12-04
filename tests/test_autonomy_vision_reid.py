@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -738,3 +740,93 @@ def test_offscreen_pointer_tracks_gimbal_and_drone_motion() -> None:
     assert snap5.locked_target.offscreen_direction == "right"
     assert snap5.locked_target.last_seen_bearing_deg is not None
     assert snap5.locked_target.last_seen_bearing_deg > 110.0
+
+
+def test_depth_inference_runs_off_the_frame_loop() -> None:
+    # Depth Anything V2 takes tens of milliseconds. It used to run inline every depth_stride
+    # frames, so the live snapshot advanced in bursts (70-95 ms gaps) and the camera stream
+    # sampled down to roughly 20 fps. It must now be queued on a background worker.
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    engine._models_loaded = True
+    engine._load_depth_enabled = True
+    engine._depth_models = {"indoor": (object(), 20.0)}
+    engine._depth_executor = ThreadPoolExecutor(max_workers=1)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_infer(bgr, env, scale):
+        started.set()
+        assert release.wait(timeout=2.0)
+        raw = np.full(bgr.shape[:2], 2.0, dtype=np.float32)
+        return env, raw, raw * scale
+
+    engine._infer_depth = slow_infer  # type: ignore[assignment]
+    try:
+        frame = _synthetic_scene(160, 120)
+        t0 = time.perf_counter()
+        snap1 = engine.process_frame_sync(1, time.monotonic(), frame)
+        elapsed = time.perf_counter() - t0
+
+        # The frame returns without waiting for the slow depth inference.
+        assert elapsed < 0.2
+        assert started.wait(timeout=1.0)
+        assert snap1.depth_map_m is None
+
+        # Once the worker finishes, the next frame harvests the map without blocking.
+        release.set()
+        engine._depth_future.result(timeout=2.0)  # type: ignore[union-attr]
+        snap2 = engine.process_frame_sync(2, time.monotonic(), frame)
+        assert snap2.depth_map_m is not None
+        expected_scale = engine._depth_calibrator.scale_for(
+            "indoor", width=frame.shape[1], height=frame.shape[0], hfov_deg=engine._hfov_deg
+        )
+        assert np.allclose(snap2.depth_map_m, 2.0 * expected_scale)
+    finally:
+        release.set()
+        executor, engine._depth_executor = engine._depth_executor, None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+
+def test_depth_view_renders_only_on_demand_and_caches_each_depth_update(monkeypatch) -> None:
+    # The depth tab polls faster than Depth Anything completes. Rendering is on demand (no
+    # connection, no work) and the same depth map must not be colorized and encoded twice.
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    assert engine.render_depth_snapshot_jpeg() is None
+
+    depth = np.linspace(0.5, 9.0, 240 * 320, dtype=np.float32).reshape(240, 320)
+    with engine._lock:
+        engine._environment = "outdoor"
+        engine._last_depth_map = depth
+        engine._last_raw_depth_map = depth
+        engine._depth_times.append(1000.0)
+
+    jpeg, meta = engine.render_depth_snapshot_jpeg()
+    assert jpeg.startswith(b"\xff\xd8")
+    # No model loaded: fall back to the default model range, not an arbitrary display value.
+    assert meta["max_range_m"] == 80.0
+    assert meta["environment_mode"] == "outdoor"
+    decoded = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None and decoded.shape[:2] == depth.shape
+
+    cached_jpeg, cached_meta = engine.render_depth_snapshot_jpeg()
+    assert cached_jpeg is jpeg
+    assert cached_meta["frame_id"] == meta["frame_id"]
+
+    # The range follows the loaded model's configured max_depth when it is known.
+    with engine._lock:
+        engine._depth_models = {"outdoor": (object(), 25.0)}
+        engine._depth_times.append(1001.0)
+    configured_jpeg, configured_meta = engine.render_depth_snapshot_jpeg()
+    assert configured_jpeg is not jpeg
+    assert configured_meta["max_range_m"] == 25.0
+
+    # HORUS_DEPTH_VIEW_RANGE_M pins a display window when the model range is too wide for contrast.
+    monkeypatch.setenv("HORUS_DEPTH_VIEW_RANGE_M", "12")
+    pinned = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    with pinned._lock:
+        pinned._environment = "outdoor"
+        pinned._last_depth_map = depth
+        pinned._depth_times.append(1002.0)
+    _, pinned_meta = pinned.render_depth_snapshot_jpeg()
+    assert pinned_meta["max_range_m"] == 12.0
