@@ -468,9 +468,14 @@ export function App() {
     }
   };
 
+  const running = sseState === "live" && studioStatus?.lifecycle === "running";
+
   if (isPhone) {
     return (
       <PhoneView
+        running={running}
+        onManualMove={manualMove}
+        emergency={emergency}
         token={token}
         droneState={droneState}
         liveMap={liveMap}
@@ -489,7 +494,6 @@ export function App() {
   const spdMS = getHorizontalSpeedMS(veh);
   const batPct = getBatteryPct(veh);
   const activeScene = studioStatus?.scenes.find((s) => s.name === studioStatus?.scene);
-  const running = sseState === "live" && studioStatus?.lifecycle === "running";
   const hasActiveSession =
     sseState === "live" &&
     (studioStatus?.lifecycle === "running" ||

@@ -1,4 +1,4 @@
-import { Camera, Map as MapIcon, MessageSquare, Send } from "lucide-react";
+import { Camera, Gamepad2, Map as MapIcon, MessageSquare, Send } from "lucide-react";
 import { useEffect, useState } from "react";
 import { horusApi } from "../api";
 import type { CameraFrame, DroneState, LiveMap, TimelineEvent } from "../types";
@@ -7,8 +7,13 @@ import { getAltitudeM } from "../telemetry";
 import { TacticalMap } from "./TacticalMap";
 import { Button } from "./common/Button";
 import { Textarea } from "./common/Surface";
+import { GimbalPad } from "./rc/GimbalPad";
+import { RcController, type EmergencySignal } from "./rc/RcController";
 
 interface Props {
+  running: boolean;
+  onManualMove: (action: string, params: Record<string, unknown>, opts?: { quiet?: boolean }) => Promise<boolean>;
+  emergency: EmergencySignal;
   token: string;
   droneState: DroneState | null;
   liveMap: LiveMap | null;
@@ -20,6 +25,9 @@ interface Props {
 }
 
 export function PhoneView({
+  running,
+  onManualMove,
+  emergency,
   token,
   droneState,
   liveMap,
@@ -29,7 +37,7 @@ export function PhoneView({
   onSendMission,
   onFlyTo,
 }: Props) {
-  const [tab, setTab] = useState<"feed" | "map" | "camera">("feed");
+  const [tab, setTab] = useState<"feed" | "map" | "camera" | "fly">("feed");
   const [liveCamera, setLiveCamera] = useState(false);
   const [text, setText] = useState("");
   const [aiUrl, setAiUrl] = useState("");
@@ -216,13 +224,36 @@ export function PhoneView({
             )}
           </div>
         )}
+
+        {tab === "fly" && (
+          <div className="flex flex-1 flex-col gap-3 p-3">
+            <RcController
+              running={running}
+              active={tab === "fly"}
+              keyboard={false}
+              getFrame={() => null}
+              emergency={emergency}
+              onCommand={(c) => onManualMove(c.action, c.params, { quiet: true })}
+              onTakeOff={() => void onManualMove("take_off", { altitude_m: 2.0, ttl_s: 90 })}
+              onEmergency={onEmergency}
+            />
+            <GimbalPad
+              compact
+              running={running}
+              reportedPitchDeg={droneState?.camera_pitch_deg}
+              reportedYawDeg={droneState?.camera_yaw_deg}
+              onLook={(p, y) => void onManualMove("look", { pitch_deg: p, yaw_deg: y })}
+            />
+          </div>
+        )}
       </main>
 
-      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-3 border-t border-border bg-surface pb-[env(safe-area-inset-bottom,0px)]">
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-border bg-surface pb-[env(safe-area-inset-bottom,0px)]">
         {[
           { id: "feed" as const, label: "Feed", icon: <MessageSquare size={17} /> },
           { id: "map" as const, label: "Map", icon: <MapIcon size={17} /> },
           { id: "camera" as const, label: "Camera", icon: <Camera size={17} /> },
+          { id: "fly" as const, label: "Fly", icon: <Gamepad2 size={17} /> },
         ].map((item) => (
           <button
             key={item.id}
