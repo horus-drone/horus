@@ -190,12 +190,34 @@ class MavlinkGimbal:
                 self._slew_linear = False
                 send_now = True
             else:
-                slew_dur = dur_override if dur_override is not None else max(0.02, dist / max(1e-3, speed))
-                self._start_setpoint = start
-                self._target_setpoint = (pitch, yaw)
-                self._slew_started_monotonic = time.monotonic()
-                self._slew_duration_s = slew_dur
-                self._slew_linear = dur_override is None and dist <= 3.0
+                retargeting = (
+                    dur_override is None
+                    and self._target_setpoint is not None
+                    and self._setpoint is not None
+                    and self._setpoint != self._target_setpoint
+                    and self._start_setpoint is not None
+                )
+                if retargeting:
+                    # Continuous tracking retargets every control tick. Rebase the
+                    # slew at the current interpolated setpoint and continue linearly
+                    # instead of restarting the smoothstep easing curve (whose zero
+                    # initial slope made the device micro-step and judder).
+                    now_r = time.monotonic()
+                    self._advance_slew_locked(now_r)
+                    start = self._setpoint
+                    dist_r = max(abs(pitch - start[0]), abs(yaw - start[1]))
+                    self._start_setpoint = start
+                    self._target_setpoint = (pitch, yaw)
+                    self._slew_started_monotonic = now_r
+                    self._slew_duration_s = max(0.02, dist_r / max(1e-3, speed))
+                    self._slew_linear = True
+                else:
+                    slew_dur = dur_override if dur_override is not None else max(0.02, dist / max(1e-3, speed))
+                    self._start_setpoint = start
+                    self._target_setpoint = (pitch, yaw)
+                    self._slew_started_monotonic = time.monotonic()
+                    self._slew_duration_s = slew_dur
+                    self._slew_linear = dur_override is None and dist <= 3.0
                 self._advance_slew_locked(time.monotonic())
                 send_now = True
         if send_now:

@@ -119,6 +119,43 @@ def _world_pose_from_ray(
     }
 
 
+def _servo_axis_deg(
+    cmd_deg: float,
+    vel_deg_s: float,
+    desired_deg: float,
+    dt_s: float,
+    *,
+    max_vel_deg_s: float,
+    max_acc_deg_s2: float,
+    wrap: bool = False,
+) -> tuple[float, float]:
+    """Advance one gimbal axis like a real motor servo.
+
+    Velocity is proportional to error, limited by velocity and by the braking
+    curve ``sqrt(2 * accel * |err|)`` so the axis decelerates into the target
+    without overshoot, and velocity itself is acceleration limited. A real
+    gimbal cannot teleport: large moves ramp up, cruise, and ramp down.
+    """
+    dt = max(0.005, min(0.10, float(dt_s)))
+    err = wrap_angle_deg(desired_deg - cmd_deg) if wrap else desired_deg - cmd_deg
+    if abs(err) < 0.05 and abs(vel_deg_s) < 1.0:
+        return desired_deg, 0.0
+    brake = math.sqrt(2.0 * max_acc_deg_s2 * abs(err))
+    vel_des = max(-brake, min(brake, 3.0 * err))
+    vel_des = max(-max_vel_deg_s, min(max_vel_deg_s, vel_des))
+    vel = vel_deg_s + max(-max_acc_deg_s2 * dt, min(max_acc_deg_s2 * dt, vel_des - vel_deg_s))
+    nxt = cmd_deg + vel * dt
+    if wrap:
+        nxt = wrap_angle_deg(nxt)
+        step = wrap_angle_deg(nxt - cmd_deg)
+        if (err > 0 and vel > 0 and step >= err) or (err < 0 and vel < 0 and step <= err):
+            return desired_deg, 0.0
+        return nxt, vel
+    if (err > 0 and nxt >= desired_deg) or (err < 0 and nxt <= desired_deg):
+        return desired_deg, 0.0
+    return nxt, vel
+
+
 def _normalize_agent_coords_ex(
     point: Sequence[float] | None,
     bbox: Sequence[float] | None,
@@ -291,7 +328,7 @@ class AutonomySkills:
         *,
         executor: Any | None = None,
         gimbal: Any | None = None,
-        hfov_deg: float = 101.4,
+        hfov_deg: float = 114.6,
         event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
         verify_interval_s: float | None = None,
         reanchor_cooldown_s: float | None = None,
@@ -334,6 +371,11 @@ class AutonomySkills:
     def _use_agent_coord_guide(self) -> bool:
         """Whether to attach the normalized coordinate guide text for agent grounding."""
         return str(getattr(self.grounding, "provider_name", "") or "").strip().lower() == "agent"
+
+    def set_hfov_deg(self, hfov_deg: float) -> float:
+        """Update the camera horizontal FOV used for bearings and metric projections."""
+        self._hfov_deg = max(1.0, min(179.0, float(hfov_deg)))
+        return self._hfov_deg
 
     def set_verify_interval(self, interval_s: float) -> None:
         with self._state_lock:
@@ -1296,12 +1338,13 @@ class AutonomySkills:
         est_nose_yaw: float | None = None
         est_pitch: float | None = None
         cur_hdg_f: float | None = None
-        cmd_world_yaw: float | None = None
-        vel_world_yaw = 0.0
-        cmd_g_p: float | None = None
-        cmd_g_y: float | None = None
-        vel_g_p = 0.0
-        vel_g_y = 0.0
+        prev_hdg_ts: float | None = None
+        # Final output governor state (real motor limits, last stage before
+        # the device): every upstream jump is slew/accel limited here.
+        gov_p: float | None = None
+        gov_y: float | None = None
+        gov_vp = 0.0
+        gov_vy = 0.0
         prev_gimbal_ts: float | None = None
         parallax_anchor: tuple[float, float, float, float] | None = None
 
@@ -1418,10 +1461,10 @@ class AutonomySkills:
                     est_world_yaw = None
                     est_nose_yaw = None
                     est_pitch = None
-                    cmd_g_p = None
-                    cmd_g_y = None
-                    vel_g_p = 0.0
-                    vel_g_y = 0.0
+                    gov_p = None
+                    gov_y = None
+                    gov_vp = 0.0
+                    gov_vy = 0.0
                     prev_gimbal_ts = None
                     parallax_anchor = None
                     stall_start_pose = None
@@ -1626,11 +1669,15 @@ class AutonomySkills:
             if cur_hdg is not None:
                 if cur_hdg_f is None:
                     cur_hdg_f = cur_hdg
+                    prev_hdg_ts = now
                 else:
-                    hdg_step = wrap_angle_deg(cur_hdg - cur_hdg_f)
-                    if abs(hdg_step) > 0.5:
-                        alpha_h = 0.65 if abs(hdg_step) > 2.0 else 0.30
-                        cur_hdg_f = wrap_angle_deg(cur_hdg_f + alpha_h * hdg_step)
+                    # Time-based smoothing with no deadband: a deadband made the
+                    # heading estimate stick-slip during slow turns.
+                    dt_h = now - prev_hdg_ts if prev_hdg_ts is not None else 0.05
+                    dt_h = max(0.005, min(0.30, dt_h))
+                    prev_hdg_ts = now
+                    alpha_h = 1.0 - math.exp(-dt_h / 0.25)
+                    cur_hdg_f = wrap_angle_deg(cur_hdg_f + alpha_h * wrap_angle_deg(cur_hdg - cur_hdg_f))
             cur_g = self._current_gimbal_angles()
 
             on_new_frame = snap.frame_id != last_vision_frame_id
@@ -1699,84 +1746,59 @@ class AutonomySkills:
 
             if cur_g is not None:
                 p_min, p_max, y_lim = self._gimbal_limits()
-                desired_g_yaw = max(-y_lim, min(y_lim, gimbal_bearing_deg))
                 desired_g_pitch = max(
                     p_min,
                     min(p_max, float(est_pitch) if est_pitch is not None else cur_g[0]),
                 )
-                if cmd_g_p is None or cmd_g_y is None:
-                    cmd_g_p, cmd_g_y = float(cur_g[0]), float(cur_g[1])
+                desired_g_yaw = max(-y_lim, min(y_lim, float(gimbal_bearing_deg)))
+                if gov_p is None or gov_y is None:
+                    gov_p, gov_y = float(cur_g[0]), float(cur_g[1])
+                    gov_vp = 0.0
+                    gov_vy = 0.0
                 dt_g = (now - prev_gimbal_ts) if (prev_gimbal_ts is not None and (now - prev_gimbal_ts) > 1e-3) else 0.05
-                dt_g = min(0.20, dt_g)
+                dt_g = max(0.005, min(0.10, dt_g))
                 prev_gimbal_ts = now
 
-                ep = desired_g_pitch - cmd_g_p
-                max_slew = 28.0
-                max_acc = 85.0
-                kp_g = 2.6
+                # Output governor: the gimbal itself only ever receives
+                # motor-realistic motion. Whatever the estimator, heading
+                # feedforward, or body motion asks for, the sent setpoint
+                # ramps at the configured slew rate with limited acceleration
+                # and a braking curve into the target. No instant jumps.
+                gimbal_settings = getattr(self.gimbal, "settings", None)
+                try:
+                    servo_max_vel = float(getattr(gimbal_settings, "default_slew_rate_deg_s", 45.0))
+                except (TypeError, ValueError):
+                    servo_max_vel = 45.0
+                servo_max_vel = max(20.0, min(45.0, servo_max_vel))
+                servo_max_acc = 90.0
 
-                # Pitch: critically damped toward desired_g_pitch (fast slew on >12 deg acquisition).
-                large_acquire = abs(ep) > 12.0
-                if abs(ep) > 12.0:
-                    vel_g_p = 0.0
-                    cmd_g_p = desired_g_pitch
-                elif abs(ep) <= 0.6:
-                    vel_g_p = 0.0
-                else:
-                    vp_des = max(-max_slew, min(max_slew, kp_g * ep))
-                    vel_g_p += max(-max_acc * dt_g, min(max_acc * dt_g, vp_des - vel_g_p))
-                    next_p = cmd_g_p + vel_g_p * dt_g
-                    if (ep > 0 and next_p > desired_g_pitch) or (ep < 0 and next_p < desired_g_pitch):
-                        next_p = desired_g_pitch
-                        vel_g_p = 0.0
-                    cmd_g_p = max(p_min, min(p_max, next_p))
+                gov_p, gov_vp = _servo_axis_deg(
+                    gov_p,
+                    gov_vp,
+                    desired_g_pitch,
+                    dt_g,
+                    max_vel_deg_s=servo_max_vel,
+                    max_acc_deg_s2=servo_max_acc,
+                )
+                gov_p = max(p_min, min(p_max, gov_p))
 
-                # Yaw: separate smooth world-frame ray tracking (critically damped) from
-                # instant body-yaw stabilization feed-forward so the gimbal neither shakes
-                # on quantized frames nor lags behind real drone turns.
-                if est_world_yaw is not None and hdg_for_gimbal is not None:
-                    if cmd_world_yaw is None:
-                        cmd_world_yaw = est_world_yaw
-                    e_wy = wrap_angle_deg(est_world_yaw - cmd_world_yaw)
-                    if abs(e_wy) > 12.0 or abs(desired_g_yaw - cmd_g_y) > 12.0:
-                        large_acquire = True
-                        vel_world_yaw = 0.0
-                        cmd_world_yaw = est_world_yaw
-                    elif abs(e_wy) <= 0.6:
-                        vel_world_yaw = 0.0
-                    else:
-                        vw_des = max(-max_slew, min(max_slew, kp_g * e_wy))
-                        vel_world_yaw += max(-max_acc * dt_g, min(max_acc * dt_g, vw_des - vel_world_yaw))
-                        step_wy = vel_world_yaw * dt_g
-                        if abs(step_wy) >= abs(e_wy):
-                            cmd_world_yaw = est_world_yaw
-                            vel_world_yaw = 0.0
-                        else:
-                            cmd_world_yaw = wrap_angle_deg(cmd_world_yaw + step_wy)
-                    cmd_g_y = max(-y_lim, min(y_lim, wrap_angle_deg(cmd_world_yaw - float(hdg_for_gimbal))))
-                else:
-                    ey = desired_g_yaw - cmd_g_y
-                    if abs(ey) > 12.0:
-                        large_acquire = True
-                        vel_g_y = 0.0
-                        cmd_g_y = desired_g_yaw
-                    elif abs(ey) <= 0.6:
-                        vel_g_y = 0.0
-                    else:
-                        vy_des = max(-max_slew, min(max_slew, kp_g * ey))
-                        vel_g_y += max(-max_acc * dt_g, min(max_acc * dt_g, vy_des - vel_g_y))
-                        next_y = cmd_g_y + vel_g_y * dt_g
-                        if (ey > 0 and next_y > desired_g_yaw) or (ey < 0 and next_y < desired_g_yaw):
-                            next_y = desired_g_yaw
-                            vel_g_y = 0.0
-                        cmd_g_y = max(-y_lim, min(y_lim, next_y))
+                gov_y, gov_vy = _servo_axis_deg(
+                    gov_y,
+                    gov_vy,
+                    desired_g_yaw,
+                    dt_g,
+                    max_vel_deg_s=servo_max_vel,
+                    max_acc_deg_s2=servo_max_acc,
+                    wrap=True,
+                )
+                gov_y = max(-y_lim, min(y_lim, gov_y))
 
                 self._point_gimbal_smooth(
-                    cmd_g_p,
-                    cmd_g_y,
-                    speed_deg_s=65.0,
-                    immediate=not large_acquire,
-                    min_delta_deg=0.5 if large_acquire else 0.15,
+                    gov_p,
+                    gov_y,
+                    speed_deg_s=servo_max_vel,
+                    immediate=False,
+                    min_delta_deg=0.1,
                 )
 
             dt = (now - prev_bearing_ts) if (prev_bearing_ts is not None and (now - prev_bearing_ts) > 1e-3) else 0.05

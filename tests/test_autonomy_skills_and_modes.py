@@ -8,6 +8,7 @@ import time
 
 import httpx
 import numpy as np
+import pytest
 
 from horus.commander.server import create_app
 from horus.config import HorusConfig
@@ -384,7 +385,7 @@ def test_robotics_dual_loop_gimbal_lock_and_coupled_body_yaw(tmp_path: Path) -> 
 
         t = threading.Thread(target=_bg, daemon=True)
         t.start()
-        time.sleep(0.25)
+        time.sleep(0.9)
         skills.stop_and_hover()
         t.join(timeout=2.0)
 
@@ -654,7 +655,7 @@ def test_approach_gimbal_uses_full_travel_not_a_45_degree_clamp(tmp_path: Path) 
 
         t = threading.Thread(target=_bg, daemon=True)
         t.start()
-        time.sleep(0.2)
+        time.sleep(1.6)
         skills.stop_and_hover()
         t.join(timeout=2.0)
 
@@ -762,22 +763,25 @@ def test_world_frame_gimbal_stabilizes_under_stale_frames_and_body_yaw() -> None
 
         th = threading.Thread(target=_bg, daemon=True)
         th.start()
-        time.sleep(0.12)
-        first_yaw = gimbal.points[0][1]
-        # Body yaws +15 deg toward the target and gimbal has already moved +10 deg, while frame_id is still stale!
-        flight._telemetry.heading_deg = 15.0  # type: ignore[attr-defined]
-        gimbal.report(-15.0, 0.0, 10.0)
-        time.sleep(0.18)
+        time.sleep(0.30)
+        # Body yaws +15 deg toward the target at a realistic 30 deg/s while
+        # frame_id is still stale: the gimbal must counter-rotate smoothly
+        # by the same amount, never double-integrating the stale pixel error.
+        for step in range(1, 11):
+            flight._telemetry.heading_deg = float(step * 15 // 10)  # type: ignore[attr-defined]
+            time.sleep(0.05)
+        time.sleep(0.60)
         skills.stop_and_hover()
         th.join(timeout=2.0)
 
-        # Gimbal must track world ray cleanly: initial ~ +20 deg, then counter-rotate down to ~ +5 deg
-        # (never jumping up to 10 + 20 = 30+ deg from double integration!)
-        max_cmd_yaw = max(y for _p, y in gimbal.points)
-        min_cmd_yaw = min(y for _p, y in gimbal.points)
-        assert 15.0 <= first_yaw <= 25.0
-        assert max_cmd_yaw <= first_yaw + 1.5
-        assert min_cmd_yaw < first_yaw - 10.0
+        yaws = [y for _p, y in gimbal.points]
+        assert len(yaws) >= 5
+        steps = [abs(yaws[i] - yaws[i - 1]) for i in range(1, len(yaws))]
+        assert max(steps) <= 3.5, f"gimbal yaw stepped instantly: {yaws}"
+        # No double integration: never jumps to stale-error + body-yaw sums.
+        assert max(yaws) <= 25.0
+        # Counter-rotation happened: final yaw settles near world 20 deg minus body 15 deg.
+        assert 2.0 < yaws[-1] < 12.0
     finally:
         ctrl.close()
 
@@ -964,6 +968,22 @@ def test_critically_damped_gimbal_eliminates_shake_under_quantized_heading_and_j
     finally:
         stop.set()
         ctrl.close()
+
+
+def test_servo_axis_ramps_without_instant_jumps_or_overshoot() -> None:
+    from horus.autonomy.skills import _servo_axis_deg
+
+    cmd = 0.0
+    vel = 0.0
+    positions: list[float] = []
+    for _ in range(400):
+        cmd, vel = _servo_axis_deg(cmd, vel, 30.0, 0.05, max_vel_deg_s=45.0, max_acc_deg_s2=120.0)
+        positions.append(cmd)
+    steps = [abs(b - a) for a, b in zip(positions, positions[1:])]
+    assert max(steps) <= 45.0 * 0.05 + 1e-9
+    assert max(positions) <= 30.001
+    assert all(b >= a - 1e-9 for a, b in zip(positions, positions[1:]))
+    assert positions[-1] == pytest.approx(30.0, abs=0.05)
 
 
 def test_high_altitude_approach_uses_horizontal_distance_without_overflying() -> None:

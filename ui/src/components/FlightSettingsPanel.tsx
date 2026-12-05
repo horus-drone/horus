@@ -28,6 +28,7 @@ interface FlightDraft {
   landingStallS: number;
   gimbalPitch: number;
   maxFps: number;
+  cameraHfovDeg: number;
   detectorMaxFps: number;
   openVocabHz: number;
   renderWidthPx: number;
@@ -53,6 +54,7 @@ function draftFromSettings(s?: Partial<StudioSettingsData>): FlightDraft {
     landingStallS: s?.precision_landing_stall_s ?? 12,
     gimbalPitch: s?.default_gimbal_pitch_deg ?? -15,
     maxFps: s?.camera_max_fps ?? 30,
+    cameraHfovDeg: s?.camera_hfov_deg ?? 114.6,
     detectorMaxFps: s?.detector_max_fps ?? 5,
     openVocabHz: s?.open_vocab_hz ?? 0.5,
     renderWidthPx: s?.perception_render_width_px ?? 640,
@@ -169,6 +171,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
         precision_landing_stall_s: draft.landingStallS,
         default_gimbal_pitch_deg: draft.gimbalPitch,
         camera_max_fps: draft.maxFps,
+        camera_hfov_deg: draft.cameraHfovDeg,
         detector_max_fps: draft.detectorMaxFps,
         open_vocab_hz: draft.openVocabHz,
         perception_render_width_px: draft.renderWidthPx,
@@ -386,6 +389,16 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               max={15}
               step={5}
               onChange={(v) => patch("gimbalPitch", v)}
+            />
+            <RangeRow
+              label="Camera HFOV"
+              hint="Horizontal field of view of the live camera. Used to scale Depth Anything depth to metres and to place targets in the world. Built-in simulator scenes use their own camera value."
+              value={draft.cameraHfovDeg}
+              valueLabel={`${draft.cameraHfovDeg.toFixed(1)}°`}
+              min={30}
+              max={170}
+              step={0.1}
+              onChange={(v) => patch("cameraHfovDeg", v)}
             />
             <RangeRow
               label="Camera Stream Max FPS"

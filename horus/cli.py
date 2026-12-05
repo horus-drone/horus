@@ -382,6 +382,13 @@ def _configured_sam2_size() -> str:
         return "sam2.1-hiera-small"
 
 
+def _ensure_torch_runtime() -> dict:
+    """Install a CUDA torch wheel when an NVIDIA GPU is present but torch is CPU-only."""
+    from horus.accelerator import ensure_cuda_torch
+
+    return ensure_cuda_torch(progress_cb=lambda message: print(f"  {message}", flush=True))
+
+
 def _maybe_auto_setup_for_studio(args: argparse.Namespace) -> None:
     """Automatically fetch missing SITL/ONNX assets and Autonomous Vision models on startup."""
     if getattr(args, "no_auto_setup", False):
@@ -428,6 +435,13 @@ def _run_setup(args: argparse.Namespace) -> int:
     )
     sam2_size = getattr(args, "sam2_size", None) or "sam2.1-hiera-small"
     if args.check:
+        from horus.accelerator import accelerator_info, cuda_mismatch_warning, describe_accelerator
+
+        accel = accelerator_info()
+        mismatch = cuda_mismatch_warning(accel)
+        print(f"[{'WARN' if mismatch else 'OK'}] PyTorch: {describe_accelerator(accel)}")
+        if mismatch:
+            print(f"[WARN] {mismatch}")
         statuses = check_assets()
         vision_statuses = check_autonomy_model_files(sam2_size=sam2_size)
         ok = assets_ready(statuses) and all(bool(v.get("available")) for v in vision_statuses.values())
@@ -440,6 +454,11 @@ def _run_setup(args: argparse.Namespace) -> int:
                 table.add_column("Asset", style="horus.key")
                 table.add_column("Status")
                 table.add_column("Detail")
+                table.add_row(
+                    "torch",
+                    "[horus.warn][WARN][/]" if mismatch else "[horus.ok][OK][/]",
+                    describe_accelerator(accel),
+                )
                 for name, st in statuses.items():
                     if st.available:
                         badge = "[horus.ok][OK][/]"
@@ -461,6 +480,16 @@ def _run_setup(args: argparse.Namespace) -> int:
             mark = "OK" if entry.get("available") else "MISSING"
             print(f"[{mark}] {name}: {entry.get('detail')}")
         return 0 if ok else 1
+
+    if not getattr(args, "skip_torch_install", False):
+        try:
+            torch_result = _ensure_torch_runtime()
+            if torch_result.get("action") == "installed":
+                print(f"[torch] {torch_result.get('detail')}", flush=True)
+            elif not torch_result.get("ok"):
+                print(f"[warning] {torch_result.get('detail')}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[warning] PyTorch CUDA check failed: {exc}", file=sys.stderr)
 
     try:
         statuses = _download_assets_with_progress()
@@ -816,6 +845,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Download and verify SITL, ONNX, SAM 2.1, Depth Anything V2, and optional Local VLM models",
     )
     p_setup.add_argument("--check", action="store_true", help="Check asset and model presence without downloading")
+    p_setup.add_argument(
+        "--skip-torch-install",
+        action="store_true",
+        help="Do not replace a CPU-only PyTorch wheel with a CUDA-enabled one (env: HORUS_SKIP_TORCH_INSTALL=1)",
+    )
     p_setup.add_argument("--with-grounder", action="store_true", help="Also print/check optional Grounder info")
     p_setup.add_argument(
         "--skip-vision-models",

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
+import pytest
 
 from horus.autonomy.dam4sam_tracker import (
     Dam4SamMemoryManager,
@@ -830,3 +831,60 @@ def test_depth_view_renders_only_on_demand_and_caches_each_depth_update(monkeypa
         pinned._depth_times.append(1002.0)
     _, pinned_meta = pinned.render_depth_snapshot_jpeg()
     assert pinned_meta["max_range_m"] == 12.0
+
+
+def test_live_camera_frame_is_published_before_sam_processes() -> None:
+    # The live view must advance at the camera rate even when DAM4SAM is still busy,
+    # while latest_snapshot() stays the last SAM processed frame for agent reads.
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    engine._models_loaded = True
+    frame = _synthetic_scene(160, 120)
+
+    engine.push_frame(1, time.monotonic(), frame)
+    live = engine.latest_live_frame()
+    assert live is not None and live.frame_id == 1
+    assert engine.latest_snapshot() is None
+
+    engine.push_frame(2, time.monotonic(), frame)
+    assert engine.latest_live_frame().frame_id == 2
+
+    engine.process_frame_sync(1, time.monotonic(), frame)
+    assert engine.latest_snapshot().frame_id == 1
+    assert engine.latest_live_frame().frame_id == 2
+
+
+def test_live_bbox_follows_gimbal_motion_between_sam_updates() -> None:
+    # SAM updates slowly; the live overlay must still move the box when the gimbal pans.
+    attitude = [0.0, 0.0, 0.0]
+    engine = VisionEngine(
+        load_depth=False,
+        tracker_factory=lambda: None,
+        attitude_provider=lambda: (attitude[0], attitude[1], attitude[2]),
+    )
+    engine._models_loaded = True
+    engine._hfov_deg = 90.0
+    engine._locked_target = TrackedTarget(
+        track_id=1,
+        description="box",
+        bbox_norm=(0.4, 0.4, 0.6, 0.6),
+        bbox_xyxy=(128.0, 96.0, 192.0, 144.0),
+        center_norm=(0.5, 0.5),
+        area_frac=0.04,
+    )
+    engine._ema_bbox = (128.0, 96.0, 192.0, 144.0)
+    engine._last_visible_world_yaw = 0.0
+    engine._last_visible_world_pitch = 0.0
+    frame = _synthetic_scene(160, 120)
+
+    engine.push_frame(1, time.monotonic(), frame)
+    live = engine.latest_live_frame()
+    assert live is not None and live.bbox_xyxy is not None
+    assert live.bbox_xyxy == pytest.approx((128.0, 96.0, 192.0, 144.0), abs=2.0)
+
+    attitude[2] = 20.0  # gimbal pans right, so the target moves left in the image
+    engine.push_frame(2, time.monotonic(), frame)
+    live = engine.latest_live_frame()
+    assert live is not None and live.bbox_xyxy is not None
+    center_x = 0.5 * (live.bbox_xyxy[0] + live.bbox_xyxy[2])
+    # Smoothed display motion: moves left partway this frame, never teleports.
+    assert 120.0 < center_x < 160.0

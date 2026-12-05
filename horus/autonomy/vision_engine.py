@@ -140,6 +140,21 @@ class VisionSnapshot:
         return (self.locked_target,) if self.locked_target is not None else ()
 
 
+@dataclass(slots=True)
+class LiveFrame:
+    """Newest raw camera frame for the 30 fps display path (display only).
+
+    Published on every ``push_frame`` before SAM processes anything. The
+    gimbal follower never reads this: aim comes only from SAM snapshots.
+    """
+
+    frame_id: int
+    timestamp: float
+    bgr_frame: np.ndarray
+    locked_target: TrackedTarget | None = None
+    bbox_xyxy: tuple[float, float, float, float] | None = None
+
+
 def wrap_angle_deg(deg: float) -> float:
     """Wrap angle in degrees to `(-180.0, 180.0]`."""
     wrapped = (float(deg) + 180.0) % 360.0 - 180.0
@@ -1237,6 +1252,8 @@ class VisionEngine:
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._latest_snapshot: VisionSnapshot | None = None
+        self._latest_live_frame: LiveFrame | None = None
+        self._live_times: deque[float] = deque(maxlen=30)
         self._last_raw_depth_map: np.ndarray | None = None
         self._last_depth_map: np.ndarray | None = None
         self._recent_frames: deque[tuple[int, float, np.ndarray, np.ndarray | None]] = deque(maxlen=12)
@@ -1408,6 +1425,8 @@ class VisionEngine:
             self._last_depth_map = None
             self._depth_jpeg_cache = None
             self._latest_snapshot = None
+            self._latest_live_frame = None
+            self._live_times.clear()
 
         gc.collect()
         try:
@@ -1601,8 +1620,13 @@ class VisionEngine:
         h: int,
         capture_attitude: tuple[float | None, float | None, float | None] | None,
         capture_pose: tuple[float, float, float] | None,
-    ) -> tuple[tuple[float, float], float, str] | None:
-        """Project last-seen world/gimbal target direction into the current camera frame."""
+        only_offscreen: bool = True,
+    ) -> tuple[tuple[float, float], float, str | None] | None:
+        """Project last-seen world/gimbal target direction into the current camera frame.
+
+        ``only_offscreen`` keeps the out-of-view pointer contract; the live
+        HUD passes False to move the box between SAM updates (display only).
+        """
         att = capture_attitude or (None, None, None)
         cur_hdg, cur_gp, cur_gy = att
 
@@ -1668,7 +1692,7 @@ class VisionEngine:
                 max(-1.0, min(2.0, 0.5 + dy_norm)),
             )
             off_dir = _classify_offscreen_direction(cand[0] - 0.5, cand[1] - 0.5)
-            if off_dir is not None:
+            if off_dir is not None or not only_offscreen:
                 return (cand, rel_yaw_deg, off_dir)
             return None
 
@@ -1684,7 +1708,7 @@ class VisionEngine:
             dx = cand[0] - 0.5
             dy = cand[1] - 0.5
             off_dir = _classify_offscreen_direction(dx, dy)
-            if off_dir is not None:
+            if off_dir is not None or not only_offscreen:
                 bearing, _ = pixel_offset_to_angles_deg(dx, dy, self._hfov_deg, w, h)
                 return (cand, bearing, off_dir)
         return None
@@ -2051,12 +2075,105 @@ class VisionEngine:
             return self._latest_snapshot
 
     def push_frame(self, frame_id: int, capture_monotonic: float, bgr_frame: np.ndarray) -> None:
-        """Zero-lag frame reader: retain only the newest frame + capture attitude and wake vision thread."""
+        """Zero-lag frame reader: publish the live view, then wake the vision thread.
+
+        The camera source reuses its image buffer, so one copy feeds both the
+        live display and the SAM worker. The live view is published before
+        SAM runs, keeping the video stream at source rate while a target is
+        locked. Display only: gimbal aim still comes from SAM snapshots.
+        """
         cap_att = self._sample_capture_attitude()
         cap_pose = self._sample_capture_pose()
+        frame = bgr_frame.copy()
+        self._publish_live_frame(int(frame_id), frame, cap_att, cap_pose)
         with self._frame_lock:
-            self._pending_frame = (int(frame_id), float(capture_monotonic), bgr_frame, cap_att, cap_pose)
+            self._pending_frame = (int(frame_id), float(capture_monotonic), frame, cap_att, cap_pose)
         self._frame_event.set()
+
+    def _publish_live_frame(
+        self,
+        frame_id: int,
+        bgr_frame: np.ndarray,
+        capture_attitude: tuple[float | None, float | None, float | None] | None,
+        capture_pose: tuple[float, float, float] | None,
+    ) -> None:
+        """Publish one raw frame with the target box moved to the current camera attitude."""
+        now = time.monotonic()
+        h, w = bgr_frame.shape[:2]
+        with self._lock:
+            target = self._locked_target
+            bbox: tuple[float, float, float, float] | None = None
+            if target is not None and target.visible:
+                base = self._ema_bbox or target.bbox_xyxy
+                projected = self._project_world_target_to_screen(
+                    w=w,
+                    h=h,
+                    capture_attitude=capture_attitude,
+                    capture_pose=capture_pose,
+                    only_offscreen=False,
+                )
+                if projected is not None and base is not None:
+                    px = float(projected[0][0]) * float(w)
+                    py = float(projected[0][1]) * float(h)
+                    bcx = 0.5 * (float(base[0]) + float(base[2]))
+                    bcy = 0.5 * (float(base[1]) + float(base[3]))
+                    dx = px - bcx
+                    dy = py - bcy
+                    bbox = (
+                        float(base[0]) + dx,
+                        float(base[1]) + dy,
+                        float(base[2]) + dx,
+                        float(base[3]) + dy,
+                    )
+                else:
+                    bbox = base
+                # Smooth display-only box motion: SAM/projection jumps must not
+                # teleport the overlay between video frames either.
+                prev_live = self._latest_live_frame
+                if bbox is not None and prev_live is not None and prev_live.bbox_xyxy is not None:
+                    prev_box = prev_live.bbox_xyxy
+                    blended = tuple(
+                        float(prev_box[i]) + 0.4 * (float(bbox[i]) - float(prev_box[i]))
+                        for i in range(4)
+                    )
+                    pcx = 0.5 * (blended[0] + blended[2])
+                    pcy = 0.5 * (blended[1] + blended[3])
+                    ocx = 0.5 * (float(prev_box[0]) + float(prev_box[2]))
+                    ocy = 0.5 * (float(prev_box[1]) + float(prev_box[3]))
+                    move_x = max(-24.0, min(24.0, pcx - ocx))
+                    move_y = max(-24.0, min(24.0, pcy - ocy))
+                    shift_x = (ocx + move_x) - pcx
+                    shift_y = (ocy + move_y) - pcy
+                    bbox = (
+                        float(blended[0]) + shift_x,
+                        float(blended[1]) + shift_y,
+                        float(blended[2]) + shift_x,
+                        float(blended[3]) + shift_y,
+                    )
+            self._latest_live_frame = LiveFrame(
+                frame_id=frame_id,
+                timestamp=now,
+                bgr_frame=bgr_frame,
+                locked_target=target,
+                bbox_xyxy=bbox,
+            )
+            self._live_times.append(now)
+
+    def latest_live_frame(self) -> LiveFrame | None:
+        with self._lock:
+            return self._latest_live_frame
+
+    def set_hfov_deg(self, hfov_deg: float) -> float:
+        """Update the horizontal FOV used for bearings, depth scale, and projections."""
+        value = max(1.0, min(179.0, float(hfov_deg)))
+        with self._lock:
+            self._hfov_deg = value
+        return value
+
+    def _live_vision_fps(self) -> float:
+        with self._lock:
+            times = list(self._live_times)
+        return _calc_fps(times)
 
     def _vision_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -2287,18 +2404,32 @@ class VisionEngine:
         spotter_label: str = "",
         quality: int = 85,
         coord_grid: bool = False,
+        live_frame: LiveFrame | None = None,
     ) -> bytes | None:
+        """Render the live camera frame with the latest target overlay.
+
+        Display path only: uses the newest raw frame published by
+        ``push_frame`` so video stays at source rate while SAM tracks in
+        the background. Agent snapshot reads still use ``latest_snapshot``.
+        """
         with self._lock:
+            live = live_frame if live_frame is not None else self._latest_live_frame
             snap = self._latest_snapshot
-            if snap is None:
+            if live is not None:
+                frame = live.bgr_frame
+                target = live.locked_target
+                ema = live.bbox_xyxy
+            elif snap is not None:
+                frame = snap.bgr_frame
+                target = snap.locked_target
+                ema = self._ema_bbox
+            else:
                 return None
             eff_phase = phase if phase is not None else self._hud_phase
             eff_note = note if note is not None else self._hud_note
-            ema = self._ema_bbox
             anim = self._lock_anim_frame
-            target = snap.locked_target
         return render_hud_jpeg(
-            snap.bgr_frame,
+            frame,
             target,
             phase=eff_phase,
             note=eff_note,
@@ -2387,12 +2518,14 @@ class VisionEngine:
             vram = cuda_vram_mb()
             t = self._locked_target
             return {
-                "vision_fps": round(snap.vision_fps, 1) if snap else 0.0,
+                "vision_fps": round(self._live_vision_fps(), 1),
+                "tracker_fps": round(snap.vision_fps, 1) if snap else 0.0,
                 "depth_fps": round(snap.depth_fps, 1) if snap else 0.0,
                 "perception_latency_ms": round(snap.perception_latency_ms, 1) if snap else 0.0,
                 "vram_mb": vram["allocated_mb"],
                 "vram_peak_mb": vram["peak_mb"],
                 "depth_residency_mode": self._depth_residency_mode,
+                "camera_hfov_deg": round(self._hfov_deg, 2),
                 "environment_mode": self._environment,
                 "tracker": f"DAM4SAM ({self._sam2_size})",
                 "sam2_size": self._sam2_size,

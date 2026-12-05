@@ -109,7 +109,8 @@ class WorldSensors:
         if self._gimbal is not None:
             target = self._gimbal.target()
             if target is not None:
-                self.world.step_gimbal_toward(target[0], target[1], dt_s)
+                self.world.set_gimbal_target(target[0], target[1])
+                self.world.advance_gimbal(dt_s)
             pitch_deg, yaw_deg = self.world.gimbal_angles()
             try:
                 self._gimbal.publish(pitch_deg, 0.0, yaw_deg)

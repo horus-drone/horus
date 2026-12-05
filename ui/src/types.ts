@@ -132,6 +132,7 @@ export interface AutonomyStatus {
   ready?: boolean;
   error?: string | null;
   vision_fps?: number;
+  tracker_fps?: number;
   depth_fps?: number;
   loop_hz?: number;
   vram_mb?: number;
@@ -380,6 +381,7 @@ export interface StudioSettingsData {
   link_loss_rth_delay_s: number;
   default_gimbal_pitch_deg: number;
   camera_max_fps: number;
+  camera_hfov_deg?: number;
   detector_max_fps?: number;
   open_vocab_hz: number;
   perception_render_width_px?: number;

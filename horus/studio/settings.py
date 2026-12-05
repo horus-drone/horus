@@ -120,6 +120,7 @@ class StudioSettings:
     link_loss_rth_delay_s: float = 30.0
     default_gimbal_pitch_deg: float = -15.0
     camera_max_fps: float = 30.0
+    camera_hfov_deg: float = 114.6
     detector_max_fps: float = 5.0
     open_vocab_hz: float = 0.5
     perception_render_width_px: int = 640
@@ -226,6 +227,7 @@ class StudioSettings:
             link_loss_rth_delay_s=_num("link_loss_rth_delay_s", 30.0, 3.0, 300.0),
             default_gimbal_pitch_deg=_num("default_gimbal_pitch_deg", -15.0, -90.0, 45.0),
             camera_max_fps=_num("camera_max_fps", 30.0, 1.0, 30.0),
+            camera_hfov_deg=_num("camera_hfov_deg", 114.6, 1.0, 179.0),
             detector_max_fps=_num("detector_max_fps", 5.0, 1.0, 15.0),
             open_vocab_hz=_num("open_vocab_hz", 0.5, 0.1, 5.0),
             perception_render_width_px=_int("perception_render_width_px", 640, 160, 640),

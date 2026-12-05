@@ -18,7 +18,7 @@ from horus.bootstrap import (
     resolve_sitl_binary,
 )
 from horus.studio.settings import StudioSettings
-from horus.world.scenes import SCENE_NAMES, SCENE_SPECS
+from horus.world.scenes import DRONE_CAMERA_HFOV_DEG, SCENE_NAMES, SCENE_SPECS
 from horus.world.sitl import compose_sitl_parms, resolve_default_parm
 from horus.worlds.base import (
     WorldAdapter,
@@ -63,7 +63,7 @@ def builtin_sim_config(
             "arrival_tolerance_m": st.arrival_tolerance_m,
             "command_ttl_s": st.command_ttl_s,
             "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
-            "camera_horizontal_fov_deg": 101.4,
+            "camera_horizontal_fov_deg": DRONE_CAMERA_HFOV_DEG,
             "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
             "telemetry_max_age_s": st.telemetry_max_age_s,
             "precision_landing_stall_s": st.precision_landing_stall_s,

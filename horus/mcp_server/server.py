@@ -208,6 +208,29 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
 
     applied: list[str] = []
 
+    if "camera_hfov_deg" in payload and payload["camera_hfov_deg"] is not None and mgr is not None:
+        try:
+            hfov = float(payload["camera_hfov_deg"])
+        except (TypeError, ValueError):
+            hfov = None
+        if hfov is not None:
+            mgr.set_camera_hfov_deg(hfov)
+            # Keep the executor camera model in step: it shares the same HFOV for
+            # bearing math, so a live Camera HFOV change must not leave it stale.
+            try:
+                new_executor = replace(
+                    ctx.config.executor, camera_horizontal_fov_deg=float(hfov)
+                )
+                ctx.config = replace(ctx.config, executor=new_executor)
+                if ctx.executor is not None:
+                    if hasattr(ctx.executor, "update_settings"):
+                        ctx.executor.update_settings(new_executor)
+                    else:
+                        ctx.executor.settings = new_executor
+            except Exception:
+                pass
+            applied.append("camera_hfov_deg")
+
     autonomy_patch = payload.get("autonomy") if "autonomy" in payload else payload.get("robotics")
     if isinstance(autonomy_patch, Mapping) and mgr is not None:
         if "environment_mode" in autonomy_patch and autonomy_patch["environment_mode"]:

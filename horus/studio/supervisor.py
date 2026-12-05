@@ -31,7 +31,7 @@ from horus.studio.settings import (
     list_ai_provider_models,
     test_ai_connection,
 )
-from horus.world.scenes import SCENE_SPECS
+from horus.world.scenes import DRONE_CAMERA_HFOV_DEG, SCENE_SPECS
 from horus.worlds import (
     WorldAdapter,
     WorldAdapterRegistry,
@@ -673,6 +673,7 @@ class StudioSupervisor:
             "link_loss_rth_delay_s": payload.get("link_loss_rth_delay_s", current.link_loss_rth_delay_s),
             "default_gimbal_pitch_deg": payload.get("default_gimbal_pitch_deg", current.default_gimbal_pitch_deg),
             "camera_max_fps": payload.get("camera_max_fps", current.camera_max_fps),
+            "camera_hfov_deg": payload.get("camera_hfov_deg", current.camera_hfov_deg),
             "detector_max_fps": payload.get("detector_max_fps", current.detector_max_fps),
             "open_vocab_hz": payload.get("open_vocab_hz", current.open_vocab_hz),
             "perception_render_width_px": payload.get(
@@ -803,6 +804,13 @@ class StudioSupervisor:
                 "ring_buffer_s": st.perception_ring_buffer_s,
                 "yolo_enabled": st.perception_yolo_enabled,
             },
+            **(
+                {"camera_hfov_deg": DRONE_CAMERA_HFOV_DEG}
+                if self._state.mode == "builtin_sim"
+                else {"camera_hfov_deg": st.camera_hfov_deg}
+                if self._state.mode == "real_drone"
+                else {}
+            ),
             "autonomy": {
                 "control_system": st.control_system,
                 "environment_mode": st.environment_mode,

@@ -92,6 +92,10 @@ export function AutonomyFlightBar({ token, autonomy, onUpdated }: Props) {
           <strong className="text-primary">{(autonomy.vision_fps ?? 0).toFixed(1)}fps</strong>
         </span>
         <span>
+          <span className="text-muted">TRK </span>
+          <strong className="text-primary">{(autonomy.tracker_fps ?? 0).toFixed(1)}fps</strong>
+        </span>
+        <span>
           <span className="text-muted">DEP </span>
           <strong className="text-primary">{(autonomy.depth_fps ?? 0).toFixed(1)}fps</strong>
         </span>

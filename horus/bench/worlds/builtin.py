@@ -14,7 +14,6 @@ import socket
 import subprocess
 import sys
 import time
-from math import atan, degrees, pi, tan
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -28,16 +27,18 @@ from horus.bootstrap import (
     resolve_sitl_binary,
 )
 from horus.studio.settings import StudioSettings
-from horus.world.scenes import SCENE_NAMES
+from horus.world.scenes import (
+    DRONE_CAMERA_FOVY_DEG as CAMERA_FOVY_DEG,
+    DRONE_CAMERA_HEIGHT as CAMERA_HEIGHT,
+    DRONE_CAMERA_HFOV_DEG as CAMERA_HFOV_DEG,
+    DRONE_CAMERA_WIDTH as CAMERA_WIDTH,
+    SCENE_NAMES,
+)
 from horus.world.sitl import SitlProcess
 from horus.worlds.base import allocate_loopback_port, allocate_udp_port, child_log_env
 from horus.worlds.builtin import builtin_sim_config
 
 BOARD_PORT = 8000
-CAMERA_WIDTH = 640
-CAMERA_HEIGHT = 480
-CAMERA_FOVY_DEG = 85.0
-CAMERA_HFOV_DEG = degrees(2 * atan(tan(CAMERA_FOVY_DEG * pi / 360.0) * CAMERA_WIDTH / CAMERA_HEIGHT))
 
 
 class _Child:
