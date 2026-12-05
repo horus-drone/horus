@@ -120,9 +120,11 @@ class StudioSettings:
     link_loss_rth_delay_s: float = 30.0
     default_gimbal_pitch_deg: float = -15.0
     camera_max_fps: float = 30.0
+    camera_hfov_deg: float = 114.6
     detector_max_fps: float = 5.0
     open_vocab_hz: float = 0.5
     perception_render_width_px: int = 640
+    depth_process_res: int = 504
     perception_point_compensation: bool = True
     perception_yolo_enabled: bool = True
     perception_reid_enabled: bool = True
@@ -137,7 +139,6 @@ class StudioSettings:
     grounder_backend: str = "auto"  # auto | cloud-vlm | grounding-dino-tiny | owlv2-base-patch16-ensemble
     # Layer 2 Flight Control Engine ("classic" | "autonomy")
     control_system: str = "classic"
-    environment_mode: str = "indoor"
     autonomy_grounding_provider: str = "agent"  # agent | moondream | gemini | local
     autonomy_sam2_size: str = "sam2.1-hiera-small"  # sam2.1-hiera-tiny | sam2.1-hiera-small | sam2.1-hiera-base-plus
     autonomy_local_mode: str = "managed"  # managed | external
@@ -186,8 +187,6 @@ class StudioSettings:
             if raw_cs in {"autonomy", "autonomous", "robotics", "gemini_robotics"}
             else "classic"
         )
-        raw_env = str(data.get("environment_mode", "indoor") or "indoor").strip().lower()
-        environment_mode = raw_env if raw_env in {"indoor", "outdoor"} else "indoor"
         raw_gp = str(_pick("autonomy_grounding_provider", "robotics_grounding_provider", "agent") or "agent").strip().lower()
         grounding_provider = raw_gp if raw_gp in {"agent", "moondream", "gemini", "local"} else "agent"
         from horus.autonomy.models import normalize_sam2_size
@@ -226,9 +225,11 @@ class StudioSettings:
             link_loss_rth_delay_s=_num("link_loss_rth_delay_s", 30.0, 3.0, 300.0),
             default_gimbal_pitch_deg=_num("default_gimbal_pitch_deg", -15.0, -90.0, 45.0),
             camera_max_fps=_num("camera_max_fps", 30.0, 1.0, 30.0),
+            camera_hfov_deg=_num("camera_hfov_deg", 114.6, 1.0, 179.0),
             detector_max_fps=_num("detector_max_fps", 5.0, 1.0, 15.0),
             open_vocab_hz=_num("open_vocab_hz", 0.5, 0.1, 5.0),
             perception_render_width_px=_int("perception_render_width_px", 640, 160, 640),
+            depth_process_res=_int("depth_process_res", 504, 112, 504),
             perception_point_compensation=bool(data.get("perception_point_compensation", True)),
             perception_yolo_enabled=bool(data.get("perception_yolo_enabled", True)),
             perception_reid_enabled=bool(data.get("perception_reid_enabled", True)),
@@ -242,7 +243,6 @@ class StudioSettings:
             grounder_url=str(data.get("grounder_url", "http://127.0.0.1:8100") or "").strip(),
             grounder_backend=grounder_backend,
             control_system=control_system,
-            environment_mode=environment_mode,
             autonomy_grounding_provider=grounding_provider,
             autonomy_sam2_size=sam2_size,
             autonomy_local_mode=local_mode,
@@ -552,7 +552,6 @@ class StudioSettingsStore:
             },
             "autonomy": {
                 "control_system": settings.control_system,
-                "environment_mode": settings.environment_mode,
                 "grounding_provider": settings.autonomy_grounding_provider,
                 "sam2_size": settings.autonomy_sam2_size,
                 "moondream_key": get_moondream_key_status(self),

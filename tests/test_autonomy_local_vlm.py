@@ -11,6 +11,7 @@ import zipfile
 import cv2
 import httpx
 import numpy as np
+import pytest
 
 from horus.commander.server import create_app
 from horus.events import EventBus
@@ -174,7 +175,7 @@ def test_setup_robotics_and_local_vlm_offline_mocked(tmp_path: Path) -> None:
     r1 = setup_autonomy_models(models_root=root, http_client=client, hf_snapshot_fn=_fake_hf_snapshot)
     assert "sam2.1-hiera-small" in r1["downloaded"]
     r2 = setup_autonomy_models(models_root=root, http_client=client, hf_snapshot_fn=_fake_hf_snapshot)
-    assert len(r2["downloaded"]) == 0 and len(r2["skipped"]) == 3
+    assert len(r2["downloaded"]) == 0 and len(r2["skipped"]) == 2
 
     lv = setup_local_vlm(
         "qwen3.5-4b",
@@ -385,7 +386,26 @@ def test_managed_llama_server_command_and_lifecycle_cleanup(tmp_path: Path, monk
     mgr2.stop()
 
 
-def test_local_models_http_endpoint_and_readiness_when_local_selected(tmp_path: Path) -> None:
+def test_local_models_http_endpoint_and_readiness_when_local_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "horus.autonomy.models.accelerator_info",
+        lambda: {
+            "device": "cpu",
+            "device_type": "cpu",
+            "dtype": "float32",
+            "torch_version": "2.8.0",
+            "torch_cuda_version": None,
+            "cuda_available": False,
+            "mps_available": False,
+            "gpu_name": None,
+            "gpu_total_mb": None,
+            "driver_version": None,
+            "driver_cuda_version": None,
+            "nvidia_gpu_detected": False,
+        },
+    )
     store = StudioSettingsStore(tmp_path)
     supervisor = StudioSupervisor(settings_store=store, runs_root=tmp_path / "runs")
     supervisor.update_settings({"autonomy_grounding_provider": "local", "autonomy_local_mode": "external"})

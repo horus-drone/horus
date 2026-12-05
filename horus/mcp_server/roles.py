@@ -39,7 +39,6 @@ FLIGHT_TOOLS = frozenset({
 FLIGHT_AUTHORITY_TOOLS = FLIGHT_TOOLS | {"cancel"}
 # Autonomous Vision Mode tools (exposed on MAIN_ROLE only when control_system == "autonomy").
 AUTONOMY_TOOLS = frozenset({
-    "set_environment_mode",
     "look_around",
     "lock_target",
     "locate_and_lock",

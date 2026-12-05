@@ -298,6 +298,9 @@ class MuJoCoQuadWorld:
         self._origin_enu = np.array(self.model.body_pos[self._quad_body_id], dtype=np.float64)
         self._gimbal_pitch_deg = -15.0
         self._gimbal_yaw_deg = 0.0
+        self._gimbal_target_pitch_deg = -15.0
+        self._gimbal_target_yaw_deg = 0.0
+        self._gimbal_last_advance_ts: float | None = None
         self._trail_enu: list[tuple[float, float, float]] = []
         self._last_trail_t = -1.0
         self.last_state = self._snapshot_state(dt=0.00125)
@@ -331,6 +334,31 @@ class MuJoCoQuadWorld:
         with self.lock:
             self._gimbal_pitch_deg = max(-90.0, min(45.0, float(pitch_deg)))
             self._gimbal_yaw_deg = max(-160.0, min(160.0, float(yaw_deg)))
+            self._gimbal_target_pitch_deg = self._gimbal_pitch_deg
+            self._gimbal_target_yaw_deg = self._gimbal_yaw_deg
+
+    def set_gimbal_target(self, pitch_deg: float, yaw_deg: float) -> None:
+        """Store the servo target without moving; advance moves toward it."""
+        with self.lock:
+            self._gimbal_target_pitch_deg = max(-90.0, min(45.0, float(pitch_deg)))
+            self._gimbal_target_yaw_deg = max(-160.0, min(160.0, float(yaw_deg)))
+
+    def _advance_gimbal_locked(self, dt_s: float, *, max_rate_deg_s: float = 120.0) -> None:
+        """Advance gimbal angles toward the stored target (caller holds ``lock``)."""
+        step = float(max_rate_deg_s) * max(0.0, float(dt_s))
+        if step <= 0.0:
+            return
+        dp = self._gimbal_target_pitch_deg - self._gimbal_pitch_deg
+        dy = self._gimbal_target_yaw_deg - self._gimbal_yaw_deg
+        self._gimbal_pitch_deg += max(-step, min(step, dp))
+        self._gimbal_yaw_deg += max(-step, min(step, dy))
+        self._gimbal_last_advance_ts = time.monotonic()
+
+    def advance_gimbal(self, dt_s: float) -> tuple[float, float]:
+        """Advance gimbal angles toward the stored target by ``dt_s`` seconds."""
+        with self.lock:
+            self._advance_gimbal_locked(float(dt_s))
+            return self._gimbal_pitch_deg, self._gimbal_yaw_deg
 
     def step_gimbal_toward(
         self,
@@ -341,14 +369,10 @@ class MuJoCoQuadWorld:
         max_rate_deg_s: float = 120.0,
     ) -> tuple[float, float]:
         """Advance gimbal angles smoothly toward target within servo slew rate."""
-        step = max(0.05, float(max_rate_deg_s) * max(1e-3, float(dt_s)))
-        target_pitch = max(-90.0, min(45.0, float(pitch_deg)))
-        target_yaw = max(-160.0, min(160.0, float(yaw_deg)))
         with self.lock:
-            dp = target_pitch - self._gimbal_pitch_deg
-            dy = target_yaw - self._gimbal_yaw_deg
-            self._gimbal_pitch_deg += max(-step, min(step, dp))
-            self._gimbal_yaw_deg += max(-step, min(step, dy))
+            self._gimbal_target_pitch_deg = max(-90.0, min(45.0, float(pitch_deg)))
+            self._gimbal_target_yaw_deg = max(-160.0, min(160.0, float(yaw_deg)))
+            self._advance_gimbal_locked(float(dt_s), max_rate_deg_s=float(max_rate_deg_s))
             return self._gimbal_pitch_deg, self._gimbal_yaw_deg
 
     def gimbal_angles(self) -> tuple[float, float]:
@@ -428,6 +452,17 @@ class MuJoCoQuadWorld:
         return self.step_throttles(throttles, dt)
 
     def _apply_camera_poses(self, view: SpectatorView = SpectatorView()) -> SpectatorPose:
+        # Advance the servo toward its target continuously (render/physics
+        # cadence) instead of only on the 20 Hz sensor tick, so consecutive
+        # camera frames never reuse stale gimbal angles and then jump.
+        now_mono = time.monotonic()
+        if self._gimbal_last_advance_ts is None:
+            self._gimbal_last_advance_ts = now_mono
+        else:
+            elapsed = min(0.25, max(0.0, now_mono - self._gimbal_last_advance_ts))
+            self._gimbal_last_advance_ts = now_mono
+            if elapsed > 0.0:
+                self._advance_gimbal_locked(elapsed)
         if self._drone_cam_id >= 0:
             mat_body = self.data.xmat[self._quad_body_id].reshape(3, 3)
             _, _, yaw_ned = _euler_ned_from_axes(mat_body[:, 0], mat_body[:, 1], mat_body[:, 2])

@@ -69,7 +69,7 @@ def _brief_state(state: Mapping[str, Any]) -> dict[str, Any]:
         brief["autonomy"] = {
             key: autonomy.get(key)
             for key in (
-                "control_system", "active", "environment_mode", "hud_phase",
+                "control_system", "active", "hud_phase",
                 "tracker_state", "locked_target",
             )
         }

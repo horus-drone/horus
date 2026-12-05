@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import inspect
 import logging
 import os
@@ -10,6 +9,8 @@ import threading
 import time
 from typing import Any, Callable, Literal
 
+from horus.accelerator import release_accelerator_memory
+from horus.autonomy.depth_models import resolve_depth_process_res
 from horus.autonomy.event_logger import AutonomyEventLogger
 from horus.autonomy.flight_controller import AutonomyFlightController
 from horus.autonomy.grounding_service import (
@@ -46,9 +47,9 @@ class ControlModeManager:
         event_bus: Any | None = None,
         settings_store: Any | None = None,
         initial_mode: str | None = None,
-        initial_environment: str | None = None,
         initial_grounding_provider: str | None = None,
         initial_sam2_size: str | None = None,
+        initial_depth_process_res: int | str | None = None,
         grounding_provider: GroundingProvider | None = None,
         vision_factory: Callable[..., VisionEngine] | None = None,
         hfov_deg: float = 114.6,
@@ -64,10 +65,6 @@ class ControlModeManager:
         self._control_system: Literal["classic", "autonomy"] = (
             "autonomy" if raw_mode in {"autonomy", "autonomous", "robotics", "gemini_robotics"} else "classic"
         )
-        raw_env = (initial_environment or os.environ.get("HORUS_ENVIRONMENT_MODE", "indoor") or "indoor").strip().lower()
-        self._environment_mode: Literal["indoor", "outdoor"] = (
-            "outdoor" if raw_env == "outdoor" else "indoor"
-        )
         raw_gp = (
             initial_grounding_provider or os.environ.get("HORUS_GROUNDING_PROVIDER", "agent") or "agent"
         ).strip().lower()
@@ -75,6 +72,7 @@ class ControlModeManager:
             raw_gp if raw_gp in {"agent", "moondream", "gemini", "local"} else "agent"
         )  # type: ignore[assignment]
         self._sam2_size: str = normalize_sam2_size(initial_sam2_size or os.environ.get("HORUS_SAM2_SIZE"))
+        self._depth_process_res: int = resolve_depth_process_res(initial_depth_process_res)
         self._local_mode = (
             os.environ.get("HORUS_AUTONOMY_LOCAL_MODE")
             or os.environ.get("HORUS_ROBOTICS_LOCAL_MODE")
@@ -131,11 +129,6 @@ class ControlModeManager:
     def control_system(self) -> Literal["classic", "autonomy"]:
         with self._lock:
             return self._control_system
-
-    @property
-    def environment_mode(self) -> Literal["indoor", "outdoor"]:
-        with self._lock:
-            return self._environment_mode
 
     @property
     def grounding_provider_name(self) -> Literal["agent", "moondream", "gemini", "local"]:
@@ -347,6 +340,15 @@ class ControlModeManager:
                 self._vision.set_sam2_size(target)
             return target
 
+    def set_depth_process_res(self, depth_process_res: int | str | None) -> int:
+        target = resolve_depth_process_res(depth_process_res)
+        with self._lock:
+            self._depth_process_res = target
+            vision = self._vision
+        if vision is not None and hasattr(vision, "set_depth_process_res"):
+            vision.set_depth_process_res(target)
+        return target
+
     def configure_local_vlm(
         self,
         *,
@@ -450,14 +452,7 @@ class ControlModeManager:
                     vram_drop = self._vision.unload()
                     self._vision = None
                 self._skills = None
-                gc.collect()
-                try:
-                    import torch
-
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                release_accelerator_memory()
                 self._control_system = "classic"
                 self._last_error = None
                 return {
@@ -506,7 +501,6 @@ class ControlModeManager:
             if self._vision is None:
                 if self._vision_factory is not None:
                     vf_kwargs: dict[str, Any] = {
-                        "environment_mode": self._environment_mode,
                         "hfov_deg": self._hfov_deg,
                         "event_callback": self._on_vision_event,
                     }
@@ -517,6 +511,8 @@ class ControlModeManager:
                         )
                         if "sam2_size" in sig.parameters or has_var_kw:
                             vf_kwargs["sam2_size"] = self._sam2_size
+                        if "depth_process_res" in sig.parameters or has_var_kw:
+                            vf_kwargs["depth_process_res"] = self._depth_process_res
                         if "attitude_provider" in sig.parameters or has_var_kw:
                             vf_kwargs["attitude_provider"] = self._sample_capture_attitude
                         if "pose_provider" in sig.parameters or has_var_kw:
@@ -526,9 +522,9 @@ class ControlModeManager:
                     vision = self._vision_factory(**vf_kwargs)
                 else:
                     vision = VisionEngine(
-                        environment_mode=self._environment_mode,
                         hfov_deg=self._hfov_deg,
                         sam2_size=self._sam2_size,
+                        depth_process_res=self._depth_process_res,
                         event_callback=self._on_vision_event,
                         attitude_provider=self._sample_capture_attitude,
                         pose_provider=self._sample_capture_pose,
@@ -545,20 +541,15 @@ class ControlModeManager:
                         "readiness": readiness,
                     }
                 self._vision = vision
-            else:
-                self._vision.set_environment_mode(self._environment_mode)
 
             if self._controller is None:
                 ctrl = AutonomyFlightController(
                     self.flight,
                     executor=self.executor,
-                    environment_mode=self._environment_mode,
                     event_callback=self._emit,
                 )
                 ctrl.start()
                 self._controller = ctrl
-            else:
-                self._controller.set_environment_mode(self._environment_mode)
 
             self._skills = AutonomySkills(
                 self._vision,
@@ -577,7 +568,6 @@ class ControlModeManager:
             return {
                 "ok": True,
                 "control_system": "autonomy",
-                "environment_mode": self._environment_mode,
                 "grounding_provider": self._grounding_provider_name,
                 "sam2_size": self._sam2_size,
                 "moondream_key": get_moondream_key_status(self.settings_store),
@@ -586,17 +576,16 @@ class ControlModeManager:
                 "vram": cuda_vram_mb(),
             }
 
-    def set_environment_mode(self, mode: str) -> Literal["indoor", "outdoor"]:
-        target: Literal["indoor", "outdoor"] = (
-            "outdoor" if str(mode).strip().lower() == "outdoor" else "indoor"
-        )
+    def set_camera_hfov_deg(self, hfov_deg: float) -> float:
+        """Update the camera horizontal FOV used by DA3 metric conversion and bearings."""
+        value = max(1.0, min(179.0, float(hfov_deg)))
         with self._lock:
-            self._environment_mode = target
-            if self._vision is not None:
-                self._vision.set_environment_mode(target)
-            if self._controller is not None:
-                self._controller.set_environment_mode(target)
-            return target
+            self._hfov_deg = value
+            if self._vision is not None and hasattr(self._vision, "set_hfov_deg"):
+                self._vision.set_hfov_deg(value)
+            if self._skills is not None and hasattr(self._skills, "set_hfov_deg"):
+                self._skills.set_hfov_deg(value)
+            return value
 
     def reload_api_key(self, api_key: str | None = None) -> dict[str, Any]:
         with self._lock:
@@ -640,12 +629,32 @@ class ControlModeManager:
     def render_latest_frame(
         self, *, hud: bool = True, coord_grid: bool = False
     ) -> tuple[bytes, dict[str, Any]] | None:
-        """Return `(jpeg_bytes, metadata)` from System 1 VisionEngine when active."""
+        """Return `(jpeg_bytes, metadata)` from System 1 VisionEngine when active.
+
+        The live HUD uses the newest raw camera frame so the video stream keeps the
+        source frame rate while DAM4SAM tracks. An agent snapshot (``hud=False``) uses
+        the last SAM processed frame, so its box and pixels always belong together.
+        """
         with self._lock:
             if self._control_system != "autonomy" or self._vision is None:
                 return None
-            snap = self._vision.latest_snapshot()
-            if snap is None:
+            vision = self._vision
+            live_getter = getattr(vision, "latest_live_frame", None)
+            live = live_getter() if hud and callable(live_getter) else None
+            snap = vision.latest_snapshot()
+            if live is not None:
+                frame = live.bgr_frame
+                target = live.locked_target
+                frame_id = live.frame_id
+                timestamp = live.timestamp
+                clearance_m = live.clearance_m
+            elif snap is not None:
+                frame = snap.bgr_frame
+                target = snap.locked_target
+                frame_id = snap.frame_id
+                timestamp = snap.timestamp
+                clearance_m = snap.clearance_m
+            else:
                 return None
             if hud:
                 spotter_badge = (
@@ -653,24 +662,25 @@ class ControlModeManager:
                     if self._grounding_provider_name == "local"
                     else ""
                 )
-                jpeg = self._vision.render_hud_snapshot_jpeg(
-                    spotter_label=spotter_badge, coord_grid=coord_grid
+                jpeg = vision.render_hud_snapshot_jpeg(
+                    spotter_label=spotter_badge,
+                    coord_grid=coord_grid,
+                    live_frame=live,
                 )
             else:
-                # For AI inspection: show DAM4SAM overlay when locked, or raw frame when idle
-                phase = "locked" if snap.locked_target is not None else "idle"
-                jpeg = render_target_snapshot_jpeg(snap.bgr_frame, snap.locked_target, phase=phase)
+                # For AI inspection: show the exact SAM frame and box together.
+                phase = "locked" if target is not None else "idle"
+                jpeg = render_target_snapshot_jpeg(frame, target, phase=phase)
             if jpeg is None:
                 return None
 
-        target = snap.locked_target
         meta = {
-            "frame_id": snap.frame_id,
-            "timestamp": snap.timestamp,
-            "observation_age_s": max(0.0, time.monotonic() - snap.timestamp),
-            "width": int(snap.bgr_frame.shape[1]),
-            "height": int(snap.bgr_frame.shape[0]),
-            "clearance_m": None if snap.clearance_m is None else round(snap.clearance_m, 2),
+            "frame_id": frame_id,
+            "timestamp": timestamp,
+            "observation_age_s": max(0.0, time.monotonic() - timestamp),
+            "width": int(frame.shape[1]),
+            "height": int(frame.shape[0]),
+            "clearance_m": None if clearance_m is None else round(clearance_m, 2),
             "locked_target": target.to_dict() if target is not None else None,
             "candidates": [target.to_candidate_dict()] if target is not None else [],
         }
@@ -714,20 +724,22 @@ class ControlModeManager:
                     gimbal_att = None
             return {
                 "control_system": self._control_system,
-                "environment_mode": self._environment_mode,
                 "grounding_provider": self._grounding_provider_name,
                 "sam2_size": self._sam2_size,
                 "active": self._control_system == "autonomy",
                 "ready": bool(self._vision is not None) if self._control_system == "autonomy" else True,
                 "error": self._last_error,
                 "vision_fps": v_stats.get("vision_fps", 0.0),
+                "tracker_fps": v_stats.get("tracker_fps", 0.0),
                 "depth_fps": v_stats.get("depth_fps", 0.0),
                 "perception_latency_ms": v_stats.get("perception_latency_ms", 0.0),
                 "loop_hz": c_status.get("loop_hz", 0.0),
                 "vram_mb": cuda_vram_mb().get("allocated_mb", 0.0),
                 "vram_peak_mb": cuda_vram_mb().get("peak_mb", 0.0),
                 "depth_residency_mode": v_stats.get("depth_residency_mode", "unloaded"),
-                "depth_scale": v_stats.get("depth_scale", 1.0),
+                "camera_hfov_deg": v_stats.get("camera_hfov_deg", round(self._hfov_deg, 2)),
+                "depth_process_res": v_stats.get("depth_process_res"),
+                "depth_active": v_stats.get("depth_active", False),
                 "active_skill": active_skill,
                 "locked_target": lock,
                 "tracker_score": v_stats.get("tracking_score"),

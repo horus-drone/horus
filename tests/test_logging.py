@@ -119,6 +119,27 @@ def test_plain_json_and_rich_formats_with_secret_redaction(tmp_path, capsys, mon
     assert "\x1b[" not in log_path.read_text(encoding="utf-8")
 
 
+def test_mcp_closed_resource_teardown_noise_is_dropped(capsys, monkeypatch) -> None:
+    monkeypatch.setenv("NO_COLOR", "1")
+    configure_logging(level="DEBUG", fmt="plain", component="test")
+    from anyio import ClosedResourceError
+
+    log = logging.getLogger("mcp.client.streamable_http")
+    try:
+        raise ClosedResourceError
+    except ClosedResourceError:
+        log.exception("Error parsing JSON response")
+
+    err = capsys.readouterr().err
+    assert "Error parsing JSON response" not in err
+
+    try:
+        raise ValueError("real transport failure")
+    except ValueError:
+        log.exception("Error parsing JSON response")
+    assert "real transport failure" in capsys.readouterr().err
+
+
 def test_unwrap_exception_unwraps_nested_groups() -> None:
     root = ValueError("underlying cause")
     grp = ExceptionGroup("outer", [ExceptionGroup("inner", [root])])

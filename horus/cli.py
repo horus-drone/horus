@@ -360,16 +360,22 @@ def _download_assets_with_progress() -> dict[str, AssetStatus]:
 def _download_autonomy_models_with_progress(
     *, sam2_size: str = "sam2.1-hiera-small"
 ) -> dict[str, Any]:
-    """Download/verify DAM4SAM (SAM 2.1) and Depth Anything V2 Metric Small models."""
-    from horus.autonomy.local_models import setup_autonomy_models
+    """Download/verify DAM4SAM (SAM 2.1) and Depth Anything 3 Metric Large models."""
+    from horus.autonomy.local_models import ensure_depth_package, setup_autonomy_models
 
-    print("Checking/downloading Autonomous Vision models (SAM 2.1 + Depth Anything V2)...", flush=True)
+    print("Checking/downloading Autonomous Vision models (SAM 2.1 + Depth Anything 3 Metric Large)...", flush=True)
     res = setup_autonomy_models(sam2_size=sam2_size, progress_cb=lambda m: print(f"  {m}", flush=True))
     print(
         f"Autonomous Vision models ready in {res['models_dir']} "
         f"(downloaded: {len(res['downloaded'])}, skipped: {len(res['skipped'])})",
         flush=True,
     )
+    pkg = ensure_depth_package(progress_cb=lambda m: print(f"  {m}", flush=True))
+    res["depth_package"] = pkg
+    if pkg.get("ok"):
+        print(f"Depth Anything 3 Python package ready: {pkg.get('detail')}", flush=True)
+    else:
+        print(f"[warning] {pkg.get('detail')}", file=sys.stderr)
     return res
 
 
@@ -382,6 +388,23 @@ def _configured_sam2_size() -> str:
         return "sam2.1-hiera-small"
 
 
+def _ensure_torch_runtime() -> dict:
+    """Install a CUDA torch wheel when an NVIDIA GPU is present but torch is CPU-only."""
+    from horus.accelerator import ensure_cuda_torch
+
+    return ensure_cuda_torch(progress_cb=lambda message: print(f"  {message}", flush=True))
+
+
+def _depth_package_ready() -> bool:
+    """Return whether the Depth Anything 3 Python package imports cleanly."""
+    try:
+        from horus.autonomy.local_models import depth_package_ready
+
+        return bool(depth_package_ready()[0])
+    except Exception:
+        return False
+
+
 def _maybe_auto_setup_for_studio(args: argparse.Namespace) -> None:
     """Automatically fetch missing SITL/ONNX assets and Autonomous Vision models on startup."""
     if getattr(args, "no_auto_setup", False):
@@ -391,7 +414,7 @@ def _maybe_auto_setup_for_studio(args: argparse.Namespace) -> None:
 
     sam2_size = _configured_sam2_size()
     assets_ok = assets_ready(check_assets())
-    vision_ok = autonomy_models_ready(sam2_size=sam2_size)
+    vision_ok = autonomy_models_ready(sam2_size=sam2_size) and _depth_package_ready()
     if assets_ok and vision_ok:
         return
 
@@ -414,7 +437,7 @@ def _maybe_auto_setup_for_studio(args: argparse.Namespace) -> None:
         except Exception as exc:
             logger.warning(
                 "Automatic Autonomous Vision model setup did not complete: %s. "
-                "Run `horus setup` when online to download SAM 2.1 and Depth Anything V2.",
+                "Run `horus setup` when online to download SAM 2.1 and Depth Anything 3 Metric Large.",
                 exc,
             )
 
@@ -428,9 +451,23 @@ def _run_setup(args: argparse.Namespace) -> int:
     )
     sam2_size = getattr(args, "sam2_size", None) or "sam2.1-hiera-small"
     if args.check:
+        from horus.accelerator import accelerator_info, cuda_mismatch_warning, describe_accelerator
+        from horus.autonomy.local_models import depth_package_ready
+
+        accel = accelerator_info()
+        mismatch = cuda_mismatch_warning(accel)
+        print(f"[{'WARN' if mismatch else 'OK'}] PyTorch: {describe_accelerator(accel)}")
+        if mismatch:
+            print(f"[WARN] {mismatch}")
+        depth_pkg_ok, depth_pkg_detail = depth_package_ready()
+        print(f"[{'OK' if depth_pkg_ok else 'MISSING'}] depth-anything-3: {depth_pkg_detail}")
         statuses = check_assets()
         vision_statuses = check_autonomy_model_files(sam2_size=sam2_size)
-        ok = assets_ready(statuses) and all(bool(v.get("available")) for v in vision_statuses.values())
+        ok = (
+            assets_ready(statuses)
+            and all(bool(v.get("available")) for v in vision_statuses.values())
+            and depth_pkg_ok
+        )
         if _RICH_AVAILABLE and _is_interactive_tty(sys.stdout):
             from rich.table import Table
 
@@ -440,6 +477,16 @@ def _run_setup(args: argparse.Namespace) -> int:
                 table.add_column("Asset", style="horus.key")
                 table.add_column("Status")
                 table.add_column("Detail")
+                table.add_row(
+                    "torch",
+                    "[horus.warn][WARN][/]" if mismatch else "[horus.ok][OK][/]",
+                    describe_accelerator(accel),
+                )
+                table.add_row(
+                    "depth-anything-3",
+                    "[horus.ok][OK][/]" if depth_pkg_ok else "[horus.err][MISSING][/]",
+                    depth_pkg_detail,
+                )
                 for name, st in statuses.items():
                     if st.available:
                         badge = "[horus.ok][OK][/]"
@@ -461,6 +508,16 @@ def _run_setup(args: argparse.Namespace) -> int:
             mark = "OK" if entry.get("available") else "MISSING"
             print(f"[{mark}] {name}: {entry.get('detail')}")
         return 0 if ok else 1
+
+    if not getattr(args, "skip_torch_install", False):
+        try:
+            torch_result = _ensure_torch_runtime()
+            if torch_result.get("action") == "installed":
+                print(f"[torch] {torch_result.get('detail')}", flush=True)
+            elif not torch_result.get("ok"):
+                print(f"[warning] {torch_result.get('detail')}", file=sys.stderr)
+        except Exception as exc:
+            print(f"[warning] PyTorch CUDA check failed: {exc}", file=sys.stderr)
 
     try:
         statuses = _download_assets_with_progress()
@@ -558,9 +615,9 @@ def _run_doctor(args: argparse.Namespace) -> int:
     print(f"  Assets dir: {report['cache_dir']} ({report['storage_mode']})")
     print(f"  Config dir: {report['config_dir']}")
     print(f"  Runs dir:   {report['runs_dir']}")
-    print(f"  MuJoCo GL:  {'OK' if report['mujoco']['ok'] else 'WARN'} — {report['mujoco']['detail']}")
+    print(f"  MuJoCo GL:  {'OK' if report['mujoco']['ok'] else 'WARN'} | {report['mujoco']['detail']}")
     for name, info in report["assets"].items():
-        print(f"  Asset {name:7s}: {'OK' if info['available'] else 'MISSING'} — {info['detail']}")
+        print(f"  Asset {name:7s}: {'OK' if info['available'] else 'MISSING'} | {info['detail']}")
     ports = ", ".join(report["serial_ports"]) or "none detected"
     print(f"  Serial:     {ports}")
     print(f"  Tailscale:  {'installed' if report['tailscale'] else 'not found'}")
@@ -813,14 +870,19 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_setup = sub.add_parser(
         "setup",
-        help="Download and verify SITL, ONNX, SAM 2.1, Depth Anything V2, and optional Local VLM models",
+        help="Download and verify SITL, ONNX, SAM 2.1, Depth Anything 3 Metric Large, and optional Local VLM models",
     )
     p_setup.add_argument("--check", action="store_true", help="Check asset and model presence without downloading")
+    p_setup.add_argument(
+        "--skip-torch-install",
+        action="store_true",
+        help="Do not replace a CPU-only PyTorch wheel with a CUDA-enabled one (env: HORUS_SKIP_TORCH_INSTALL=1)",
+    )
     p_setup.add_argument("--with-grounder", action="store_true", help="Also print/check optional Grounder info")
     p_setup.add_argument(
         "--skip-vision-models",
         action="store_true",
-        help="Only download SITL + ONNX assets and skip SAM 2.1 / Depth Anything V2 weights",
+        help="Only download SITL + ONNX assets and skip SAM 2.1 / Depth Anything 3 weights",
     )
     p_setup.add_argument(
         "--sam2-size",

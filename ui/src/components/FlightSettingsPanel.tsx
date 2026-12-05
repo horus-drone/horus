@@ -28,9 +28,11 @@ interface FlightDraft {
   landingStallS: number;
   gimbalPitch: number;
   maxFps: number;
+  cameraHfovDeg: number;
   detectorMaxFps: number;
   openVocabHz: number;
   renderWidthPx: number;
+  depthResPx: number;
   ringBufferS: number;
   pointComp: boolean;
   yoloEnabled: boolean;
@@ -53,9 +55,11 @@ function draftFromSettings(s?: Partial<StudioSettingsData>): FlightDraft {
     landingStallS: s?.precision_landing_stall_s ?? 12,
     gimbalPitch: s?.default_gimbal_pitch_deg ?? -15,
     maxFps: s?.camera_max_fps ?? 30,
+    cameraHfovDeg: s?.camera_hfov_deg ?? 114.6,
     detectorMaxFps: s?.detector_max_fps ?? 5,
     openVocabHz: s?.open_vocab_hz ?? 0.5,
     renderWidthPx: s?.perception_render_width_px ?? 640,
+    depthResPx: s?.depth_process_res ?? 504,
     ringBufferS: s?.perception_ring_buffer_s ?? 5.0,
     pointComp: s?.perception_point_compensation ?? true,
     yoloEnabled: s?.perception_yolo_enabled ?? true,
@@ -169,9 +173,11 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
         precision_landing_stall_s: draft.landingStallS,
         default_gimbal_pitch_deg: draft.gimbalPitch,
         camera_max_fps: draft.maxFps,
+        camera_hfov_deg: draft.cameraHfovDeg,
         detector_max_fps: draft.detectorMaxFps,
         open_vocab_hz: draft.openVocabHz,
         perception_render_width_px: draft.renderWidthPx,
+        depth_process_res: draft.depthResPx,
         perception_ring_buffer_s: draft.ringBufferS,
         perception_point_compensation: draft.pointComp,
         perception_yolo_enabled: draft.yoloEnabled,
@@ -388,6 +394,16 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               onChange={(v) => patch("gimbalPitch", v)}
             />
             <RangeRow
+              label="Camera HFOV"
+              hint="Horizontal field of view of the live camera. Used to convert Depth Anything 3 output to metres and to place targets in the world. Built-in simulator scenes use their own camera value."
+              value={draft.cameraHfovDeg}
+              valueLabel={`${draft.cameraHfovDeg.toFixed(1)}°`}
+              min={30}
+              max={170}
+              step={0.1}
+              onChange={(v) => patch("cameraHfovDeg", v)}
+            />
+            <RangeRow
               label="Camera Stream Max FPS"
               hint="How smooth the live camera view is. Higher looks smoother but uses more CPU. Does not slow down YOLO."
               value={draft.maxFps}
@@ -442,6 +458,28 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
                     onClick={() => patch("renderWidthPx", px)}
                     className={`h-7 rounded-[7px] px-2.5 font-mono text-[12px] font-medium transition-colors cursor-pointer ${
                       draft.renderWidthPx === px
+                        ? "bg-accent text-on-accent"
+                        : "text-secondary hover:bg-hover hover:text-primary"
+                    }`}
+                  >
+                    {px}px
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div className="flex flex-col gap-0.5">
+                <span className="text-[13px] font-medium text-primary">Depth Resolution</span>
+                <span className="text-[11.5px] text-muted">Depth Anything 3 processing size. Higher shows finer depth detail but uses more GPU time.</span>
+              </div>
+              <div className="grid grid-cols-3 gap-1 rounded-[9px] border border-border bg-surface p-1">
+                {[224, 392, 504].map((px) => (
+                  <button
+                    key={px}
+                    type="button"
+                    onClick={() => patch("depthResPx", px)}
+                    className={`h-7 rounded-[7px] px-2.5 font-mono text-[12px] font-medium transition-colors cursor-pointer ${
+                      draft.depthResPx === px
                         ? "bg-accent text-on-accent"
                         : "text-secondary hover:bg-hover hover:text-primary"
                     }`}

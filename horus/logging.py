@@ -152,6 +152,41 @@ class ComponentFilter(logging.Filter):
         return True
 
 
+def _is_closed_resource_error(exc: BaseException | None) -> bool:
+    """True when an exception (or any wrapped cause) is a stream-closed teardown error."""
+    seen: set[int] = set()
+    stack: list[BaseException | None] = [exc]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if type(current).__name__ in {"ClosedResourceError", "BrokenResourceError", "EndOfStream"}:
+            return True
+        stack.extend(getattr(current, "exceptions", ()) or ())
+        stack.append(current.__cause__)
+        stack.append(current.__context__)
+    return False
+
+
+class MCPTeardownFilter(logging.Filter):
+    """Drop the MCP streamable-HTTP client's benign close-vs-response race.
+
+    When a session closes while a POST response is still arriving, the client's
+    transport logs ``Error parsing JSON response`` with a ``ClosedResourceError``.
+    The request was already cancelled or abandoned, so the traceback is noise.
+    """
+
+    _LOGGER = "mcp.client.streamable_http"
+    _MESSAGES = frozenset({"Error parsing JSON response", "Error in post_writer"})
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.name != self._LOGGER or record.msg not in self._MESSAGES:
+            return True
+        exc = record.exc_info[1] if record.exc_info else None
+        return not _is_closed_resource_error(exc)
+
+
 class _RedactingFormatterMixin:
     """Scrub secrets from formatted exception tracebacks as well as log messages."""
 
@@ -334,6 +369,7 @@ def configure_logging(
     console_handler.setLevel(resolved_level)
     console_handler.addFilter(comp_filter)
     console_handler.addFilter(redactor)
+    console_handler.addFilter(MCPTeardownFilter())
     root.addHandler(console_handler)
 
     if file_target:
@@ -351,6 +387,7 @@ def configure_logging(
         )
         file_handler.addFilter(comp_filter)
         file_handler.addFilter(redactor)
+        file_handler.addFilter(MCPTeardownFilter())
         root.addHandler(file_handler)
 
     use_rich_tb = (effective_fmt == "rich") if rich_tracebacks is None else bool(rich_tracebacks)

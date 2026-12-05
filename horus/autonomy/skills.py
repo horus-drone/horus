@@ -1,4 +1,4 @@
-"""Autonomous grounded 20 Hz Autonomous Vision skills (Agent Vision / Spotter + DAM4SAM SAM 2.1 + Depth Anything V2)."""
+"""Autonomous grounded 20 Hz Autonomous Vision skills (Agent Vision / Spotter + DAM4SAM SAM 2.1 + Depth Anything 3 Metric Large)."""
 
 from __future__ import annotations
 
@@ -291,7 +291,7 @@ class AutonomySkills:
         *,
         executor: Any | None = None,
         gimbal: Any | None = None,
-        hfov_deg: float = 101.4,
+        hfov_deg: float = 114.6,
         event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
         verify_interval_s: float | None = None,
         reanchor_cooldown_s: float | None = None,
@@ -334,6 +334,11 @@ class AutonomySkills:
     def _use_agent_coord_guide(self) -> bool:
         """Whether to attach the normalized coordinate guide text for agent grounding."""
         return str(getattr(self.grounding, "provider_name", "") or "").strip().lower() == "agent"
+
+    def set_hfov_deg(self, hfov_deg: float) -> float:
+        """Update the camera horizontal FOV used for bearings and metric projections."""
+        self._hfov_deg = max(1.0, min(179.0, float(hfov_deg)))
+        return self._hfov_deg
 
     def set_verify_interval(self, interval_s: float) -> None:
         with self._state_lock:
@@ -394,7 +399,6 @@ class AutonomySkills:
                 time.sleep(0.02)
 
             if environment is not None:
-                self.vision.set_environment_mode(environment)
                 self.controller.set_environment_mode(environment)
 
             cancel = threading.Event()
@@ -699,7 +703,7 @@ class AutonomySkills:
         pitch_deg: float = -15.0,
         environment: Literal["indoor", "outdoor"] | None = None,
     ) -> dict[str, Any]:
-        """Capture an annotated 2x2 compass panorama (0 cloud spotter calls) with Depth Anything V2 clearances.
+        """Capture an annotated 2x2 compass panorama (0 cloud spotter calls) with Depth Anything 3 clearances.
 
         Each view's source frame is pinned and reported as ``frame_id``, so an agent can call
         ``zoom_frame(point=[x, y], frame_id=<view frame_id>, zoom=4)`` on a tile without turning
@@ -960,7 +964,7 @@ class AutonomySkills:
         frame_id: int | None = None,
         environment: Literal["indoor", "outdoor"] | None = None,
     ) -> dict[str, Any]:
-        """Directly seed DAM4SAM (SAM 2.1) + Depth Anything V2 from agent-supplied `[x, y]` or `[x1, y1, x2, y2]`."""
+        """Directly seed DAM4SAM (SAM 2.1) + Depth Anything 3 from agent-supplied `[x, y]` or `[x1, y1, x2, y2]`."""
         cancel = self._begin_skill("lock_target", environment)
         locked_ok = False
         try:
@@ -1295,15 +1299,12 @@ class AutonomySkills:
         est_world_yaw: float | None = None
         est_nose_yaw: float | None = None
         est_pitch: float | None = None
-        cur_hdg_f: float | None = None
-        cmd_world_yaw: float | None = None
-        vel_world_yaw = 0.0
-        cmd_g_p: float | None = None
-        cmd_g_y: float | None = None
-        vel_g_p = 0.0
-        vel_g_y = 0.0
-        prev_gimbal_ts: float | None = None
-        parallax_anchor: tuple[float, float, float, float] | None = None
+        # Gimbal setpoint from the most recent DAM4SAM detector frame only.
+        # Between detector frames nothing re-aims the camera: the device
+        # slews to this setpoint and holds it. The 30 fps interpolated HUD
+        # box is display-only and never drives the gimbal.
+        det_desired_yaw: float | None = None
+        det_desired_pitch: float | None = None
 
         err_x_f: float | None = None
         err_y_f: float | None = None
@@ -1418,12 +1419,8 @@ class AutonomySkills:
                     est_world_yaw = None
                     est_nose_yaw = None
                     est_pitch = None
-                    cmd_g_p = None
-                    cmd_g_y = None
-                    vel_g_p = 0.0
-                    vel_g_y = 0.0
-                    prev_gimbal_ts = None
-                    parallax_anchor = None
+                    det_desired_yaw = None
+                    det_desired_pitch = None
                     stall_start_pose = None
                     last_vision_frame_id = None
                     self._hold_gimbal_current()
@@ -1617,20 +1614,13 @@ class AutonomySkills:
             raw_err_y = target.center_norm[1] - 0.5
             h_px, w_px = snap.bgr_frame.shape[:2]
             telem = self.controller.flight.telemetry()
+            t_pose = getattr(telem, "pose", None)
             cur_hdg_raw = getattr(telem, "heading_deg", None)
             cur_hdg = (
                 float(cur_hdg_raw)
                 if isinstance(cur_hdg_raw, (int, float)) and not isinstance(cur_hdg_raw, bool)
                 else None
             )
-            if cur_hdg is not None:
-                if cur_hdg_f is None:
-                    cur_hdg_f = cur_hdg
-                else:
-                    hdg_step = wrap_angle_deg(cur_hdg - cur_hdg_f)
-                    if abs(hdg_step) > 0.5:
-                        alpha_h = 0.65 if abs(hdg_step) > 2.0 else 0.30
-                        cur_hdg_f = wrap_angle_deg(cur_hdg_f + alpha_h * hdg_step)
             cur_g = self._current_gimbal_angles()
 
             on_new_frame = snap.frame_id != last_vision_frame_id
@@ -1676,107 +1666,60 @@ class AutonomySkills:
                         est_pitch = float(cap_gp) - dy_deg
                     elif eff_dy != 0.0:
                         est_pitch = est_pitch + 0.25 * (meas_p - est_pitch)
+
+                # Detector-frame gimbal setpoint: computed only here, from this
+                # DAM4SAM frame's capture heading/gimbal angles and pixel error.
+                # Between detector frames the setpoint is held untouched; the
+                # 30 fps interpolated HUD box never re-aims the camera.
+                if est_world_yaw is not None and cap_hdg is not None:
+                    det_desired_yaw = wrap_angle_deg(est_world_yaw - float(cap_hdg))
+                elif est_nose_yaw is not None:
+                    det_desired_yaw = float(est_nose_yaw)
+                elif cur_g is not None:
+                    det_desired_yaw = float(cur_g[1]) + dx_deg
+                if est_pitch is not None:
+                    det_desired_pitch = float(est_pitch)
+                elif cap_gp is not None:
+                    det_desired_pitch = float(cap_gp) - dy_deg
             else:
                 if err_x_f is None:
                     err_x_f = raw_err_x
                 if err_y_f is None:
                     err_y_f = raw_err_y
 
-            hdg_for_gimbal = cur_hdg_f if cur_hdg_f is not None else cur_hdg
-            if est_world_yaw is not None and hdg_for_gimbal is not None:
-                total_bearing_deg = wrap_angle_deg(est_world_yaw - float(cur_hdg if cur_hdg is not None else hdg_for_gimbal))
-                gimbal_bearing_deg = wrap_angle_deg(est_world_yaw - float(hdg_for_gimbal))
+            # Body-yaw bearing for flight control only. The gimbal itself is
+            # aimed solely by det_desired_* from detector frames (above).
+            if est_world_yaw is not None and cur_hdg is not None:
+                total_bearing_deg = wrap_angle_deg(est_world_yaw - float(cur_hdg))
             elif est_nose_yaw is not None:
                 total_bearing_deg = float(est_nose_yaw)
-                gimbal_bearing_deg = float(est_nose_yaw)
             else:
                 total_bearing_deg = (
                     float(cur_g[1]) + err_x_f * self._hfov_deg
                     if cur_g is not None
                     else err_x_f * self._hfov_deg
                 )
-                gimbal_bearing_deg = total_bearing_deg
 
-            if cur_g is not None:
+            # Gimbal aim: issued only on a new DAM4SAM detector frame, from
+            # that frame's estimated ray. Between detector frames the last
+            # setpoint is held and the device slews/holds on its own; the
+            # 30 fps video and interpolated focus box never move the camera.
+            if on_new_frame and cur_g is not None and det_desired_yaw is not None:
                 p_min, p_max, y_lim = self._gimbal_limits()
-                desired_g_yaw = max(-y_lim, min(y_lim, gimbal_bearing_deg))
                 desired_g_pitch = max(
                     p_min,
-                    min(p_max, float(est_pitch) if est_pitch is not None else cur_g[0]),
+                    min(
+                        p_max,
+                        float(det_desired_pitch) if det_desired_pitch is not None else cur_g[0],
+                    ),
                 )
-                if cmd_g_p is None or cmd_g_y is None:
-                    cmd_g_p, cmd_g_y = float(cur_g[0]), float(cur_g[1])
-                dt_g = (now - prev_gimbal_ts) if (prev_gimbal_ts is not None and (now - prev_gimbal_ts) > 1e-3) else 0.05
-                dt_g = min(0.20, dt_g)
-                prev_gimbal_ts = now
-
-                ep = desired_g_pitch - cmd_g_p
-                max_slew = 28.0
-                max_acc = 85.0
-                kp_g = 2.6
-
-                # Pitch: critically damped toward desired_g_pitch (fast slew on >12 deg acquisition).
-                large_acquire = abs(ep) > 12.0
-                if abs(ep) > 12.0:
-                    vel_g_p = 0.0
-                    cmd_g_p = desired_g_pitch
-                elif abs(ep) <= 0.6:
-                    vel_g_p = 0.0
-                else:
-                    vp_des = max(-max_slew, min(max_slew, kp_g * ep))
-                    vel_g_p += max(-max_acc * dt_g, min(max_acc * dt_g, vp_des - vel_g_p))
-                    next_p = cmd_g_p + vel_g_p * dt_g
-                    if (ep > 0 and next_p > desired_g_pitch) or (ep < 0 and next_p < desired_g_pitch):
-                        next_p = desired_g_pitch
-                        vel_g_p = 0.0
-                    cmd_g_p = max(p_min, min(p_max, next_p))
-
-                # Yaw: separate smooth world-frame ray tracking (critically damped) from
-                # instant body-yaw stabilization feed-forward so the gimbal neither shakes
-                # on quantized frames nor lags behind real drone turns.
-                if est_world_yaw is not None and hdg_for_gimbal is not None:
-                    if cmd_world_yaw is None:
-                        cmd_world_yaw = est_world_yaw
-                    e_wy = wrap_angle_deg(est_world_yaw - cmd_world_yaw)
-                    if abs(e_wy) > 12.0 or abs(desired_g_yaw - cmd_g_y) > 12.0:
-                        large_acquire = True
-                        vel_world_yaw = 0.0
-                        cmd_world_yaw = est_world_yaw
-                    elif abs(e_wy) <= 0.6:
-                        vel_world_yaw = 0.0
-                    else:
-                        vw_des = max(-max_slew, min(max_slew, kp_g * e_wy))
-                        vel_world_yaw += max(-max_acc * dt_g, min(max_acc * dt_g, vw_des - vel_world_yaw))
-                        step_wy = vel_world_yaw * dt_g
-                        if abs(step_wy) >= abs(e_wy):
-                            cmd_world_yaw = est_world_yaw
-                            vel_world_yaw = 0.0
-                        else:
-                            cmd_world_yaw = wrap_angle_deg(cmd_world_yaw + step_wy)
-                    cmd_g_y = max(-y_lim, min(y_lim, wrap_angle_deg(cmd_world_yaw - float(hdg_for_gimbal))))
-                else:
-                    ey = desired_g_yaw - cmd_g_y
-                    if abs(ey) > 12.0:
-                        large_acquire = True
-                        vel_g_y = 0.0
-                        cmd_g_y = desired_g_yaw
-                    elif abs(ey) <= 0.6:
-                        vel_g_y = 0.0
-                    else:
-                        vy_des = max(-max_slew, min(max_slew, kp_g * ey))
-                        vel_g_y += max(-max_acc * dt_g, min(max_acc * dt_g, vy_des - vel_g_y))
-                        next_y = cmd_g_y + vel_g_y * dt_g
-                        if (ey > 0 and next_y > desired_g_yaw) or (ey < 0 and next_y < desired_g_yaw):
-                            next_y = desired_g_yaw
-                            vel_g_y = 0.0
-                        cmd_g_y = max(-y_lim, min(y_lim, next_y))
-
+                desired_g_yaw = max(-y_lim, min(y_lim, float(det_desired_yaw)))
                 self._point_gimbal_smooth(
-                    cmd_g_p,
-                    cmd_g_y,
+                    desired_g_pitch,
+                    desired_g_yaw,
                     speed_deg_s=65.0,
-                    immediate=not large_acquire,
-                    min_delta_deg=0.5 if large_acquire else 0.15,
+                    immediate=False,
+                    min_delta_deg=0.15,
                 )
 
             dt = (now - prev_bearing_ts) if (prev_bearing_ts is not None and (now - prev_bearing_ts) > 1e-3) else 0.05
@@ -1802,37 +1745,6 @@ class AutonomySkills:
                 int_bearing = 0.0
             yaw_rate = max(-max_yaw_rate, min(max_yaw_rate, yaw_rate))
             align_scale = max(0.0, 1.0 - abs(total_bearing_deg) / 30.0)
-
-            # Online depth calibration + forward ToF target distance fusion
-            rf_center = resolve_forward_rangefinder_m(telem, direct_only=True, now=now)
-            if rf_center is not None and hasattr(self.vision, "calibrate_depth_from_rangefinder"):
-                gp_cal = cur_g[0] if cur_g is not None else 0.0
-                gy_cal = cur_g[1] if cur_g is not None else 0.0
-                self.vision.calibrate_depth_from_rangefinder(rf_center, gp_cal, gy_cal)
-
-            t_pose = getattr(telem, "pose", None)
-            raw_mono = getattr(target, "raw_distance_m", None)
-            if (
-                on_new_frame
-                and mode == "approach"
-                and t_pose is not None
-                and est_world_yaw is not None
-                and isinstance(raw_mono, (int, float))
-                and raw_mono > 0.5
-                and hasattr(self.vision, "calibrate_depth_from_motion")
-            ):
-                n_now = float(getattr(t_pose, "north_m", 0.0))
-                e_now = float(getattr(t_pose, "east_m", 0.0))
-                if parallax_anchor is None:
-                    parallax_anchor = (n_now, e_now, float(est_world_yaw), float(raw_mono))
-                else:
-                    an, ae, awy, araw = parallax_anchor
-                    ray_rad = math.radians(awy)
-                    d_along = (n_now - an) * math.cos(ray_rad) + (e_now - ae) * math.sin(ray_rad)
-                    d_raw = araw - float(raw_mono)
-                    if d_along >= 1.2 and d_raw >= 0.4:
-                        self.vision.calibrate_depth_from_motion(d_along, d_raw)
-                        parallax_anchor = (n_now, e_now, float(est_world_yaw), float(raw_mono))
 
             rf_target = (
                 resolve_forward_rangefinder_m(
@@ -2630,7 +2542,7 @@ class AutonomySkills:
         ignore_track_ids: Sequence[int] | None = None,
         environment: Literal["indoor", "outdoor"] | None = None,
     ) -> dict[str, Any]:
-        """Return current DAM4SAM target (if locked) + forward Depth Anything V2 clearance."""
+        """Return current DAM4SAM target (if locked) + forward Depth Anything 3 clearance."""
         cancel = self._begin_skill("scan_candidates", environment)
         try:
             snap = self._wait_snapshot(cancel, timeout_s=1.2)
@@ -2673,7 +2585,7 @@ class AutonomySkills:
         coord_space: str = "norm",
         include_image: bool = True,
     ) -> dict[str, Any]:
-        """Measure calibrated Depth Anything V2 metric distance to point(s), a bbox, or between two points.
+        """Measure calibrated Depth Anything 3 metric distance to point(s), a bbox, or between two points.
 
         Purely read-only: does not move the drone or disturb any active target lock.
         """
@@ -2681,9 +2593,13 @@ class AutonomySkills:
         if snap is None:
             return _result("error", "Waiting for camera frame.", error_kind="no_frame")
         if snap.depth_map_m is None:
+            # Depth is demand-driven, so ask for one fresh map instead of failing when
+            # the agent measures while the tracker is idle and the depth tab is closed.
+            snap = self.vision.ensure_depth_snapshot(max_age_s=1.0, timeout_s=3.0) or snap
+        if snap.depth_map_m is None:
             return _result(
                 "depth_unavailable",
-                "Depth Anything V2 depth map is not available yet.",
+                "Depth Anything 3 depth map is not available yet.",
                 error_kind="depth_unavailable",
             )
         self.vision.pin_frame(snap.frame_id)
@@ -2854,9 +2770,7 @@ class AutonomySkills:
         extra: dict[str, Any] = {
             "frame_id": snap.frame_id,
             "image_size": [w_f, h_f],
-            "environment_mode": snap.environment_mode,
             "coord_space": space_used,
-            "depth_scale": round(float(getattr(snap, "depth_scale", 1.0)), 4),
             "clearance_m": clr,
             "advisory_obstacle_m": adv,
             "measurements": measurements,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib.util
 import logging
 import os
 from pathlib import Path
@@ -11,22 +12,52 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 from typing import Any, Callable, Literal, Mapping, Sequence
 import zipfile
 
 import httpx
 
+from horus.accelerator import nvidia_smi_info, select_device
+from horus.autonomy.depth_models import (
+    DEPTH_MODEL_DIRNAME,
+    DEPTH_MODEL_ID,
+    depth_model_files_ready,
+    resolve_depth_model_path,
+)
 from horus.autonomy.models import (
     DEFAULT_SAM2_SIZE,
     SAM2_MODEL_SPECS,
     normalize_sam2_size,
-    resolve_depth_model_path,
     resolve_autonomy_models_dir,
     resolve_sam2_model_path,
 )
 
 logger = logging.getLogger(__name__)
+
+DEPTH_PACKAGE_SPEC = (
+    "depth-anything-3 @ git+https://github.com/ByteDance-Seed/depth-anything-3"
+)
+# The DA3 API imports its export and pose modules at import time. These are the
+# minimal runtime packages those modules need; skipping the upstream xformers,
+# open3d, and gsplat extras keeps the install small and avoids touching torch.
+DEPTH_PACKAGE_MINIMAL_DEPS: tuple[str, ...] = (
+    "numpy<2",
+    "scipy<1.15",
+    "pandas<3",
+    "omegaconf",
+    "einops",
+    "addict",
+    "evo",
+    "imageio",
+    "trimesh",
+    "moviepy==1.0.3",
+    "pycolmap",
+    "plyfile",
+    "matplotlib",
+    "tqdm",
+)
 
 LLAMA_CPP_PINNED_TAG = "b12900"
 LLAMA_CPP_RELEASE_BASE_URL = (
@@ -193,13 +224,11 @@ def find_llama_server_binary(models_root: Path | str | None = None) -> Path | No
 def detect_gpu_backend() -> Literal["cuda", "vulkan", "cpu"]:
     """Detect whether CUDA GPU, Vulkan, or CPU build of llama.cpp should be selected."""
     try:
-        import torch
-
-        if torch.cuda.is_available():
+        if str(select_device().type) == "cuda":
             return "cuda"
     except Exception:
         pass
-    if shutil.which("nvidia-smi"):
+    if nvidia_smi_info().present:
         return "cuda"
     if shutil.which("vulkaninfo"):
         return "vulkan"
@@ -208,20 +237,11 @@ def detect_gpu_backend() -> Literal["cuda", "vulkan", "cpu"]:
 
 def detect_cuda_major_version() -> int | None:
     """Detect the host CUDA major version via `nvidia-smi` or `torch.version.cuda`."""
-    if shutil.which("nvidia-smi"):
+    info = nvidia_smi_info()
+    if info.cuda_version:
         try:
-            proc = subprocess.run(
-                ["nvidia-smi"],
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-            output = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            match = re.search(r"CUDA(?:\s+UMD)?\s+Version:\s*(\d+)", output, re.IGNORECASE)
-            if match:
-                return int(match.group(1))
-        except Exception:
+            return int(str(info.cuda_version).split(".", 1)[0])
+        except ValueError:
             pass
     try:
         import torch
@@ -394,6 +414,68 @@ def _extract_archive(archive_path: Path, dest_dir: Path, *, flatten_libs: bool =
                 candidate.chmod(candidate.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
+def depth_package_ready() -> tuple[bool, str]:
+    """Return whether the DA3 Python package and its runtime dependencies import."""
+    if importlib.util.find_spec("depth_anything_3") is None:
+        return False, "depth-anything-3 is not installed"
+    from horus.autonomy.depth_models import check_depth_available
+
+    return check_depth_available()
+
+
+def ensure_depth_package(
+    *,
+    runner: Callable[..., Any] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Install the DA3 Python package and the minimal deps its API imports."""
+    ok, detail = depth_package_ready()
+    if ok:
+        return {"ok": True, "action": "none", "detail": detail}
+
+    log = progress_cb or (lambda message: logger.info("%s", message))
+    uv = shutil.which("uv")
+    if uv:
+        base = [uv, "pip", "install", "--python", sys.executable]
+    else:
+        base = [sys.executable, "-m", "pip", "install"]
+    commands = [
+        [*base, *DEPTH_PACKAGE_MINIMAL_DEPS],
+        [*base, "--no-deps", DEPTH_PACKAGE_SPEC],
+    ]
+    run = runner or subprocess.run
+    log("[depth] Installing the Depth Anything 3 Python package and runtime dependencies...")
+    for command in commands:
+        log(f"[depth] {' '.join(command)}")
+        try:
+            proc = run(command, check=False)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "action": "install_failed",
+                "detail": (
+                    "Depth Anything 3 package install failed "
+                    f"({type(exc).__name__}: {exc})"
+                ),
+                "command": command,
+            }
+        returncode = int(getattr(proc, "returncode", 1))
+        if returncode != 0:
+            return {
+                "ok": False,
+                "action": "install_failed",
+                "detail": f"Depth Anything 3 package install exited with code {returncode}",
+                "command": command,
+            }
+    importlib.invalidate_caches()
+    ok, detail = depth_package_ready()
+    return {
+        "ok": ok,
+        "action": "installed" if ok else "install_failed",
+        "detail": detail,
+    }
+
+
 def setup_autonomy_models(
     *,
     models_root: Path | str | None = None,
@@ -402,8 +484,8 @@ def setup_autonomy_models(
     hf_snapshot_fn: Callable[..., str] | None = None,
     progress_cb: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Ensure DAM4SAM (SAM 2.1) and Depth Anything V2 Metric Small (Indoor & Outdoor) exist in `./models/`."""
-    del http_client  # kept optional for caller compatibility; SAM 2.1 and Depth V2 fetch via Hugging Face
+    """Ensure DAM4SAM (SAM 2.1) and Depth Anything 3 Metric Large exist in `./models/`."""
+    del http_client  # kept optional for caller compatibility; SAM 2.1 and DA3 fetch via Hugging Face
     log = progress_cb or (lambda msg: logger.info("%s", msg))
     base = resolve_autonomy_models_dir(models_root)
     base.mkdir(parents=True, exist_ok=True)
@@ -427,23 +509,18 @@ def setup_autonomy_models(
         hf_snapshot_fn(repo_id=sam2_spec["repo_id"], local_dir=str(sam2_dir))
         downloaded.append(sam2_dir.name)
 
-    for env_name, repo_id, folder in (
-        ("indoor", "depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf", "Depth-Anything-V2-Metric-Indoor-Small-hf"),
-        ("outdoor", "depth-anything/Depth-Anything-V2-Metric-Outdoor-Small-hf", "Depth-Anything-V2-Metric-Outdoor-Small-hf"),
-    ):
-        existing = resolve_depth_model_path(env_name, base)  # type: ignore[arg-type]
-        if existing is not None and (existing / "model.safetensors").is_file():
-            skipped.append(existing.name)
-            log(f"[skip] {existing.name} already exists")
-            continue
+    depth_dir = resolve_depth_model_path(base)
+    if depth_model_files_ready(depth_dir):
+        skipped.append(depth_dir.name)
+        log(f"[skip] {depth_dir.name} already exists")
+    else:
         if hf_snapshot_fn is None:
             from huggingface_hub import snapshot_download
 
             hf_snapshot_fn = snapshot_download
-        target_dir = base / folder
-        log(f"[download] Fetching {repo_id} -> {target_dir}...")
-        hf_snapshot_fn(repo_id=repo_id, local_dir=str(target_dir))
-        downloaded.append(folder)
+        log(f"[download] Fetching {DEPTH_MODEL_ID} -> {depth_dir}...")
+        hf_snapshot_fn(repo_id=DEPTH_MODEL_ID, local_dir=str(depth_dir))
+        downloaded.append(DEPTH_MODEL_DIRNAME)
 
     return {
         "models_dir": str(base),

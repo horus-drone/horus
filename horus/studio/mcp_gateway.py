@@ -108,7 +108,6 @@ async def _build_idle_tools(
         scene.watch_region,
         scene.list_region_watches,
         scene.remove_region_watch,
-        autonomy_tools.set_environment_mode,
         autonomy_tools.stop_and_hover,
         autonomy_tools.clear_target_lock,
         autonomy_tools.get_drone_state,

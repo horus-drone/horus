@@ -20,6 +20,27 @@ def test_cli_setup_check_returns_status(tmp_path, monkeypatch, capsys) -> None:
     monkeypatch.delenv("HORUS_SITL_BIN", raising=False)
     monkeypatch.delenv("HORUS_YOLO_MODEL", raising=False)
     monkeypatch.delenv("HORUS_REID_MODEL", raising=False)
+    monkeypatch.setattr(
+        "horus.accelerator.accelerator_info",
+        lambda: {
+            "device": "cpu",
+            "device_type": "cpu",
+            "dtype": "float32",
+            "torch_version": "2.8.0",
+            "torch_cuda_version": None,
+            "cuda_available": False,
+            "mps_available": False,
+            "gpu_name": None,
+            "gpu_total_mb": None,
+            "driver_version": None,
+            "driver_cuda_version": None,
+            "nvidia_gpu_detected": False,
+        },
+    )
+    monkeypatch.setattr(
+        "horus.autonomy.local_models.depth_package_ready",
+        lambda: (False, "depth-anything-3 is not installed"),
+    )
     rc = cli.main(["setup", "--check"])
     assert rc == 1
     out = capsys.readouterr().out
@@ -91,6 +112,7 @@ def test_maybe_auto_setup_downloads_when_missing(monkeypatch) -> None:
     monkeypatch.delenv("HORUS_SKIP_SETUP", raising=False)
     monkeypatch.setattr(cli, "check_assets", lambda: missing)
     monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: True)
+    monkeypatch.setattr(cli, "_depth_package_ready", lambda: True)
     monkeypatch.setattr(cli, "_download_assets_with_progress", lambda: calls.append(True) or missing)
 
     args = cli._build_parser().parse_args(["studio"])
@@ -122,6 +144,7 @@ def test_maybe_auto_setup_skips_when_ready_or_opted_out(monkeypatch) -> None:
 
     monkeypatch.setattr(cli, "check_assets", lambda: ready)
     monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: True)
+    monkeypatch.setattr(cli, "_depth_package_ready", lambda: True)
     cli._maybe_auto_setup_for_studio(cli._build_parser().parse_args(["studio"]))
     assert calls == []
     assert model_calls == []
@@ -185,6 +208,50 @@ def test_maybe_auto_setup_downloads_missing_autonomy_models_automatically(monkey
     assert model_calls == ["sam2.1-hiera-small"]
 
 
+def test_maybe_auto_setup_installs_missing_depth_package(monkeypatch) -> None:
+    from horus.bootstrap import AssetStatus
+
+    ready = {
+        "sitl": AssetStatus("sitl", True, None, "cache", True, "ok"),
+        "yolov8n": AssetStatus("yolov8n", True, None, "cache", True, "ok"),
+    }
+    model_calls: list[str] = []
+    monkeypatch.delenv("HORUS_SKIP_SETUP", raising=False)
+    monkeypatch.setattr(cli, "check_assets", lambda: ready)
+    monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: True)
+    monkeypatch.setattr(cli, "_depth_package_ready", lambda: False)
+    monkeypatch.setattr(cli, "_configured_sam2_size", lambda: "sam2.1-hiera-small")
+    monkeypatch.setattr(
+        cli,
+        "_download_autonomy_models_with_progress",
+        lambda *, sam2_size="sam2.1-hiera-small": model_calls.append(sam2_size) or {},
+    )
+
+    cli._maybe_auto_setup_for_studio(cli._build_parser().parse_args(["studio"]))
+    assert model_calls == ["sam2.1-hiera-small"]
+
+
+def test_download_autonomy_models_also_ensures_depth_package(monkeypatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "horus.autonomy.local_models.setup_autonomy_models",
+        lambda **_kw: {"models_dir": "/tmp/models", "downloaded": [], "skipped": []},
+    )
+    monkeypatch.setattr(
+        "horus.autonomy.local_models.ensure_depth_package",
+        lambda **_kw: calls.append("package") or {
+            "ok": True,
+            "action": "none",
+            "detail": "depth-anything-3 ready",
+        },
+    )
+
+    result = cli._download_autonomy_models_with_progress()
+
+    assert calls == ["package"]
+    assert result["depth_package"]["ok"] is True
+
+
 def test_horus_setup_default_downloads_assets_and_vision_models(monkeypatch) -> None:
     from horus.bootstrap import AssetStatus
 
@@ -198,6 +265,11 @@ def test_horus_setup_default_downloads_assets_and_vision_models(monkeypatch) -> 
         cli,
         "_download_autonomy_models_with_progress",
         lambda *, sam2_size="sam2.1-hiera-small": calls.append(("vision", sam2_size)) or {},
+    )
+    monkeypatch.setattr(
+        cli,
+        "_ensure_torch_runtime",
+        lambda: {"ok": True, "action": "none", "detail": "CUDA ready"},
     )
     monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: True)
 

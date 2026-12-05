@@ -173,7 +173,7 @@ export function VisualStage({
           <canvas
             ref={canvasRef}
             aria-label={
-              mode === "3d" ? "3D World Spectator Camera" : mode === "depth" ? "Depth Anything view" : "Drone camera"
+              mode === "3d" ? "3D World Spectator Camera" : mode === "depth" ? "Depth Anything 3 view" : "Drone camera"
             }
             style={mode === "3d" ? { touchAction: "none" } : undefined}
             className={`h-full w-full rounded-[6px] object-contain ${hasCanvasFrame ? "block" : "hidden"}`}

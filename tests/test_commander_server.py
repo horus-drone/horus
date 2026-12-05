@@ -271,7 +271,6 @@ class _DisplaySession:
                 _block(type="image", data="/9j/AAAA", mimeType="image/jpeg"),
                 _block(type="text", text=json.dumps({
                     "frame_id": 4, "depth_seq": 2, "depth_fps": 9.5, "max_range_m": 40.0,
-                    "environment_mode": "outdoor",
                 })),
             ])
         if name in {"get_map_index", "get_map_tile"}:

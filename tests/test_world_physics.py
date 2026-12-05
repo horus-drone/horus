@@ -48,6 +48,25 @@ def test_spectator_camera_pose_and_heading(tmp_path: Path) -> None:
     np.testing.assert_allclose(world.data.cam_xpos[camera_id], [3 * math.sqrt(3) - 2, 5, 5], atol=1e-9)
 
 
+def test_gimbal_advances_continuously_on_camera_pose(tmp_path: Path) -> None:
+    import time as _time
+
+    world = MuJoCoQuadWorld(build_scene_bundle("indoor_sar", tmp_path / "assets"))
+    world.set_gimbal(-15.0, 0.0)
+    world.set_gimbal_target(-15.0, 30.0)
+    world.advance_gimbal(0.1)
+    _p, yaw_after_step = world.gimbal_angles()
+    assert 0.0 < yaw_after_step <= 12.0
+
+    # Simulate time passing until the next rendered camera pose: applying the
+    # camera pose must advance the servo by the elapsed interval, not reuse
+    # the stale angle from the last sensor tick.
+    world._gimbal_last_advance_ts = _time.monotonic() - 0.1
+    world._apply_camera_poses()
+    _p2, yaw_after_apply = world.gimbal_angles()
+    assert yaw_after_step < yaw_after_apply <= 30.0
+
+
 def test_servo_frame_decode_and_sitl_state_encode(tmp_path: Path) -> None:
     pwms16 = [1500] * 16
     pkt16 = struct.pack("<HHI16H", MAGIC_16, 800, 42, *pwms16)

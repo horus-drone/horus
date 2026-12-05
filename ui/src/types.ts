@@ -1,7 +1,6 @@
 export type NavId = "flight" | "worlds" | "settings" | "system" | "bench";
 export type SettingsTab = "engine" | "general" | "ai" | "mcp" | "phone";
 export type ControlSystemMode = "classic" | "autonomy";
-export type EnvironmentMode = "indoor" | "outdoor";
 export type GroundingProviderName = "agent" | "moondream" | "gemini" | "local";
 export type Sam2ModelSize = "sam2.1-hiera-tiny" | "sam2.1-hiera-small" | "sam2.1-hiera-base-plus";
 export type LocalVlmMode = "managed" | "external";
@@ -125,13 +124,13 @@ export interface AutonomyReadinessItem {
 
 export interface AutonomyStatus {
   control_system: ControlSystemMode;
-  environment_mode: EnvironmentMode;
   grounding_provider?: GroundingProviderName;
   sam2_size?: Sam2ModelSize;
   active?: boolean;
   ready?: boolean;
   error?: string | null;
   vision_fps?: number;
+  tracker_fps?: number;
   depth_fps?: number;
   loop_hz?: number;
   vram_mb?: number;
@@ -215,6 +214,8 @@ export interface AutonomyStatus {
     ready: boolean;
     models_dir: string;
     items: AutonomyReadinessItem[];
+    warnings?: string[];
+    accelerator?: Record<string, unknown>;
   };
   limits?: {
     max_calls_per_skill: number;
@@ -380,9 +381,11 @@ export interface StudioSettingsData {
   link_loss_rth_delay_s: number;
   default_gimbal_pitch_deg: number;
   camera_max_fps: number;
+  camera_hfov_deg?: number;
   detector_max_fps?: number;
   open_vocab_hz: number;
   perception_render_width_px?: number;
+  depth_process_res?: number;
   perception_point_compensation?: boolean;
   perception_yolo_enabled?: boolean;
   perception_reid_enabled?: boolean;
@@ -396,7 +399,6 @@ export interface StudioSettingsData {
   grounder_url: string;
   grounder_backend?: string;
   control_system?: ControlSystemMode;
-  environment_mode?: EnvironmentMode;
   autonomy_grounding_provider?: GroundingProviderName;
   autonomy_sam2_size?: Sam2ModelSize;
   autonomy_local_mode?: LocalVlmMode;

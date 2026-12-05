@@ -183,7 +183,7 @@ def list_candidates(ctx: ToolContext, passive: bool = False) -> list[Any]:
 
 
 def get_depth_frame(ctx: ToolContext, passive: bool = False) -> list[Any]:
-    """Return the latest Depth Anything V2 map as a colorized JPEG for the depth view.
+    """Return the latest Depth Anything 3 map as a colorized JPEG for the depth view.
 
     This is a display read: it never counts as AI contact and never changes the tracker.
     Only Autonomous Vision Mode produces a depth map, so classic mode raises a tool error.

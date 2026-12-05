@@ -49,23 +49,6 @@ def _require_autonomy(ctx: ToolContext):
     return mgr
 
 
-async def set_environment_mode(ctx: ToolContext, mode: Literal["indoor", "outdoor"]) -> str:
-    """Switch the depth and safety profile: indoor (slow, tight) or outdoor (faster, wider)."""
-    mgr = _require_autonomy(ctx)
-    if mgr is None:
-        return to_json({
-            "status": "error",
-            "error_kind": "wrong_mode",
-            "message": "Switch Flight Control Engine to Autonomous Vision Mode in Settings -> Flight Control Engine.",
-        })
-    target = await asyncio.to_thread(mgr.set_environment_mode, mode)
-    return to_json({
-        "status": "success",
-        "environment_mode": target,
-        "message": f"Environment mode set to {target}.",
-    })
-
-
 async def look_around(
     ctx: ToolContext,
     num_views: int = 4,
@@ -447,10 +430,11 @@ def capture_snapshot(
     mgr.vision.pin_frame(snap.frame_id)
     h, w = snap.bgr_frame.shape[:2]
     target = snap.locked_target
-    # Agent snapshots are clean: no grid, numbers, border or padding.
+    # Agent snapshots are clean: no grid, numbers, border or padding. Render the exact
+    # SAM processed frame so the pixels and the locked box always belong together.
     if include_hud:
-        rendered = mgr.render_latest_frame(hud=True, coord_grid=False)
-        jpeg = rendered[0] if rendered else render_target_snapshot_jpeg(snap.bgr_frame, target)
+        phase = "locked" if target is not None else "idle"
+        jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase=phase, show_status=True)
     elif target is not None:
         jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase="locked")
     else:
@@ -521,7 +505,6 @@ def capture_snapshot(
         "airborne": airborne,
         "frame_id": snap.frame_id,
         "image_size": [int(w), int(h)],
-        "environment_mode": snap.environment_mode,
         "clearance_m": None if snap.clearance_m is None else round(snap.clearance_m, 2),
         "heading_deg": None if heading_deg is None else round(float(heading_deg), 1),
         "gimbal_yaw_deg": None if gimbal_yaw_deg is None else round(float(gimbal_yaw_deg), 1),
@@ -560,7 +543,6 @@ def capture_snapshot(
 
 
 def register(mcp: Any, ctx: ToolContext) -> None:
-    ctx.tool(set_environment_mode)
     ctx.tool(stop_and_hover)
     ctx.tool(clear_target_lock)
     ctx.tool(get_drone_state)

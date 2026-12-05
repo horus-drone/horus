@@ -26,7 +26,8 @@ same block.
 
 **Autonomous Vision Mode** (`horus/autonomy/`, `horus/mcp_server/autonomy.py`, `horus/mcp_server/guidance.py`)
 pairs a 20 Hz `GUIDED` flight/safety controller (`AutonomyFlightController`) with streaming GPU `DAM4SAM`
-(`SAM 2.1`) + periodic calibrated `Depth-Anything-V2-Metric-*-Small-hf` (stride 3 default, sampled inside eroded masks) +
+(`SAM 2.1`) + demand-driven `Depth Anything 3 Metric Large` (on while a target is locked, an agent measures,
+or the Studio depth view is open; sampled inside eroded masks) +
 a one-shot `approach_target(point=[x, y], description=..., stop_distance_m=..., max_distance_m=..., max_travel_m=...)`
 contract with a hard `>= 1.0 m` minimum standoff (`1.8 m` indoor / `2.5 m` outdoor for people),
 and the explicit find contract `capture_snapshot -> lock_target(point, frame_id, coord_space="norm") ->
@@ -778,7 +779,7 @@ Steps:
    or clears the lock. Three consecutive mismatches trigger one re-anchor attempt; a failed attempt
    keeps the existing SAM 2.1 track.
 6. **Cold-start safety.** The built-in world adapter waits up to `150 s` for the Drone board,
-   because Autonomous Vision Mode loads SAM 2.1 + Depth Anything V2 before the board binds its
+   because Autonomous Vision Mode loads SAM 2.1 + Depth Anything 3 Metric Large before the board binds its
    HTTP port; the old `30 s` limit failed a cold session even though the board was healthy.
 
 **Phase 14 done when:** the autonomy and MCP test files pass; a live Agent Vision run can go

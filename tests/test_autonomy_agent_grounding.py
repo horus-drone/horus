@@ -60,7 +60,6 @@ class _FakeVision:
             perception_latency_ms=8.0,
             vision_fps=45.0,
             depth_fps=15.0,
-            environment_mode="indoor",
         )
 
     def start(self) -> None:
@@ -163,6 +162,15 @@ class _FakeVision:
         self._snap.locked_target = self._locked
         return self._snap
 
+    def ensure_depth_snapshot(self, **_kw) -> VisionSnapshot:
+        return self.latest_snapshot()
+
+    def request_depth(self, *_a, **_kw) -> None:
+        pass
+
+    def request_depth_view(self) -> None:
+        pass
+
     def pin_frame(self, frame_id: int) -> bool:
         return True
 
@@ -172,7 +180,6 @@ class _FakeVision:
             "depth_fps": 15.0,
             "perception_latency_ms": 8.0,
             "vram_mb": 0.0,
-            "environment_mode": self._env,
             "locked_track_id": self._locked.track_id if self._locked else None,
             "tracking_score": self._locked.tracking_score if self._locked else None,
             "tracking_health": self._locked.health if self._locked else None,
@@ -455,7 +462,13 @@ def test_agent_mode_locate_and_lock_and_target_lost_handover(monkeypatch) -> Non
     ctrl.close()
 
 
-def test_control_mode_manager_and_mcp_tools_expose_agent_vision(tmp_path: Path) -> None:
+def test_control_mode_manager_and_mcp_tools_expose_agent_vision(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "horus.autonomy.control_mode_manager.check_autonomy_readiness",
+        lambda **kw: {"ready": True, "items": [], "models_dir": str(tmp_path)},
+    )
     store = StudioSettingsStore(tmp_path)
     st = store.load_settings()
     assert st.autonomy_grounding_provider == "agent"
@@ -676,7 +689,11 @@ def test_zoom_frame_magnifies_and_maps_back_to_the_original_frame() -> None:
     ctrl.close()
 
 
-def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path) -> None:
+def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "horus.autonomy.control_mode_manager.check_autonomy_readiness",
+        lambda **kw: {"ready": True, "items": [], "models_dir": str(tmp_path)},
+    )
     assert "measure_distance" in AUTONOMY_TOOLS
     assert "zoom_frame" in AUTONOMY_TOOLS
     store = StudioSettingsStore(tmp_path)

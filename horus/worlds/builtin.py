@@ -18,7 +18,7 @@ from horus.bootstrap import (
     resolve_sitl_binary,
 )
 from horus.studio.settings import StudioSettings
-from horus.world.scenes import SCENE_NAMES, SCENE_SPECS
+from horus.world.scenes import DRONE_CAMERA_HFOV_DEG, SCENE_NAMES, SCENE_SPECS
 from horus.world.sitl import compose_sitl_parms, resolve_default_parm
 from horus.worlds.base import (
     WorldAdapter,
@@ -33,7 +33,7 @@ from horus.worlds.base import (
     wait_for_process_port,
 )
 
-# Autonomous Vision Mode loads SAM 2.1 + Depth Anything V2 before the Drone board binds its
+# Autonomous Vision Mode loads SAM 2.1 + Depth Anything 3 before the Drone board binds its
 # HTTP port, and a cold CUDA load can take well over a minute. Classic mode binds in a few
 # seconds, so this only affects the autonomy path.
 MCP_BOARD_START_TIMEOUT_S = 150.0
@@ -63,7 +63,7 @@ def builtin_sim_config(
             "arrival_tolerance_m": st.arrival_tolerance_m,
             "command_ttl_s": st.command_ttl_s,
             "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
-            "camera_horizontal_fov_deg": 101.4,
+            "camera_horizontal_fov_deg": DRONE_CAMERA_HFOV_DEG,
             "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
             "telemetry_max_age_s": st.telemetry_max_age_s,
             "precision_landing_stall_s": st.precision_landing_stall_s,
@@ -254,9 +254,9 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
                 "HORUS_MCP_TOKEN": mcp_token,
                 "HORUS_RUN_DIR": str(ctx.run_dir / "mcp_run"),
                 "HORUS_CONTROL_SYSTEM": st.control_system,
-                "HORUS_ENVIRONMENT_MODE": st.environment_mode,
                 "HORUS_GROUNDING_PROVIDER": st.autonomy_grounding_provider,
                 "HORUS_SAM2_SIZE": st.autonomy_sam2_size,
+                "HORUS_DEPTH_PROCESS_RES": str(st.depth_process_res),
                 "HORUS_AUTONOMY_LOCAL_MODE": st.autonomy_local_mode,
                 "HORUS_AUTONOMY_LOCAL_MODEL_DIR": st.autonomy_local_model_dir,
                 "HORUS_AUTONOMY_LOCAL_BASE_URL": st.autonomy_local_base_url,

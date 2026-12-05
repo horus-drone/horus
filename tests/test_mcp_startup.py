@@ -719,7 +719,7 @@ def test_depth_frame_tool_serves_the_board_rendered_map_and_reports_unavailable(
     from horus.mcp_server import perception
 
     jpeg = b"\xff\xd8\xff\xd9"
-    meta = {"frame_id": 3, "depth_fps": 9.5, "max_range_m": 40.0, "environment_mode": "outdoor"}
+    meta = {"frame_id": 3, "depth_fps": 9.5, "max_range_m": 40.0}
 
     class _Manager:
         def render_latest_depth(self):

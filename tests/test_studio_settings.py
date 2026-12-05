@@ -304,7 +304,7 @@ def test_stale_base_url_isolated_and_live_settings_rebinds_commander(tmp_path: P
 def test_legacy_robotics_settings_migrate_to_autonomy() -> None:
     migrated = StudioSettings.from_dict({
         "control_system": "gemini_robotics",
-        "environment_mode": "outdoor",
+        "camera_hfov_deg": 96.0,
         "robotics_grounding_provider": "moondream",
         "robotics_sam2_size": "tiny",
         "robotics_local_mode": "external",
@@ -319,7 +319,7 @@ def test_legacy_robotics_settings_migrate_to_autonomy() -> None:
         "custom_system_prompt_robotics": "Follow carefully",
     })
     assert migrated.control_system == "autonomy"
-    assert migrated.environment_mode == "outdoor"
+    assert migrated.camera_hfov_deg == 96.0
     assert migrated.autonomy_grounding_provider == "moondream"
     assert migrated.autonomy_sam2_size == "sam2.1-hiera-tiny"
     assert migrated.autonomy_local_mode == "external"

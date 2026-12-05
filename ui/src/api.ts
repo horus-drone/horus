@@ -7,7 +7,6 @@ import type {
   CapabilityItem,
   ControlSystemMode,
   DroneState,
-  EnvironmentMode,
   GeminiKeyStatus,
   GeminiKeyTestResult,
   GroundingKeyStatus,
@@ -193,12 +192,11 @@ export const horusApi = {
     apiJson<AutonomyStatus>("/api/studio/autonomy/status", token),
   setAutonomyMode: (
     token: string,
-    payload: { control_system?: ControlSystemMode; environment_mode?: EnvironmentMode },
+    payload: { control_system?: ControlSystemMode },
   ) =>
     apiJson<{
       ok: boolean;
       control_system: ControlSystemMode;
-      environment_mode: EnvironmentMode;
       autonomy?: AutonomyStatus;
     }>("/api/studio/autonomy/mode", token, {
       method: "POST",

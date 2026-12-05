@@ -1,11 +1,10 @@
-"""System 1 local perception: DAM4SAM (SAM 2.1) + CUDA Depth Anything V2 Metric Small + Modern HUD."""
+"""System 1 local perception: DAM4SAM (SAM 2.1) + Depth Anything 3 Metric Large + Modern HUD."""
 
 from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
-import gc
 import logging
 import math
 import os
@@ -16,20 +15,34 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 import cv2
 import numpy as np
 
+from horus.accelerator import (
+    accelerator_info,
+    configure_accelerator,
+    describe_accelerator,
+    is_oom_error,
+    release_accelerator_memory,
+    reset_peak_memory,
+    select_device,
+    select_dtype,
+)
+from horus.autonomy.depth_models import (
+    DA3_MAX_DEPTH_M,
+    DA3_MIN_DEPTH_M,
+    DEPTH_MODEL_ID,
+    load_depth_model_offline,
+    predict_depth_meters,
+    resolve_depth_model_path,
+    resolve_depth_process_res,
+)
 from horus.autonomy.models import (
     DEFAULT_SAM2_SIZE,
     cuda_vram_mb,
-    load_depth_model_offline,
     normalize_sam2_size,
-    resolve_depth_model_path,
     resolve_autonomy_models_dir,
 )
 
 logger = logging.getLogger(__name__)
 
-_IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-_IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-_VRAM_BUDGET_MB = 3000.0
 _ERODE_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
 # BGR palette for modern clean HUD states
@@ -71,6 +84,10 @@ class TrackedTarget:
     seed_match_score: float | None = None
     seed_area_ratio: float | None = None
     seed_stale: bool = False
+    # Fused target position in NED metres (north, east, up) at capture time,
+    # when depth and vehicle pose were available. The gimbal follower uses it
+    # to predict the target bearing continuously between SAM updates.
+    world_pos: tuple[float, float, float] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -104,6 +121,8 @@ class TrackedTarget:
             d["last_seen_bearing_deg"] = round(float(self.last_seen_bearing_deg), 1)
         if self.offscreen_direction is not None:
             d["offscreen_direction"] = self.offscreen_direction
+        if self.world_pos is not None:
+            d["world_pos"] = [round(float(v), 2) for v in self.world_pos]
         return d
 
     def to_candidate_dict(self) -> dict[str, Any]:
@@ -129,15 +148,36 @@ class VisionSnapshot:
     perception_latency_ms: float
     vision_fps: float
     depth_fps: float
-    environment_mode: Literal["indoor", "outdoor"]
     capture_heading_deg: float | None = None
     capture_gimbal_pitch_deg: float | None = None
     capture_gimbal_yaw_deg: float | None = None
-    depth_scale: float = 1.0
 
     @property
     def objects(self) -> tuple[TrackedTarget, ...]:
         return (self.locked_target,) if self.locked_target is not None else ()
+
+
+@dataclass(slots=True)
+class LiveFrame:
+    """One camera frame for the live view, decoupled from DAM4SAM processing.
+
+    The camera stream publishes every raw frame here so the video keeps its source
+    frame rate while SAM 2.1 runs in the background. ``bbox_xyxy`` is the last known
+    target box shifted onto this frame with the current camera attitude, so the
+    overlay follows gimbal and vehicle motion between SAM updates.
+    """
+
+    frame_id: int
+    timestamp: float
+    bgr_frame: np.ndarray
+    locked_target: TrackedTarget | None
+    bbox_xyxy: tuple[float, float, float, float] | None
+    clearance_m: float | None
+    depth_map_m: np.ndarray | None
+    capture_heading_deg: float | None = None
+    capture_gimbal_pitch_deg: float | None = None
+    capture_gimbal_yaw_deg: float | None = None
+    capture_pose: tuple[float, float, float] | None = None
 
 
 def wrap_angle_deg(deg: float) -> float:
@@ -172,123 +212,6 @@ def pixel_offset_to_angles_deg(
     return float(dx_deg), float(dy_deg)
 
 
-class DepthScaleCalibrator:
-    """Calibrates monocular Depth Anything V2 scale against camera FOV, ToF hits, and EKF motion."""
-
-    def __init__(self) -> None:
-        env_override = os.environ.get("HORUS_DEPTH_SCALE", "").strip()
-        self._override: float | None = None
-        if env_override:
-            try:
-                val = float(env_override)
-                if math.isfinite(val) and 0.15 <= val <= 2.0:
-                    self._override = val
-            except ValueError:
-                self._override = None
-        self._scales: dict[str, float] = {}
-        self._observations: dict[str, int] = {"indoor": 0, "outdoor": 0}
-
-    def optical_prior(self, environment: str, *, width: int, height: int, hfov_deg: float) -> float:
-        if self._override is not None:
-            return self._override
-        if str(environment).strip().lower() != "outdoor":
-            return 1.0
-        vfov_deg = compute_vfov_deg(hfov_deg, width, height)
-        if vfov_deg <= 50.0:
-            return 1.0
-        # Outdoor Virtual KITTI metric depth was trained near ~44 deg vFOV (~22 deg half-angle);
-        # wide-angle drone cameras over-estimate metric depth roughly linearly with tan(vfov/2).
-        ref_tan = math.tan(math.radians(22.0))
-        cam_tan = math.tan(math.radians(vfov_deg * 0.5))
-        return max(0.35, min(1.0, ref_tan / max(1e-4, cam_tan)))
-
-    def scale_for(self, environment: str, *, width: int = 640, height: int = 480, hfov_deg: float = 101.4) -> float:
-        if self._override is not None:
-            return self._override
-        env = "outdoor" if str(environment).strip().lower() == "outdoor" else "indoor"
-        if env not in self._scales:
-            self._scales[env] = self.optical_prior(env, width=width, height=height, hfov_deg=hfov_deg)
-        return self._scales[env]
-
-    def reset(self, environment: str | None = None) -> None:
-        if environment is None:
-            self._scales.clear()
-            self._observations = {"indoor": 0, "outdoor": 0}
-        else:
-            env = "outdoor" if str(environment).strip().lower() == "outdoor" else "indoor"
-            self._scales.pop(env, None)
-            self._observations[env] = 0
-
-    def update_from_rangefinder(
-        self,
-        environment: str,
-        rf_m: float,
-        *,
-        raw_depth_map: np.ndarray,
-        g_pitch_deg: float,
-        g_yaw_deg: float,
-        hfov_deg: float,
-    ) -> float:
-        env = "outdoor" if str(environment).strip().lower() == "outdoor" else "indoor"
-        h, w = raw_depth_map.shape[:2]
-        scale = self.scale_for(env, width=w, height=h, hfov_deg=hfov_deg)
-        if self._override is not None:
-            return scale
-        if not (0.25 <= float(rf_m) <= 3.80):
-            return scale
-        if abs(float(g_yaw_deg)) > 22.0 or not (-25.0 <= float(g_pitch_deg) <= 15.0):
-            return scale
-
-        vfov_deg = compute_vfov_deg(hfov_deg, w, h)
-        u = 0.5 + math.tan(math.radians(-float(g_yaw_deg))) / (2.0 * math.tan(math.radians(hfov_deg * 0.5)))
-        v = 0.5 - math.tan(math.radians(-float(g_pitch_deg))) / (2.0 * math.tan(math.radians(vfov_deg * 0.5)))
-        if not (0.15 <= u <= 0.85 and 0.15 <= v <= 0.85):
-            return scale
-
-        cx = int(round(u * w))
-        cy = int(round(v * h))
-        rx = max(4, int(round(0.05 * w)))
-        ry = max(4, int(round(0.05 * h)))
-        patch = raw_depth_map[max(0, cy - ry) : min(h, cy + ry), max(0, cx - rx) : min(w, cx + rx)]
-        vals = patch[np.isfinite(patch) & (patch > 0.2)]
-        if vals.size < 10:
-            return scale
-        raw_m = float(np.median(vals))
-        sample_scale = float(rf_m) / max(0.2, raw_m)
-        if not (0.20 <= sample_scale <= 1.50):
-            return scale
-        alpha = 0.28 if self._observations.get(env, 0) < 4 else 0.18
-        new_scale = max(0.20, min(1.50, (1.0 - alpha) * scale + alpha * sample_scale))
-        self._scales[env] = new_scale
-        self._observations[env] = self._observations.get(env, 0) + 1
-        return new_scale
-
-    def update_from_motion_parallax(
-        self,
-        environment: str,
-        delta_along_ray_m: float,
-        delta_raw_depth_m: float,
-        *,
-        width: int = 640,
-        height: int = 480,
-        hfov_deg: float = 101.4,
-    ) -> float:
-        env = "outdoor" if str(environment).strip().lower() == "outdoor" else "indoor"
-        scale = self.scale_for(env, width=width, height=height, hfov_deg=hfov_deg)
-        if self._override is not None:
-            return scale
-        if delta_along_ray_m < 1.0 or delta_raw_depth_m < 0.4:
-            return scale
-        sample_scale = float(delta_along_ray_m) / float(delta_raw_depth_m)
-        if not (0.20 <= sample_scale <= 1.50):
-            return scale
-        alpha = 0.32 if self._observations.get(env, 0) < 4 else 0.22
-        new_scale = max(0.20, min(1.50, (1.0 - alpha) * scale + alpha * sample_scale))
-        self._scales[env] = new_scale
-        self._observations[env] = self._observations.get(env, 0) + 1
-        return new_scale
-
-
 def sample_region_depth(depth_map_m: np.ndarray | None, mask: np.ndarray | None) -> float | None:
     """Sample median metric depth over boolean `mask`."""
     if depth_map_m is None or mask is None:
@@ -299,14 +222,14 @@ def sample_region_depth(depth_map_m: np.ndarray | None, mask: np.ndarray | None)
     else:
         resized = mask.astype(bool, copy=False)
     vals = depth_map_m[resized]
-    vals = vals[np.isfinite(vals) & (vals > 0.05)]
+    vals = vals[np.isfinite(vals) & (vals > 0.0)]
     if vals.size == 0:
         return None
     return float(np.median(vals))
 
 
 def sample_mask_depth(depth_map_m: np.ndarray | None, mask: np.ndarray | None) -> float | None:
-    """Sample median Depth Anything V2 distance strictly inside the eroded SAM 2.1 target mask."""
+    """Sample median Depth Anything 3 distance strictly inside the eroded SAM 2.1 target mask."""
     if depth_map_m is None or mask is None:
         return None
     bool_mask = np.asarray(mask, dtype=bool)
@@ -326,21 +249,21 @@ def compute_advisory_corridor_depth(depth_map_m: np.ndarray | None) -> float | N
     y1, y2 = int(0.30 * h), max(int(0.30 * h) + 1, int(0.70 * h))
     x1, x2 = int(0.30 * w), max(int(0.30 * w) + 1, int(0.70 * w))
     roi = depth_map_m[y1:y2, x1:x2]
-    vals = roi[np.isfinite(roi) & (roi > 0.05)]
+    vals = roi[np.isfinite(roi) & (roi > 0.0)]
     if vals.size == 0:
         return None
     return float(np.percentile(vals, 10))
 
 
 def estimate_clearance_m(depth_map_m: np.ndarray | None) -> float | None:
-    """Median open-space clearance over central 50% of Depth Anything V2 output."""
+    """Median open-space clearance over central 50% of Depth Anything 3 output."""
     if depth_map_m is None or depth_map_m.size == 0:
         return None
     h, w = depth_map_m.shape[:2]
     y1, y2 = int(0.25 * h), max(int(0.25 * h) + 1, int(0.75 * h))
     x1, x2 = int(0.25 * w), max(int(0.25 * w) + 1, int(0.75 * w))
     roi = depth_map_m[y1:y2, x1:x2]
-    vals = roi[np.isfinite(roi) & (roi > 0.05)]
+    vals = roi[np.isfinite(roi) & (roi > 0.0)]
     if vals.size == 0:
         return None
     return float(np.median(vals))
@@ -351,7 +274,7 @@ def sample_point_depth(
     point_norm: tuple[float, float],
     patch_radius_frac: float = 0.015,
 ) -> dict[str, float | int] | None:
-    """Sample Depth Anything V2 distance statistics around a normalized `(x, y)` point."""
+    """Sample Depth Anything 3 distance statistics around a normalized `(x, y)` point."""
     if depth_map_m is None or depth_map_m.size == 0:
         return None
     h, w = depth_map_m.shape[:2]
@@ -361,7 +284,7 @@ def sample_point_depth(
     x1, x2 = max(0, px - rad), min(w, px + rad + 1)
     y1, y2 = max(0, py - rad), min(h, py + rad + 1)
     roi = depth_map_m[y1:y2, x1:x2]
-    vals = roi[np.isfinite(roi) & (roi > 0.05)]
+    vals = roi[np.isfinite(roi) & (roi > 0.0)]
     if vals.size == 0:
         return None
     return {
@@ -376,7 +299,7 @@ def sample_bbox_depth(
     depth_map_m: np.ndarray | None,
     bbox_norm: tuple[float, float, float, float],
 ) -> dict[str, float | int] | None:
-    """Sample Depth Anything V2 distance statistics inside the eroded core of a normalized bbox."""
+    """Sample Depth Anything 3 distance statistics inside the eroded core of a normalized bbox."""
     if depth_map_m is None or depth_map_m.size == 0:
         return None
     h, w = depth_map_m.shape[:2]
@@ -400,7 +323,7 @@ def sample_bbox_depth(
     else:
         roi = depth_map_m[py1:py2, px1:px2]
 
-    vals = roi[np.isfinite(roi) & (roi > 0.05)]
+    vals = roi[np.isfinite(roi) & (roi > 0.0)]
     if vals.size == 0:
         return None
     return {
@@ -1023,7 +946,7 @@ def render_depth_measurements_jpeg(
     coord_grid: bool = False,
     quality: int = 85,
 ) -> bytes:
-    """Render Depth Anything V2 point/bbox distance markers and optional 3D separation overlay."""
+    """Render Depth Anything 3 point/bbox distance markers and optional 3D separation overlay."""
     canvas = bgr_frame.copy()
     if coord_grid:
         draw_coord_grid(canvas)
@@ -1145,37 +1068,15 @@ def build_compass_panorama(
     return buf.tobytes()
 
 
-def preprocess_depth_tensor(bgr_frame: np.ndarray, *, target_size: int = 518) -> Any:
-    """Fast offline image preprocessing matching DepthAnythingV2 DPTImageProcessor."""
-    import torch
-
-    h, w = bgr_frame.shape[:2]
-    scale = float(target_size) / float(min(h, w))
-    new_h = max(14, int(round(h * scale / 14.0)) * 14)
-    new_w = max(14, int(round(w * scale / 14.0)) * 14)
-    if max(new_h, new_w) > int(target_size * 1.4):
-        s2 = float(target_size) / float(max(h, w))
-        new_h = max(14, int(round(h * s2 / 14.0)) * 14)
-        new_w = max(14, int(round(w * s2 / 14.0)) * 14)
-    rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
-    resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
-    arr = resized.astype(np.float32) / 255.0
-    arr = (arr - _IMAGENET_MEAN) / _IMAGENET_STD
-    tensor = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0)
-    return tensor
-
-
 class VisionEngine:
-    """System 1 perception: DAM4SAM (SAM 2.1) + CUDA Depth Anything V2 Metric Small + Modern HUD."""
+    """System 1 perception: DAM4SAM (SAM 2.1) + Depth Anything 3 Metric Large + Modern HUD."""
 
     def __init__(
         self,
         *,
-        environment_mode: Literal["indoor", "outdoor"] = "indoor",
         models_dir: str | None = None,
         sam2_size: str = DEFAULT_SAM2_SIZE,
-        depth_stride: int | None = None,
-        keep_both_depth: bool | None = None,
+        depth_process_res: int | str | None = None,
         hfov_deg: float = 114.6,
         device: str | None = None,
         tracker_factory: Callable[[], Any] | None = None,
@@ -1186,34 +1087,24 @@ class VisionEngine:
     ) -> None:
         self._models_dir = resolve_autonomy_models_dir(models_dir)
         self._sam2_size = normalize_sam2_size(sam2_size)
-        self._environment: Literal["indoor", "outdoor"] = (
-            "outdoor" if str(environment_mode).strip().lower() == "outdoor" else "indoor"
+        self._depth_process_res = resolve_depth_process_res(depth_process_res)
+        self._depth_locked_interval_s = max(
+            0.0, float(os.environ.get("HORUS_DEPTH_LOCKED_INTERVAL_S", "0.5"))
         )
-        self._depth_stride = max(
-            1,
-            int(depth_stride if depth_stride is not None else os.environ.get("HORUS_DEPTH_STRIDE", "3")),
-        )
-        # Depth view color range in metres. 0 means the loaded model's configured max_depth
-        # (20 m indoor / 80 m outdoor by default), so the label always matches the model.
-        view_range_env = os.environ.get("HORUS_DEPTH_VIEW_RANGE_M", "").strip()
-        try:
-            self._depth_view_range_m = max(0.0, float(view_range_env)) if view_range_env else 0.0
-        except ValueError:
-            self._depth_view_range_m = 0.0
-        env_keep_both = os.environ.get("HORUS_DEPTH_KEEP_BOTH", "true").strip().lower()
-        self._keep_both = (
-            bool(keep_both_depth)
-            if keep_both_depth is not None
-            else env_keep_both not in {"0", "false", "no"}
+        self._depth_view_hold_s = max(
+            0.5, float(os.environ.get("HORUS_DEPTH_VIEW_HOLD_S", "2.0"))
         )
         self._hfov_deg = float(hfov_deg)
-        self._device = device or "cuda:0"
+        try:
+            selected_device = select_device(device)
+        except Exception:
+            selected_device = device or "cpu"
+        self._device = str(selected_device)
         self._tracker_factory = tracker_factory
         self._load_depth_enabled = bool(load_depth)
         self._event_callback = event_callback
         self._attitude_provider = attitude_provider
         self._pose_provider = pose_provider
-        self._depth_calibrator = DepthScaleCalibrator()
 
         self._lock = threading.RLock()
         self._model_lock = threading.RLock()
@@ -1228,24 +1119,38 @@ class VisionEngine:
             tuple[float, float, float] | None,
         ] | None = None
 
-        self._depth_models: dict[str, tuple[Any, float]] = {}
+        self._depth_model: Any | None = None
+        self._depth_device = self._device
+        self._depth_dtype: Any | None = None
         self._depth_residency_mode = "unloaded"
         self._depth_executor: ThreadPoolExecutor | None = None
-        self._depth_future: Future[tuple[str, np.ndarray | None, np.ndarray | None]] | None = None
+        self._depth_future: Future[np.ndarray | None] | None = None
+        # Depth is demand-driven: a locked target, an agent measurement, or the Studio
+        # depth view turns it on; otherwise the GPU stays free for DAM4SAM.
+        self._depth_demand_until = 0.0
+        self._depth_view_until = 0.0
+        self._depth_last_submit_ts = 0.0
+        self._depth_failure_until = 0.0
+        self._depth_pending_bgr: np.ndarray | None = None
         self._models_loaded = False
 
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._latest_snapshot: VisionSnapshot | None = None
+        # The live view is published on every camera frame, not only after SAM finishes,
+        # so locking a target never throttles the camera stream.
+        self._latest_live_frame: LiveFrame | None = None
+        self._last_clearance_m: float | None = None
         self._last_raw_depth_map: np.ndarray | None = None
         self._last_depth_map: np.ndarray | None = None
         self._recent_frames: deque[tuple[int, float, np.ndarray, np.ndarray | None]] = deque(maxlen=12)
         # Frames actually returned to an agent. The live ring holds <1 s at 30 fps, while an
         # agent needs the exact inspected frame seconds later when it calls lock_target.
         self._pinned_frames: deque[tuple[int, float, np.ndarray, np.ndarray | None]] = deque(maxlen=8)
-        self._frame_counter = 0
 
         self._vision_times: deque[float] = deque(maxlen=30)
+        # Camera frames accepted from the source, separate from SAM processed frames.
+        self._live_times: deque[float] = deque(maxlen=60)
         self._depth_times: deque[float] = deque(maxlen=20)
         self._last_latency_ms = 0.0
         # One rendered depth JPEG per depth update: the depth view polls faster than depth
@@ -1277,11 +1182,6 @@ class VisionEngine:
         self._lock_anim_frame: int = 1
 
     @property
-    def environment_mode(self) -> Literal["indoor", "outdoor"]:
-        with self._lock:
-            return self._environment
-
-    @property
     def sam2_size(self) -> str:
         with self._lock:
             return self._sam2_size
@@ -1290,6 +1190,110 @@ class VisionEngine:
     def depth_residency_mode(self) -> str:
         with self._lock:
             return self._depth_residency_mode
+
+    @property
+    def depth_process_res(self) -> int:
+        with self._lock:
+            return self._depth_process_res
+
+    def set_depth_process_res(self, value: int | str | None) -> int:
+        """Change the DA3 processing resolution and invalidate the rendered depth view."""
+        resolved = resolve_depth_process_res(value)
+        with self._lock:
+            self._depth_process_res = resolved
+            self._depth_jpeg_cache = None
+        return resolved
+
+    def request_depth(self, hold_s: float = 2.0) -> None:
+        """Keep metric depth running for at least ``hold_s`` seconds.
+
+        Agents call this before a distance measurement. A locked target keeps depth
+        on by itself, so this is only needed for one-shot reads.
+        """
+        with self._lock:
+            self._depth_demand_until = max(
+                self._depth_demand_until, time.monotonic() + max(0.0, float(hold_s))
+            )
+
+    def request_depth_view(self) -> None:
+        """Keep depth running while the Studio depth view (or get_depth_frame) polls."""
+        with self._lock:
+            self._depth_view_until = time.monotonic() + self._depth_view_hold_s
+
+    def _depth_is_needed(self, now: float) -> bool:
+        with self._lock:
+            if self._locked_target is not None:
+                return True
+            return now < self._depth_demand_until or now < self._depth_view_until
+
+    def _live_vision_fps(self) -> float:
+        """Return the camera frame rate accepted from the source."""
+        with self._lock:
+            times = list(self._live_times)
+        return _calc_fps(deque(times))
+
+    def _live_depth_fps(self, now: float) -> float:
+        """Return the current depth rate, or 0 when inference is idle."""
+        with self._lock:
+            times = list(self._depth_times)
+        if len(times) < 2:
+            return 0.0
+        if now - times[-1] > max(2.0, 2.0 * self._depth_locked_interval_s):
+            return 0.0
+        span = times[-1] - times[0]
+        if span <= 1e-6:
+            return 0.0
+        return float(len(times) - 1) / span
+
+    def ensure_depth_snapshot(
+        self,
+        *,
+        max_age_s: float = 1.0,
+        timeout_s: float = 3.0,
+    ) -> VisionSnapshot | None:
+        """Return a snapshot with a recent depth map, requesting a fresh inference if needed.
+
+        Used by ``measure_distance`` so an agent can measure even when depth was idle.
+        Returns the latest snapshot if the worker cannot produce a new map in time.
+        """
+        if not self._load_depth_enabled or self._depth_model is None:
+            return self.latest_snapshot()
+        now = time.monotonic()
+        with self._lock:
+            last = self._depth_times[-1] if self._depth_times else 0.0
+            recent = self._last_depth_map is not None and (now - last) <= max_age_s
+            self._depth_demand_until = max(
+                self._depth_demand_until, now + max(0.0, timeout_s) + 1.0
+            )
+            target_seq = self._depth_seq
+        if recent:
+            return self.latest_snapshot()
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while time.monotonic() < deadline:
+            with self._lock:
+                snap = self._latest_snapshot
+                # Wait for the frame loop to publish a snapshot carrying the new map,
+                # not just for the worker to finish it.
+                if (
+                    self._depth_seq > target_seq
+                    and snap is not None
+                    and snap.depth_map_m is not None
+                ):
+                    return snap
+            time.sleep(0.02)
+        return self.latest_snapshot()
+
+    @property
+    def hfov_deg(self) -> float:
+        with self._lock:
+            return self._hfov_deg
+
+    def set_hfov_deg(self, hfov_deg: float) -> float:
+        """Update the horizontal FOV used for bearings and DA3 metric conversion."""
+        value = max(1.0, min(179.0, float(hfov_deg)))
+        with self._lock:
+            self._hfov_deg = value
+        return value
 
     def _build_tracker(self) -> Any:
         if self._tracker_factory is not None:
@@ -1303,54 +1307,62 @@ class VisionEngine:
         )
 
     def load_models(self) -> dict[str, Any]:
-        """Load DAM4SAM (SAM 2.1) and Depth Anything V2 Metric Small completely offline."""
+        """Load DAM4SAM (SAM 2.1) and Depth Anything 3 Metric Large completely offline."""
         with self._model_lock:
+            configure_accelerator()
             if self._tracker is None:
                 self._tracker = self._build_tracker()
-            if hasattr(self._tracker, "load"):
-                self._tracker.load()
+            try:
+                if hasattr(self._tracker, "load"):
+                    self._tracker.load()
+            except Exception as exc:
+                if is_oom_error(exc):
+                    logger.error(
+                        "SAM 2.1 could not fit on %s; releasing the accelerator cache.",
+                        self._device,
+                    )
+                    release_accelerator_memory(self._device)
+                raise
 
-            self._depth_models.clear()
+            self._depth_model = None
             if self._load_depth_enabled:
-                import torch
+                device = select_device(self._device)
+                dtype = select_dtype(device)
+                self._device = str(device)
+                self._depth_device = str(device)
+                self._depth_dtype = dtype
+                reset_peak_memory(device)
+                info = accelerator_info(device, dtype)
+                logger.info("PyTorch accelerator: %s", describe_accelerator(info))
 
-                if not torch.cuda.is_available() and str(self._device).startswith("cuda"):
-                    raise RuntimeError("CUDA GPU is required for Depth Anything V2 Metric Small")
-                if str(self._device).startswith("cuda"):
-                    torch.cuda.init()
-                    torch.cuda.reset_peak_memory_stats(0)
-
-                envs_to_load: list[Literal["indoor", "outdoor"]] = (
-                    ["indoor", "outdoor"] if self._keep_both else [self._environment]
+                depth_path = resolve_depth_model_path(self._models_dir)
+                if not depth_path.is_dir():
+                    raise FileNotFoundError(
+                        f"Depth Anything 3 model missing in {self._models_dir}; run `horus setup`."
+                    )
+                try:
+                    self._depth_model = load_depth_model_offline(
+                        depth_path,
+                        device=device,
+                        dtype=dtype,
+                    )
+                except Exception as exc:
+                    if is_oom_error(exc):
+                        logger.error(
+                            "Depth Anything 3 could not fit on %s; releasing the accelerator cache.",
+                            device,
+                        )
+                        release_accelerator_memory(device)
+                    raise
+                self._depth_residency_mode = "loaded"
+                logger.info(
+                    "Depth Anything 3 Metric Large loaded on %s (%s); "
+                    "metric conversion uses camera HFOV %.2f deg at process_res %d",
+                    device,
+                    dtype,
+                    self._hfov_deg,
+                    self._depth_process_res,
                 )
-                for env in envs_to_load:
-                    dpath = resolve_depth_model_path(env, self._models_dir)
-                    if dpath is None:
-                        raise FileNotFoundError(f"{env} Depth Anything V2 model missing in {self._models_dir}")
-                    model, max_d = load_depth_model_offline(
-                        dpath, env, self._device, fp16=str(self._device).startswith("cuda")
-                    )
-                    self._depth_models[env] = (model, max_d)
-
-                vram = cuda_vram_mb()
-                if self._keep_both and len(self._depth_models) > 1 and vram["peak_mb"] >= _VRAM_BUDGET_MB:
-                    other = "outdoor" if self._environment == "indoor" else "indoor"
-                    logger.warning(
-                        "Peak CUDA VRAM %.1f MB exceeded %.1f MB with both depth models; falling back to swap-on-switch",
-                        vram["peak_mb"],
-                        _VRAM_BUDGET_MB,
-                    )
-                    removed = self._depth_models.pop(other, None)
-                    del removed
-                    gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    self._keep_both = False
-                    self._depth_residency_mode = "swap_on_switch"
-                elif len(self._depth_models) > 1:
-                    self._depth_residency_mode = "both_resident"
-                else:
-                    self._depth_residency_mode = "swap_on_switch"
             else:
                 self._depth_residency_mode = "disabled"
 
@@ -1362,10 +1374,14 @@ class VisionEngine:
             self._models_loaded = True
             return {
                 "device": self._device,
+                "depth_device": self._depth_device,
+                "depth_dtype": str(self._depth_dtype),
                 "tracker": f"DAM4SAM ({self._sam2_size})",
                 "sam2_size": self._sam2_size,
                 "depth_residency_mode": self._depth_residency_mode,
-                "loaded_depth_envs": sorted(self._depth_models.keys()),
+                "depth_model": DEPTH_MODEL_ID,
+                "camera_hfov_deg": round(self._hfov_deg, 2),
+                "depth_process_res": self._depth_process_res,
                 "vram": cuda_vram_mb(),
             }
 
@@ -1379,7 +1395,7 @@ class VisionEngine:
         self._worker.start()
 
     def unload(self) -> dict[str, float]:
-        """Stop worker thread and unload CUDA tracker + depth models, verifying VRAM drop."""
+        """Stop the worker thread and unload the tracker and DA3 depth model."""
         before = cuda_vram_mb()
         self._stop_event.set()
         self._frame_event.set()
@@ -1401,23 +1417,24 @@ class VisionEngine:
                     pass
             self._tracker = None
             with self._depth_lock:
-                self._depth_models.clear()
+                self._depth_model = None
             self._depth_residency_mode = "unloaded"
             self._models_loaded = False
             self._last_raw_depth_map = None
             self._last_depth_map = None
             self._depth_jpeg_cache = None
             self._latest_snapshot = None
+            self._latest_live_frame = None
+            self._last_clearance_m = None
+            self._live_times.clear()
+            self._depth_demand_until = 0.0
+            self._depth_view_until = 0.0
+            self._depth_last_submit_ts = 0.0
+            self._depth_failure_until = 0.0
+            self._depth_pending_bgr = None
 
-        gc.collect()
-        try:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-                torch.cuda.reset_peak_memory_stats(0)
-        except Exception:
-            pass
+        release_accelerator_memory(self._device)
+        reset_peak_memory(self._device)
         after = cuda_vram_mb()
         return {
             "vram_before_mb": before["allocated_mb"],
@@ -1443,42 +1460,6 @@ class VisionEngine:
                 if hasattr(self._tracker, "load"):
                     self._tracker.load()
             return norm
-
-    def set_environment_mode(self, mode: Literal["indoor", "outdoor"]) -> str:
-        target: Literal["indoor", "outdoor"] = (
-            "outdoor" if str(mode).strip().lower() == "outdoor" else "indoor"
-        )
-        with self._model_lock:
-            changed = target != self._environment
-            self._environment = target
-            if changed:
-                self._last_raw_depth_map = None
-                self._last_depth_map = None
-                self._depth_jpeg_cache = None
-            if not self._models_loaded or not self._load_depth_enabled:
-                return target
-            if target not in self._depth_models:
-                with self._depth_lock:
-                    for k in list(self._depth_models.keys()):
-                        if k != target:
-                            self._depth_models.pop(k, None)
-                    gc.collect()
-                    try:
-                        import torch
-
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                    except Exception:
-                        pass
-                    dpath = resolve_depth_model_path(target, self._models_dir)
-                    if dpath is None:
-                        raise FileNotFoundError(f"{target} depth model missing in {self._models_dir}")
-                    model, max_d = load_depth_model_offline(
-                        dpath, target, self._device, fp16=str(self._device).startswith("cuda")
-                    )
-                    self._depth_models[target] = (model, max_d)
-                    self._depth_residency_mode = "swap_on_switch"
-        return target
 
     def set_hud_state(self, phase: str, note: str = "") -> None:
         with self._lock:
@@ -1530,44 +1511,6 @@ class VisionEngine:
                     return bgr, depth
         return None
 
-    def calibrate_depth_from_rangefinder(
-        self,
-        rf_m: float,
-        g_pitch_deg: float = 0.0,
-        g_yaw_deg: float = 0.0,
-    ) -> float:
-        with self._lock:
-            raw_map = self._last_raw_depth_map
-            env = self._environment
-        if raw_map is None:
-            return self._depth_calibrator.scale_for(env, hfov_deg=self._hfov_deg)
-        return self._depth_calibrator.update_from_rangefinder(
-            env,
-            rf_m,
-            raw_depth_map=raw_map,
-            g_pitch_deg=g_pitch_deg,
-            g_yaw_deg=g_yaw_deg,
-            hfov_deg=self._hfov_deg,
-        )
-
-    def calibrate_depth_from_motion(
-        self,
-        delta_along_ray_m: float,
-        delta_raw_depth_m: float,
-    ) -> float:
-        with self._lock:
-            snap = self._latest_snapshot
-            env = self._environment
-        h, w = snap.bgr_frame.shape[:2] if snap is not None else (480, 640)
-        return self._depth_calibrator.update_from_motion_parallax(
-            env,
-            delta_along_ray_m,
-            delta_raw_depth_m,
-            width=w,
-            height=h,
-            hfov_deg=self._hfov_deg,
-        )
-
     def _sample_capture_attitude(self) -> tuple[float | None, float | None, float | None]:
         if self._attitude_provider is None:
             return (None, None, None)
@@ -1601,8 +1544,14 @@ class VisionEngine:
         h: int,
         capture_attitude: tuple[float | None, float | None, float | None] | None,
         capture_pose: tuple[float, float, float] | None,
-    ) -> tuple[tuple[float, float], float, str] | None:
-        """Project last-seen world/gimbal target direction into the current camera frame."""
+        only_offscreen: bool = True,
+    ) -> tuple[tuple[float, float], float, str | None] | None:
+        """Project last-seen world/gimbal target direction into the current camera frame.
+
+        ``only_offscreen`` keeps the out-of-view pointer contract: return a result
+        only when the projected center leaves the frame. The live HUD passes False
+        to move the target box with the current camera attitude between SAM updates.
+        """
         att = capture_attitude or (None, None, None)
         cur_hdg, cur_gp, cur_gy = att
 
@@ -1668,7 +1617,7 @@ class VisionEngine:
                 max(-1.0, min(2.0, 0.5 + dy_norm)),
             )
             off_dir = _classify_offscreen_direction(cand[0] - 0.5, cand[1] - 0.5)
-            if off_dir is not None:
+            if off_dir is not None or not only_offscreen:
                 return (cand, rel_yaw_deg, off_dir)
             return None
 
@@ -1684,7 +1633,7 @@ class VisionEngine:
             dx = cand[0] - 0.5
             dy = cand[1] - 0.5
             off_dir = _classify_offscreen_direction(dx, dy)
-            if off_dir is not None:
+            if off_dir is not None or not only_offscreen:
                 bearing, _ = pixel_offset_to_angles_deg(dx, dy, self._hfov_deg, w, h)
                 return (cand, bearing, off_dir)
         return None
@@ -1787,6 +1736,7 @@ class VisionEngine:
                 mask=getattr(step, "mask", None),
                 lock_anim_frame=lock_anim_frame,
                 tracking_ok=True,
+                world_pos=self._last_visible_world_pos,
             )
 
         if self._out_of_view_since is None:
@@ -1979,11 +1929,9 @@ class VisionEngine:
                     perception_latency_ms=s.perception_latency_ms,
                     vision_fps=s.vision_fps,
                     depth_fps=s.depth_fps,
-                    environment_mode=s.environment_mode,
                     capture_heading_deg=s.capture_heading_deg,
                     capture_gimbal_pitch_deg=s.capture_gimbal_pitch_deg,
                     capture_gimbal_yaw_deg=s.capture_gimbal_yaw_deg,
-                    depth_scale=s.depth_scale,
                 )
             return target
 
@@ -2050,13 +1998,76 @@ class VisionEngine:
         with self._lock:
             return self._latest_snapshot
 
+    def latest_live_frame(self) -> LiveFrame | None:
+        """The newest raw camera frame and the latest target box projected onto it."""
+        with self._lock:
+            return self._latest_live_frame
+
     def push_frame(self, frame_id: int, capture_monotonic: float, bgr_frame: np.ndarray) -> None:
-        """Zero-lag frame reader: retain only the newest frame + capture attitude and wake vision thread."""
+        """Zero-lag frame reader: publish the live view, then wake the vision thread.
+
+        The camera source reuses its image buffer, so one copy feeds both the live
+        view and the SAM worker. The live view is published before SAM runs, which
+        keeps the video stream at the source frame rate while a target is locked.
+        """
         cap_att = self._sample_capture_attitude()
         cap_pose = self._sample_capture_pose()
+        frame = bgr_frame.copy()
+        self._publish_live_frame(int(frame_id), frame, cap_att, cap_pose)
         with self._frame_lock:
-            self._pending_frame = (int(frame_id), float(capture_monotonic), bgr_frame, cap_att, cap_pose)
+            self._pending_frame = (int(frame_id), float(capture_monotonic), frame, cap_att, cap_pose)
         self._frame_event.set()
+
+    def _publish_live_frame(
+        self,
+        frame_id: int,
+        bgr_frame: np.ndarray,
+        capture_attitude: tuple[float | None, float | None, float | None] | None,
+        capture_pose: tuple[float, float, float] | None,
+    ) -> None:
+        """Publish one raw frame with the target box moved to the current camera attitude."""
+        now = time.monotonic()
+        h, w = bgr_frame.shape[:2]
+        with self._lock:
+            target = self._locked_target
+            bbox: tuple[float, float, float, float] | None = None
+            if target is not None and target.visible:
+                base = self._ema_bbox or target.bbox_xyxy
+                projected = self._project_world_target_to_screen(
+                    w=w,
+                    h=h,
+                    capture_attitude=capture_attitude,
+                    capture_pose=capture_pose,
+                    only_offscreen=False,
+                )
+                if projected is not None:
+                    px = float(projected[0][0]) * float(w)
+                    py = float(projected[0][1]) * float(h)
+                    bcx = 0.5 * (float(base[0]) + float(base[2]))
+                    bcy = 0.5 * (float(base[1]) + float(base[3]))
+                    dx, dy = px - bcx, py - bcy
+                    bbox = (
+                        float(base[0]) + dx,
+                        float(base[1]) + dy,
+                        float(base[2]) + dx,
+                        float(base[3]) + dy,
+                    )
+                else:
+                    bbox = (float(base[0]), float(base[1]), float(base[2]), float(base[3]))
+            self._latest_live_frame = LiveFrame(
+                frame_id=frame_id,
+                timestamp=now,
+                bgr_frame=bgr_frame,
+                locked_target=target,
+                bbox_xyxy=bbox,
+                clearance_m=self._last_clearance_m,
+                depth_map_m=self._last_depth_map,
+                capture_heading_deg=None if capture_attitude is None else capture_attitude[0],
+                capture_gimbal_pitch_deg=None if capture_attitude is None else capture_attitude[1],
+                capture_gimbal_yaw_deg=None if capture_attitude is None else capture_attitude[2],
+                capture_pose=capture_pose,
+            )
+            self._live_times.append(now)
 
     def _vision_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -2081,90 +2092,105 @@ class VisionEngine:
             except Exception as exc:
                 logger.warning("Autonomous Vision frame processing error: %s", exc)
 
-    def _harvest_depth_result(self) -> None:
-        """Apply a finished background depth inference; never blocks the frame loop."""
-        future = self._depth_future
-        if future is None or not future.done():
-            return
-        self._depth_future = None
+    def _on_depth_done(self, future: Future[np.ndarray | None]) -> None:
+        """Apply a finished depth map and keep the worker fed while demand lasts."""
+        depth_np: np.ndarray | None = None
         try:
-            env, raw_depth_np, scaled_depth_np = future.result()
+            depth_np = future.result()
         except Exception:
             logger.warning("Background depth inference failed", exc_info=True)
-            return
-        if env != self._environment or raw_depth_np is None or scaled_depth_np is None:
-            return
-        self._last_raw_depth_map = raw_depth_np
-        self._last_depth_map = scaled_depth_np
-        self._depth_times.append(time.monotonic())
-        self._depth_seq += 1
+        now = time.monotonic()
+        with self._lock:
+            if self._depth_future is future:
+                self._depth_future = None
+            if depth_np is not None:
+                self._last_raw_depth_map = depth_np
+                self._last_depth_map = depth_np
+                self._depth_times.append(now)
+                self._depth_seq += 1
+                self._depth_failure_until = 0.0
+            else:
+                # Back off after a failed inference so an OOM or bad frame cannot spin
+                # the worker in a tight retry loop.
+                self._depth_failure_until = now + 1.0
+            needed = self._depth_is_needed(now)
+            pending = self._depth_pending_bgr
+        # Submit the next inference from the worker thread instead of waiting for the
+        # camera loop. That removes a one-frame harvest gap and lifts the depth rate
+        # from about 7.5 fps to the model's full throughput.
+        if needed and pending is not None:
+            self._submit_depth(pending, now)
 
-    def _depth_maps_now(self, width: int, height: int) -> tuple[np.ndarray | None, np.ndarray | None]:
-        """Return the newest completed depth map, rescaled for the current environment."""
-        raw = self._last_raw_depth_map
-        entry = self._depth_models.get(self._environment)
-        if raw is None or entry is None:
-            return self._last_depth_map, raw
-        _, max_depth = entry
-        scale = self._depth_calibrator.scale_for(
-            self._environment, width=width, height=height, hfov_deg=self._hfov_deg
-        )
-        clamp_hi = 20.0 if self._environment == "indoor" else min(80.0, float(max_depth))
-        self._last_depth_map = np.clip(raw * scale, 0.1, clamp_hi).astype(np.float32)
-        return self._last_depth_map, raw
+    def _submit_depth(self, bgr: np.ndarray, now: float) -> None:
+        """Submit one depth inference if the single worker is free and demand allows."""
+        with self._lock:
+            if self._depth_executor is None or self._depth_future is not None:
+                return
+            if now < self._depth_failure_until:
+                return
+            # While a target is locked, DAM4SAM owns the real-time path. Throttle depth
+            # so the tracker keeps its frame rate instead of sharing the GPU every frame.
+            if (
+                self._locked_target is not None
+                and (now - self._depth_last_submit_ts) < self._depth_locked_interval_s
+            ):
+                return
+            self._depth_last_submit_ts = now
+            try:
+                future = self._depth_executor.submit(self._infer_depth, bgr.copy())
+            except RuntimeError:
+                # The executor was shut down while the vision worker finished a frame.
+                return
+            self._depth_future = future
+        future.add_done_callback(self._on_depth_done)
 
     def _queue_depth_if_due(self, bgr: np.ndarray) -> None:
-        """Queue Depth Anything V2 on a background worker; the frame loop never waits for it.
+        """Queue Depth Anything 3 on a background worker only while it is needed.
 
-        The model takes tens of milliseconds per inference. Running it inline used to stall the
-        vision loop every ``depth_stride`` frames, so the live snapshot advanced in bursts and
-        the camera stream sampled it down to roughly 20 fps. It is submitted after the tracker
-        has enqueued its work, so the current frame is never blocked on depth.
+        The frame loop never waits for depth. Inference is demand-driven: a locked
+        target, an agent measurement, or the Studio depth view turns it on. When idle
+        the last map is dropped so stale clearance values are never reported.
         """
-        if not self._load_depth_enabled or self._environment not in self._depth_models:
+        if not self._load_depth_enabled or self._depth_model is None:
             return
-        if self._depth_executor is None or self._depth_future is not None:
+        now = time.monotonic()
+        if not self._depth_is_needed(now):
+            with self._lock:
+                self._last_raw_depth_map = None
+                self._last_depth_map = None
+                self._depth_jpeg_cache = None
+                self._depth_pending_bgr = None
             return
-        due = (self._frame_counter % self._depth_stride == 1) or (self._last_raw_depth_map is None)
-        if not due:
-            return
-        h, w = bgr.shape[:2]
-        env = self._environment
-        scale = self._depth_calibrator.scale_for(env, width=w, height=h, hfov_deg=self._hfov_deg)
-        try:
-            self._depth_future = self._depth_executor.submit(
-                self._infer_depth, bgr.copy(), env, scale
-            )
-        except RuntimeError:
-            # The executor was shut down while the vision worker finished a frame.
-            self._depth_future = None
+        with self._lock:
+            self._depth_pending_bgr = bgr
+        self._submit_depth(bgr, now)
 
-    def _infer_depth(
-        self, bgr: np.ndarray, env: Literal["indoor", "outdoor"], scale: float
-    ) -> tuple[str, np.ndarray | None, np.ndarray | None]:
-        """Background worker: one Depth Anything V2 inference under the depth-model lock."""
-        import torch
-
+    def _infer_depth(self, bgr: np.ndarray) -> np.ndarray | None:
+        """Background worker: one Depth Anything 3 inference under the depth-model lock."""
         with self._depth_lock:
-            entry = self._depth_models.get(env)
-            if entry is None:
-                return env, None, None
-            depth_model, max_depth = entry
-            h, w = bgr.shape[:2]
-            with torch.inference_mode():
-                inp = preprocess_depth_tensor(bgr).to(self._device)
-                if str(self._device).startswith("cuda"):
-                    inp = inp.half()
-                out = depth_model(pixel_values=inp)
-                pred = out.predicted_depth
-                pred = torch.nn.functional.interpolate(
-                    pred.unsqueeze(1), size=(h, w), mode="bilinear", align_corners=False
-                ).squeeze()
-                raw_depth_np = pred.float().detach().cpu().numpy()
-        clamp_hi = 20.0 if env == "indoor" else min(80.0, float(max_depth))
-        raw_depth_np = np.clip(raw_depth_np, 0.1, clamp_hi).astype(np.float32)
-        scaled_depth_np = np.clip(raw_depth_np * scale, 0.1, clamp_hi).astype(np.float32)
-        return env, raw_depth_np, scaled_depth_np
+            depth_model = self._depth_model
+            if depth_model is None:
+                return None
+            try:
+                prediction = predict_depth_meters(
+                    depth_model,
+                    bgr,
+                    hfov_deg=self._hfov_deg,
+                    device=self._depth_device,
+                    dtype=self._depth_dtype,
+                    process_res=self._depth_process_res,
+                )
+            except Exception as exc:
+                if is_oom_error(exc):
+                    logger.error(
+                        "Depth Anything 3 ran out of memory on %s; releasing the accelerator cache.",
+                        self._depth_device,
+                    )
+                    release_accelerator_memory(self._depth_device)
+                else:
+                    logger.warning("Depth Anything 3 inference failed", exc_info=True)
+                return None
+        return prediction.depth_m
 
     def _update_tracker(
         self,
@@ -2221,21 +2247,18 @@ class VisionEngine:
         capture_attitude: tuple[float | None, float | None, float | None] | None = None,
         capture_pose: tuple[float, float, float] | None = None,
     ) -> VisionSnapshot:
-        """Process one raw BGR frame synchronously (DAM4SAM + periodic CUDA Depth)."""
+        """Process one raw BGR frame synchronously (DAM4SAM + demand-driven DA3 depth)."""
         raw_bgr = bgr.copy()
         cap_att = capture_attitude if capture_attitude is not None else self._sample_capture_attitude()
         cap_pose = capture_pose if capture_pose is not None else self._sample_capture_pose()
         with self._model_lock:
             if not self._models_loaded:
                 raise RuntimeError("VisionEngine models are not loaded")
-            self._frame_counter += 1
-            self._harvest_depth_result()
-            h, w = raw_bgr.shape[:2]
-            depth_map, raw_depth_map = self._depth_maps_now(w, h)
+            depth_map = self._last_depth_map
             target = self._update_tracker(
                 raw_bgr,
                 depth_map,
-                raw_depth_map,
+                depth_map,
                 time.monotonic(),
                 capture_attitude=cap_att,
                 capture_pose=cap_pose,
@@ -2245,15 +2268,16 @@ class VisionEngine:
         now = time.monotonic()
         advisory_obs_m = compute_advisory_corridor_depth(depth_map)
         clearance_m = estimate_clearance_m(depth_map)
-        cur_scale = self._depth_calibrator.scale_for(
-            self._environment, width=w, height=h, hfov_deg=self._hfov_deg
-        )
 
         self._vision_times.append(now)
         latency_ms = max(0.0, (now - capture_monotonic) * 1000.0)
         self._last_latency_ms = latency_ms
+        with self._lock:
+            self._last_clearance_m = clearance_m
+        # Snapshot vision_fps is the DAM4SAM processing rate. The live camera rate is
+        # reported separately by stats(), so a locked target never looks like a stall.
         vis_fps = _calc_fps(self._vision_times)
-        dep_fps = _calc_fps(self._depth_times)
+        dep_fps = self._live_depth_fps(now)
 
         snap = VisionSnapshot(
             frame_id=frame_id,
@@ -2266,11 +2290,9 @@ class VisionEngine:
             perception_latency_ms=latency_ms,
             vision_fps=vis_fps,
             depth_fps=dep_fps,
-            environment_mode=self._environment,
             capture_heading_deg=cap_att[0],
             capture_gimbal_pitch_deg=cap_att[1],
             capture_gimbal_yaw_deg=cap_att[2],
-            depth_scale=cur_scale,
         )
         with self._lock:
             if snap.locked_target is None and self._locked_target is not None:
@@ -2287,34 +2309,73 @@ class VisionEngine:
         spotter_label: str = "",
         quality: int = 85,
         coord_grid: bool = False,
+        live_frame: LiveFrame | None = None,
     ) -> bytes | None:
+        """Render the live camera frame with the latest target overlay.
+
+        This is the display path: it uses the newest raw frame published by
+        :meth:`push_frame`, not the last SAM processed frame, so the camera stream
+        stays at source frame rate while DAM4SAM tracks in the background.
+        """
         with self._lock:
+            live = live_frame if live_frame is not None else self._latest_live_frame
             snap = self._latest_snapshot
-            if snap is None:
+            if live is not None:
+                frame = live.bgr_frame
+                target = live.locked_target
+                bbox = live.bbox_xyxy
+            elif snap is not None:
+                frame = snap.bgr_frame
+                target = snap.locked_target
+                bbox = self._ema_bbox
+            else:
                 return None
             eff_phase = phase if phase is not None else self._hud_phase
             eff_note = note if note is not None else self._hud_note
-            ema = self._ema_bbox
             anim = self._lock_anim_frame
-            target = snap.locked_target
         return render_hud_jpeg(
-            snap.bgr_frame,
+            frame,
             target,
             phase=eff_phase,
             note=eff_note,
             spotter_label=spotter_label,
-            smoothed_bbox_xyxy=ema,
+            smoothed_bbox_xyxy=bbox,
             lock_anim_frame=anim,
             coord_grid=coord_grid,
             quality=quality,
         )
 
-    def render_depth_snapshot_jpeg(self, *, quality: int = 80) -> tuple[bytes, dict[str, Any]] | None:
-        """Render the latest Depth Anything map as a colorized JPEG plus its metadata.
+    def _wait_for_depth_render(self, timeout_s: float = 2.0) -> np.ndarray | None:
+        """Wait briefly for the first depth map after the view or a measurement opens."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            with self._lock:
+                snap = self._latest_snapshot
+                depth = snap.depth_map_m if snap is not None else self._last_depth_map
+                if depth is None:
+                    depth = self._last_raw_depth_map
+                if depth is not None:
+                    return depth
+                can_infer = (
+                    self._load_depth_enabled
+                    and self._depth_model is not None
+                    and self._depth_executor is not None
+                )
+            if not can_infer or time.monotonic() >= deadline:
+                return None
+            time.sleep(0.02)
 
-        Warm colors are near and cool colors are far. The JPEG is only built when the depth
-        view asks for it, so the background depth model alone never spends time on encoding.
+    def render_depth_snapshot_jpeg(self, *, quality: int = 80) -> tuple[bytes, dict[str, Any]] | None:
+        """Render the latest metric depth map with inverse-depth contrast.
+
+        The raw metric map stays untouched for control and obstacle braking. Only this HUD
+        image clips to 0.5-20 m, inverts depth so near obstacles keep contrast, and paints
+        sky / non-finite pixels dark. The JPEG is built only when the depth view asks for
+        it, and asking also keeps depth inference alive for the next few seconds.
         """
+        self.request_depth_view()
+        if self._wait_for_depth_render() is None:
+            return None
         with self._lock:
             snap = self._latest_snapshot
             depth = snap.depth_map_m if snap is not None else self._last_depth_map
@@ -2324,15 +2385,9 @@ class VisionEngine:
                 return None
             frame_id = int(snap.frame_id) if snap is not None else 0
             timestamp = float(snap.timestamp) if snap is not None else time.monotonic()
-            environment = self._environment
-            depth_fps = _calc_fps(self._depth_times)
+            depth_fps = self._live_depth_fps(time.monotonic())
             depth_at = self._depth_times[-1] if self._depth_times else 0.0
             depth_seq = self._depth_seq
-            max_range_m = self._depth_view_range_m
-            if max_range_m <= 0:
-                entry = self._depth_models.get(environment)
-                configured = float(entry[1]) if entry is not None else 0.0
-                max_range_m = configured if configured > 0 else (20.0 if environment == "indoor" else 80.0)
             cached = self._depth_jpeg_cache
             if cached is not None and cached[0] == depth_at and cached[2].get("_quality") == quality:
                 meta = {key: value for key, value in cached[2].items() if key != "_quality"}
@@ -2341,16 +2396,16 @@ class VisionEngine:
         depth_array = np.asarray(depth, dtype=np.float32)
         if depth_array.ndim != 2 or depth_array.size == 0:
             return None
-        safe = np.nan_to_num(
-            depth_array, nan=max_range_m, posinf=max_range_m, neginf=max_range_m
-        )
-        normalized = np.clip(safe / max_range_m, 0.0, 1.0)
-        colored = cv2.applyColorMap(
-            (255.0 - normalized * 255.0).astype(np.uint8), cv2.COLORMAP_TURBO
-        )
+        finite = np.isfinite(depth_array) & (depth_array > 0.0)
+        clipped = np.clip(np.where(finite, depth_array, DA3_MAX_DEPTH_M), DA3_MIN_DEPTH_M, DA3_MAX_DEPTH_M)
+        inverse = 1.0 / clipped
+        inverse[~finite] = 0.0
+        gray = np.clip(inverse / (1.0 / DA3_MIN_DEPTH_M) * 255.0, 0.0, 255.0).astype(np.uint8)
+        colored = cv2.applyColorMap(gray, cv2.COLORMAP_TURBO)
+        colored[~finite] = (18, 20, 24)
         height, width = colored.shape[:2]
-        label = f"DEPTH 0-{max_range_m:.0f} m  |  {depth_fps:.1f} fps"
-        cv2.rectangle(colored, (0, 0), (min(width, 340), 30), (18, 20, 24), -1)
+        label = f"DEPTH {DA3_MIN_DEPTH_M:.1f}-{DA3_MAX_DEPTH_M:.0f} m INV  |  {depth_fps:.1f} fps"
+        cv2.rectangle(colored, (0, 0), (min(width, 380), 30), (18, 20, 24), -1)
         cv2.putText(
             colored,
             label,
@@ -2371,8 +2426,11 @@ class VisionEngine:
             "width": width,
             "height": height,
             "depth_fps": round(depth_fps, 1),
-            "max_range_m": max_range_m,
-            "environment_mode": environment,
+            "depth_model": DEPTH_MODEL_ID,
+            "range_m": [DA3_MIN_DEPTH_M, DA3_MAX_DEPTH_M],
+            "min_range_m": DA3_MIN_DEPTH_M,
+            "max_range_m": DA3_MAX_DEPTH_M,
+            "inverse_depth": True,
             "_quality": quality,
         }
         jpeg = buf.tobytes()
@@ -2387,13 +2445,17 @@ class VisionEngine:
             vram = cuda_vram_mb()
             t = self._locked_target
             return {
-                "vision_fps": round(snap.vision_fps, 1) if snap else 0.0,
+                "vision_fps": round(self._live_vision_fps(), 1),
+                "tracker_fps": round(snap.vision_fps, 1) if snap else 0.0,
                 "depth_fps": round(snap.depth_fps, 1) if snap else 0.0,
                 "perception_latency_ms": round(snap.perception_latency_ms, 1) if snap else 0.0,
                 "vram_mb": vram["allocated_mb"],
                 "vram_peak_mb": vram["peak_mb"],
                 "depth_residency_mode": self._depth_residency_mode,
-                "environment_mode": self._environment,
+                "depth_model": DEPTH_MODEL_ID,
+                "camera_hfov_deg": round(self._hfov_deg, 2),
+                "depth_process_res": self._depth_process_res,
+                "depth_active": self._depth_is_needed(time.monotonic()),
                 "tracker": f"DAM4SAM ({self._sam2_size})",
                 "sam2_size": self._sam2_size,
                 "tracker_state": t.tracker_state if t else "idle",
@@ -2409,9 +2471,6 @@ class VisionEngine:
                     round(snap.advisory_obstacle_m, 2)
                     if snap and snap.advisory_obstacle_m is not None
                     else None
-                ),
-                "depth_scale": round(snap.depth_scale, 3) if snap else round(
-                    self._depth_calibrator.scale_for(self._environment, hfov_deg=self._hfov_deg), 3
                 ),
                 "clearance_m": (
                     round(snap.clearance_m, 2)

@@ -14,7 +14,6 @@ import { horusApi } from "../api";
 import type {
   CapabilityItem,
   ControlSystemMode,
-  EnvironmentMode,
   GroundingKeyStatus,
   GroundingKeyTestResult,
   GroundingProviderName,
@@ -63,7 +62,6 @@ export function FlightControlEngineSection({
   const toast = useToast();
   const [status, setStatus] = useState<AutonomyStatus | null>(() => initialStatus ?? null);
   const [switchingMode, setSwitchingMode] = useState<ControlSystemMode | null>(null);
-  const [switchingEnv, setSwitchingEnv] = useState<EnvironmentMode | null>(null);
   const [switchingSpotter, setSwitchingSpotter] = useState(false);
   const [switchingSam2, setSwitchingSam2] = useState(false);
 
@@ -238,7 +236,6 @@ export function FlightControlEngineSection({
   };
 
   const controlSystem: ControlSystemMode | null = status?.control_system ?? null;
-  const envMode: EnvironmentMode = status?.environment_mode || "indoor";
   const spotter: GroundingProviderName =
     status?.grounding_provider === "gemini"
       ? "gemini"
@@ -292,21 +289,6 @@ export function FlightControlEngineSection({
       toast.error("Failed to switch flight control engine", e instanceof Error ? e.message : String(e));
     } finally {
       setSwitchingMode(null);
-    }
-  };
-
-  const handleSelectEnv = async (mode: EnvironmentMode) => {
-    if (mode === envMode || switchingEnv !== null) return;
-    setSwitchingEnv(mode);
-    try {
-      await horusApi.setAutonomyMode(token, { environment_mode: mode });
-      loadStatus();
-      onUpdated();
-      toast.success(`Environment set to ${mode === "indoor" ? "Indoor" : "Outdoor"}`);
-    } catch (e: unknown) {
-      toast.error("Failed to update environment mode", e instanceof Error ? e.message : String(e));
-    } finally {
-      setSwitchingEnv(null);
     }
   };
 
@@ -624,7 +606,7 @@ export function FlightControlEngineSection({
               <p className="text-[13px] leading-relaxed text-secondary">
                 One-shot target spotting and click-to-fly travel backed by a 20 Hz ArduCopter GUIDED
                 flight and safety loop. Spot a target or landmark once and HORUS tracks it on GPU
-                with DAM4SAM (SAM 2.1), fuses periodic Depth Anything V2 with 20 Hz ToF rangefinding,
+                with DAM4SAM (SAM 2.1), fuses periodic Depth Anything 3 Metric Large with 20 Hz ToF rangefinding,
                 stabilizes the gimbal in world frame, and flies `approach_target`, `follow_target`,
                 or `orbit_target` smoothly.
               </p>
@@ -633,7 +615,7 @@ export function FlightControlEngineSection({
                   20 Hz Flight Loop
                 </span>
                 <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
-                  SAM 2.1 + Depth V2
+                  SAM 2.1 + Depth Anything 3
                 </span>
                 <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                   &lt; 3 GB VRAM (GPU)
@@ -691,7 +673,7 @@ export function FlightControlEngineSection({
                   </Field>
                   <div className="flex items-end pb-1 text-[12.5px] text-secondary">
                     {spotter === "agent"
-                      ? "Your multimodal AI Pilot or external MCP agent inspects clean 0.0..1.0 coordinate frames and locks DAM4SAM (SAM 2.1) + Depth Anything V2 directly via lock_target()."
+                      ? "Your multimodal AI Pilot or external MCP agent inspects clean 0.0..1.0 coordinate frames and locks DAM4SAM (SAM 2.1) + Depth Anything 3 Metric Large directly via lock_target()."
                       : spotter === "moondream"
                         ? "Uses Moondream Cloud (moondream3.1-9B-A2B) for 756px tiled /detect, /point fallback, and spatial-ref verify."
                         : spotter === "gemini"
@@ -738,7 +720,7 @@ export function FlightControlEngineSection({
                       find flow is <code className="font-mono text-primary">lock_target(point=[x, y],
                       frame_id=..., coord_space="norm")</code> then{" "}
                       <code className="font-mono text-primary">approach_target(track_id=...)</code>. DAM4SAM
-                      (SAM 2.1) segments and tracks the mask across view changes while Depth Anything V2
+                      (SAM 2.1) segments and tracks the mask across view changes while Depth Anything 3
                       samples metric distance inside the eroded mask; a point that does not confirm a mask,
                       or a mask only a few pixels wide, returns{" "}
                       <code className="font-mono text-primary">no_lock</code> and flies nothing.
@@ -1100,43 +1082,6 @@ export function FlightControlEngineSection({
                     </ol>
                   </details>
                 )}
-              </div>
-
-              {/* Sub-section 2: Environment Mode */}
-              <div className="flex flex-col gap-2.5 border-t border-border pt-4">
-                <span className="text-[14px] font-semibold text-primary">Environment Profile</span>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <button
-                    type="button"
-                    disabled={switchingEnv !== null}
-                    onClick={() => void handleSelectEnv("indoor")}
-                    className={`rounded-[8px] border p-3.5 text-left transition-colors cursor-pointer ${
-                      envMode === "indoor"
-                        ? "border-accent bg-canvas ring-1 ring-accent"
-                        : "border-border bg-canvas hover:border-border-strong"
-                    }`}
-                  >
-                    <div className="text-[13.5px] font-semibold text-primary">Indoor</div>
-                    <div className="mt-0.5 text-[12.5px] text-secondary">
-                      Small rooms &amp; tight spaces, 0.6 m/s limit, 1.2 m obstacle brake
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={switchingEnv !== null}
-                    onClick={() => void handleSelectEnv("outdoor")}
-                    className={`rounded-[8px] border p-3.5 text-left transition-colors cursor-pointer ${
-                      envMode === "outdoor"
-                        ? "border-accent bg-canvas ring-1 ring-accent"
-                        : "border-border bg-canvas hover:border-border-strong"
-                    }`}
-                  >
-                    <div className="text-[13.5px] font-semibold text-primary">Outdoor</div>
-                    <div className="mt-0.5 text-[12.5px] text-secondary">
-                      Parks and fields, 1.5 m/s limit, 2.0 m obstacle brake
-                    </div>
-                  </button>
-                </div>
               </div>
 
               {/* Readiness Checklist */}

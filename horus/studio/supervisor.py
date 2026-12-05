@@ -31,7 +31,7 @@ from horus.studio.settings import (
     list_ai_provider_models,
     test_ai_connection,
 )
-from horus.world.scenes import SCENE_SPECS
+from horus.world.scenes import DRONE_CAMERA_HFOV_DEG, SCENE_SPECS
 from horus.worlds import (
     WorldAdapter,
     WorldAdapterRegistry,
@@ -673,11 +673,13 @@ class StudioSupervisor:
             "link_loss_rth_delay_s": payload.get("link_loss_rth_delay_s", current.link_loss_rth_delay_s),
             "default_gimbal_pitch_deg": payload.get("default_gimbal_pitch_deg", current.default_gimbal_pitch_deg),
             "camera_max_fps": payload.get("camera_max_fps", current.camera_max_fps),
+            "camera_hfov_deg": payload.get("camera_hfov_deg", current.camera_hfov_deg),
             "detector_max_fps": payload.get("detector_max_fps", current.detector_max_fps),
             "open_vocab_hz": payload.get("open_vocab_hz", current.open_vocab_hz),
             "perception_render_width_px": payload.get(
                 "perception_render_width_px", current.perception_render_width_px
             ),
+            "depth_process_res": payload.get("depth_process_res", current.depth_process_res),
             "perception_point_compensation": payload.get(
                 "perception_point_compensation", current.perception_point_compensation
             ),
@@ -701,7 +703,6 @@ class StudioSupervisor:
             "grounder_url": payload.get("grounder_url", current.grounder_url),
             "grounder_backend": payload.get("grounder_backend", current.grounder_backend),
             "control_system": payload.get("control_system", current.control_system),
-            "environment_mode": payload.get("environment_mode", current.environment_mode),
             "autonomy_grounding_provider": payload.get(
                 "autonomy_grounding_provider", current.autonomy_grounding_provider
             ),
@@ -803,9 +804,16 @@ class StudioSupervisor:
                 "ring_buffer_s": st.perception_ring_buffer_s,
                 "yolo_enabled": st.perception_yolo_enabled,
             },
+            **(
+                {"camera_hfov_deg": DRONE_CAMERA_HFOV_DEG}
+                if self._state.mode == "builtin_sim"
+                else {"camera_hfov_deg": st.camera_hfov_deg}
+                if self._state.mode == "real_drone"
+                else {}
+            ),
+            "depth_process_res": st.depth_process_res,
             "autonomy": {
                 "control_system": st.control_system,
-                "environment_mode": st.environment_mode,
                 "local_mode": st.autonomy_local_mode,
                 "local_model_dir": st.autonomy_local_model_dir,
                 "local_base_url": st.autonomy_local_base_url,
@@ -1050,7 +1058,6 @@ class StudioSupervisor:
         self,
         *,
         control_system: str | None = None,
-        environment_mode: str | None = None,
     ) -> dict[str, Any]:
         current = self.settings_store.load_settings()
         raw_cs = (
@@ -1063,15 +1070,8 @@ class StudioSupervisor:
             if raw_cs in {"autonomy", "autonomous", "robotics", "gemini_robotics"}
             else raw_cs
         )
-        target_env = (
-            str(environment_mode).strip().lower()
-            if environment_mode is not None
-            else current.environment_mode
-        )
         if target_cs not in {"classic", "autonomy"}:
             raise ValueError("control_system must be 'classic' or 'autonomy'")
-        if target_env not in {"indoor", "outdoor"}:
-            raise ValueError("environment_mode must be 'indoor' or 'outdoor'")
 
         if target_cs == "autonomy":
             from horus.autonomy.models import check_autonomy_readiness
@@ -1095,7 +1095,7 @@ class StudioSupervisor:
             resp = await self._http_client.post(
                 settings_url,
                 headers={"Authorization": f"Bearer {self._active_mcp_token}"},
-                json={"autonomy": {"control_system": target_cs, "environment_mode": target_env}},
+                json={"autonomy": {"control_system": target_cs}},
                 timeout=30.0,
             )
             if resp.status_code != 200:
@@ -1110,10 +1110,7 @@ class StudioSupervisor:
                 cs, api_key, _ = self.settings_store.commander_settings()
                 await self.commander.rebind(internal_url, self._active_mcp_token, cs, api_key=api_key)
 
-        updated = self.update_settings({
-            "control_system": target_cs,
-            "environment_mode": target_env,
-        })
+        updated = self.update_settings({"control_system": target_cs})
         if self._mcp_gateway is not None and self._mcp_gateway.running:
             try:
                 await self._mcp_gateway.notify_tools_changed()
@@ -1123,7 +1120,6 @@ class StudioSupervisor:
         return {
             "ok": True,
             "control_system": target_cs,
-            "environment_mode": target_env,
             "autonomy": live_autonomy or updated.get("autonomy"),
         }
 

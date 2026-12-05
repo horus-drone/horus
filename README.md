@@ -140,7 +140,7 @@ horus tui                         # Interactive terminal control app (--server-u
 horus mcp                         # Run the Drone board MCP server (--no-perception for flight-only)
 
 # Setup & diagnostics
-horus setup                       # Download & verify SITL, ONNX, SAM 2.1 (DAM4SAM), and Depth Anything V2 models (--check, --skip-vision-models, --sam2-size)
+horus setup                       # Download & verify SITL, ONNX, SAM 2.1 (DAM4SAM), and the Depth Anything 3 Metric Large model; install a CUDA PyTorch wheel when needed (--check, --skip-vision-models, --sam2-size, --skip-torch-install)
 horus setup --local-vlm qwen3.5-4b  # Also download Qwen/Gemma GGUF + mmproj + pinned llama.cpp (b12900)
 horus doctor                      # Check Python, MuJoCo, SITL, models, serial ports, and AI keys (--json)
 
@@ -199,7 +199,7 @@ horus/
 │   ├── commander/          # AI pilot backend, ASGI/SSE server & built UI (`web/`)
 │   ├── repl/               # Terminal Control app (`horus tui`)
 │   ├── mcp_server/         # Drone board MCP HTTP server (`horus mcp`)
-│   ├── autonomy/           # Autonomous Vision Mode (GPU DAM4SAM SAM 2.1 + Depth Anything V2 + 20 Hz GUIDED flight controller + Agent Vision / Moondream / Gemini / Local llama.cpp VLM spotters)
+│   ├── autonomy/           # Autonomous Vision Mode (GPU DAM4SAM SAM 2.1 + Depth Anything 3 Metric Large + 20 Hz GUIDED flight controller + Agent Vision / Moondream / Gemini / Local llama.cpp VLM spotters)
 │   ├── executor/           # Flight moves engine (single move, watchdog, operator_lock, auto_rth)
 │   ├── flight/             # Autopilot link (MAVLink velocity setpoints & ArduPilot interface)
 │   ├── perception/         # Camera vision (YOLOv8n + OSNet ReID, Set-of-Mark, CSRT, AprilTag)
@@ -228,8 +228,8 @@ HORUS separates **Layer 1 (The Brain)** (`AI Pilot` or external MCP agents like 
 
 | Capability | Classic Agent Mode (Step-by-Step) | Autonomous Vision Mode (20 Hz Flight Loop) |
 | --- | --- | --- |
-| Control loop | Turn-based discrete moves (`goto`, `move`, `turn`) chosen by the AI one snapshot at a time | 20 Hz acceleration-limited `GUIDED` flight/safety loop (`AutonomyFlightController`) fed by streaming GPU `DAM4SAM` + periodic Depth V2 + 20 Hz ToF, critically damped world-frame gimbal tracking, and 360 panorama search (`look_around`, `approach_target`, `follow_target`, `orbit_target`) |
-| Local GPU vision | None required (0 GB CUDA VRAM) | Streaming CUDA `DAM4SAM` (`sam2.1-hiera-small`, RAM+DRM memory) + periodic `Depth-Anything-V2-Metric-*-Small-hf` (FP16, stride 3 default), `< 3 GB VRAM` auto-managed budget |
+| Control loop | Turn-based discrete moves (`goto`, `move`, `turn`) chosen by the AI one snapshot at a time | 20 Hz acceleration-limited `GUIDED` flight/safety loop (`AutonomyFlightController`) fed by streaming GPU `DAM4SAM` + demand-driven Depth Anything 3 Metric Large + 20 Hz ToF, critically damped world-frame gimbal tracking, and 360 panorama search (`look_around`, `approach_target`, `follow_target`, `orbit_target`) |
+| Local GPU vision | None required (0 GB CUDA VRAM) | Streaming GPU `DAM4SAM` (`sam2.1-hiera-small`, RAM+DRM memory) + demand-driven `depth-anything/DA3METRIC-LARGE` (native bfloat16 on Ampere or newer, float16 elsewhere, 504 px default, adjustable in Settings), about 2 GB VRAM while loaded |
 | Visual spotter | Optional open-vocab grounder | Selectable: Agent Vision (clean image, no grid/numbers/border/padding; the returned image itself is the coordinate frame; default), Moondream Cloud (`moondream3.1-9B-A2B`), Gemini Robotics-ER 2 (`v1beta`), or Local Model (PC) via built-in managed `llama.cpp` (`llama-server`) or External Server |
 | Studio controls | Selectable AI Pilot model, Stop AI turn button, persistent Studio MCP gateway (`:8000`), editable System Prompts | Same persistent Studio MCP gateway + AI Pilot brain + editable System Prompts + Stop AI turn + SAM 2.1 model selector (`tiny` / `small` / `base-plus`) + minimal live HUD (thin target corners and one status line; no filled box, mask tint or center dot) |
 | Arrival & standoff | AI inspects telemetry/frames between moves | Eroded SAM 2.1 mask metric depth, rangefinder priority, configurable `max_distance_m` & `max_travel_m` click-to-fly checkpoints, hard `>= 1.0 m` minimum standoff (`1.8 m` indoor / `2.5 m` outdoor for people), stall/obstacle guard |
@@ -259,7 +259,7 @@ If the target is not in view, search at 3-5 m AGL with the gimbal at -20..-35° 
 
 Coordinates are **normalized to the returned image** by default and every result echoes the interpreted `coord_space`; `0_1000` and `pixels` are explicit alternatives and are never auto-detected (their ranges overlap on small images). The snapshot frame is pinned for 90 s, so the `frame_id` an agent read survives model latency; the live camera ring alone would drop it in under a second. The full machine-readable contract is served as the `horus_flight_guide` MCP prompt and in the MCP `InitializeResult.instructions`.
 
-HORUS seeds GPU `DAM4SAM` (`SAM 2.1`) + periodic `Depth Anything V2` (sampling metric depth strictly inside the eroded mask) while `AutonomyFlightController` closes the 20 Hz `GUIDED` safety and velocity loop, so the agent spots once and never steers frame by frame. DAM4SAM maintains a pinned frame-0 anchor alongside a 3-slot Recent Appearance Memory (RAM) and 3-slot Distractor-Resolving Memory (DRM) with explicit per-step tensor pruning to keep VRAM bounded. When a target leaves the camera view or becomes occluded, HORUS pauses immediately in hover with the gimbal frozen (`Target out of view | Waiting`) and automatically re-acquires anywhere in frame with zero VLM calls, escalating only if `HORUS_OUT_OF_VIEW_TIMEOUT_S` (`6.0 s` default) expires. A cloud verifier that disagrees or is unavailable no longer tears down a healthy SAM 2.1 track; three consecutive mismatches trigger one re-anchor attempt and keep the lock if it fails.
+HORUS seeds GPU `DAM4SAM` (`SAM 2.1`) + demand-driven `Depth Anything 3 Metric Large` (sampling metric depth strictly inside the eroded mask, and running only while a target is locked, an agent measures distance, or the Studio depth view is open) while `AutonomyFlightController` closes the 20 Hz `GUIDED` safety and velocity loop, so the agent spots once and never steers frame by frame. DAM4SAM maintains a pinned frame-0 anchor alongside a 3-slot Recent Appearance Memory (RAM) and 3-slot Distractor-Resolving Memory (DRM) with explicit per-step tensor pruning to keep VRAM bounded. When a target leaves the camera view or becomes occluded, HORUS pauses immediately in hover with the gimbal frozen (`Target out of view | Waiting`) and automatically re-acquires anywhere in frame with zero VLM calls, escalating only if `HORUS_OUT_OF_VIEW_TIMEOUT_S` (`6.0 s` default) expires. A cloud verifier that disagrees or is unavailable no longer tears down a healthy SAM 2.1 track; three consecutive mismatches trigger one re-anchor attempt and keep the lock if it fails.
 
 ### `./models/` Folder Layout & Local Setup (`Windows` & `Linux`)
 
@@ -270,13 +270,8 @@ models/
 ├── sam2.1-hiera-small/                        # Default DAM4SAM SAM 2.1 weights (tiny / small / base-plus)
 │   ├── config.json
 │   └── model.safetensors
-├── Depth-Anything-V2-Metric-Indoor-Small-hf/
+├── da3metric-large/                           # Depth Anything 3 Metric Large
 │   ├── config.json
-│   ├── preprocessor_config.json
-│   └── model.safetensors
-├── Depth-Anything-V2-Metric-Outdoor-Small-hf/
-│   ├── config.json
-│   ├── preprocessor_config.json
 │   └── model.safetensors
 ├── local_vlm/                                 # Local VLM spotters (Qwen 3.5 4B / 2B / Gemma 4 E2B)
 │   └── qwen3.5-4b/
@@ -285,16 +280,18 @@ models/
 └── bin/                                       # Cross-platform llama.cpp llama-server (Windows .exe / Linux binary)
 ```
 
-`horus setup` (which also runs automatically on one-line installs and on startup whenever required SITL or model files are missing) downloads SITL, ONNX, DAM4SAM SAM 2.1 (`--sam2-size`), and Indoor/Outdoor Depth Anything V2 models by default:
+`horus setup` (which also runs automatically on one-line installs and on startup whenever required SITL or model files are missing) downloads SITL, ONNX, DAM4SAM SAM 2.1 (`--sam2-size`), and Depth Anything 3 Metric Large by default:
 
 ```bash
-# Download/verify SITL, ONNX, SAM 2.1, and Depth Anything V2 models (default)
+# Download/verify SITL, ONNX, SAM 2.1, and Depth Anything 3 Metric Large (default)
 horus setup
 
 # Optional: also install a Local VLM preset (qwen3.5-4b) GGUF + mmproj + pinned llama.cpp (b12900)
 horus setup --local-vlm qwen3.5-4b
 # Lighter presets: qwen3.5-2b | gemma-4-e2b
 ```
+
+`horus setup` also checks the PyTorch build. When `nvidia-smi` finds an NVIDIA GPU but `torch.cuda.is_available()` is `False` (a CPU-only wheel), it installs a matching CUDA wheel from the PyTorch index (for example driver CUDA 12.8 -> `cu128`). Use `--skip-torch-install` or `HORUS_SKIP_TORCH_INSTALL=1` to opt out. At runtime HORUS selects `cuda`, `mps`, or `cpu` automatically, uses `bfloat16` only on GPUs with native bf16 (Ampere or newer), `float16` on other CUDA/MPS hardware, and `float32` on CPU; no GPU model is hardcoded. Metric depth is demand-driven: it runs while a target is locked, an agent calls `measure_distance`, or the Studio depth view is open, and idles otherwise. The legacy Depth Anything V2 Indoor/Outdoor snapshots and the unused depth ONNX files are not part of the layout.
 
 Built-in local VLM mode runs exclusively via managed `llama.cpp` (`llama-server`, pinned release `b12900` with automatic CUDA 12/13 + `cudart`, Vulkan, or CPU archive selection; `llama-server` boots asynchronously so 3D world startup never blocks). You can also select **External Server** to point at Ollama (`ollama pull qwen3.5:4b` on `http://127.0.0.1:11434/v1`) or an external OpenAI-compatible vision server.
 

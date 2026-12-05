@@ -657,7 +657,7 @@ class CommanderASGI:
                             "width": payload.get("width"),
                             "height": payload.get("height"),
                         }
-                        for key in ("depth_seq", "depth_fps", "max_range_m", "environment_mode"):
+                        for key in ("depth_seq", "depth_fps", "max_range_m"):
                             if key in payload:
                                 meta_payload[key] = payload[key]
                         meta = json.dumps(meta_payload, ensure_ascii=False, separators=(",", ":"))
@@ -1035,7 +1035,6 @@ class CommanderASGI:
         try:
             res = await self.studio.set_autonomy_mode(
                 control_system=payload.get("control_system"),
-                environment_mode=payload.get("environment_mode"),
             )
         except ValueError as exc:
             await _send_json(send, 400, {"error": str(exc)})

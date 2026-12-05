@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
+import pytest
 
 from horus.autonomy.dam4sam_tracker import (
     Dam4SamMemoryManager,
@@ -14,7 +15,6 @@ from horus.autonomy.dam4sam_tracker import (
 )
 from horus.autonomy.models import check_autonomy_readiness
 from horus.autonomy.vision_engine import (
-    DepthScaleCalibrator,
     TrackedTarget,
     VisionEngine,
     build_compass_panorama,
@@ -257,7 +257,24 @@ def test_lock_target_uses_the_template_when_sam_memory_loses_the_jump() -> None:
     assert len(tracker.init_boxes) == 2  # seed frame + template re-seed
 
 
-def test_eroded_mask_depth_sampling_clearance_and_readiness() -> None:
+def test_eroded_mask_depth_sampling_clearance_and_readiness(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "horus.autonomy.models.accelerator_info",
+        lambda: {
+            "device": "cpu",
+            "device_type": "cpu",
+            "dtype": "float32",
+            "torch_version": "2.8.0",
+            "torch_cuda_version": None,
+            "cuda_available": False,
+            "mps_available": False,
+            "gpu_name": None,
+            "gpu_total_mb": None,
+            "driver_version": None,
+            "driver_cuda_version": None,
+            "nvidia_gpu_detected": False,
+        },
+    )
     h, w = 200, 200
     depth = np.full((h, w), 12.0, dtype=np.float32)
     # Interior of the target is at 2.4m; its 1-pixel rim bleeds background (12.0m).
@@ -275,9 +292,9 @@ def test_eroded_mask_depth_sampling_clearance_and_readiness() -> None:
     assert abs((estimate_clearance_m(depth) or 0.0) - 2.4) < 1e-4
 
     readiness = check_autonomy_readiness()
-    assert readiness["ready"] is True
     ids = {i["id"] for i in readiness["items"]}
-    assert ids == {"cuda", "sam2", "depth_indoor", "depth_outdoor"}
+    assert {"torch_device", "sam2", "depth"} <= ids
+    assert not {"cuda", "depth_indoor", "depth_outdoor"} & ids
 
 
 def test_dam4sam_memory_manager_ram_drm_scale_growth_and_oov_isolation() -> None:
@@ -582,35 +599,13 @@ def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:
     assert pano_img.shape[:2] == (960, 1280)
 
 
-def test_pinhole_angles_capture_attitude_and_depth_scale_calibrator() -> None:
+def test_pinhole_angles_and_capture_attitude() -> None:
     vfov = compute_vfov_deg(101.4, 640, 480)
     assert abs(vfov - 85.0) < 0.2
     dx, dy = pixel_offset_to_angles_deg(0.5, -0.5, 101.4, 640, 480)
     assert abs(dx - 50.7) < 0.2
     assert abs(dy + 42.5) < 0.2
     assert wrap_angle_deg(355.0 - 5.0) == -10.0
-
-    cal = DepthScaleCalibrator()
-    prior_out = cal.optical_prior("outdoor", width=640, height=480, hfov_deg=101.4)
-    prior_in = cal.optical_prior("indoor", width=640, height=480, hfov_deg=101.4)
-    assert 0.40 <= prior_out <= 0.48
-    assert prior_in == 1.0
-
-    # Simulate outdoor raw depth 2.5x larger than true rangefinder distance (2.4m -> 6.0m raw)
-    raw_map = np.full((480, 640), 6.0, dtype=np.float32)
-    s1 = cal.update_from_rangefinder(
-        "outdoor",
-        2.4,
-        raw_depth_map=raw_map,
-        g_pitch_deg=-15.0,
-        g_yaw_deg=8.0,
-        hfov_deg=101.4,
-    )
-    assert 0.35 <= s1 <= 0.45
-
-    # Motion parallax confirms 0.40x factor when advancing 2.0m along ray while raw drops 5.0m
-    s2 = cal.update_from_motion_parallax("outdoor", 2.0, 5.0, width=640, height=480, hfov_deg=101.4)
-    assert 0.35 <= s2 <= 0.45
 
     class _MinTracker:
         def init_track(self, bgr, **_kw):
@@ -743,22 +738,23 @@ def test_offscreen_pointer_tracks_gimbal_and_drone_motion() -> None:
 
 
 def test_depth_inference_runs_off_the_frame_loop() -> None:
-    # Depth Anything V2 takes tens of milliseconds. It used to run inline every depth_stride
-    # frames, so the live snapshot advanced in bursts (70-95 ms gaps) and the camera stream
-    # sampled down to roughly 20 fps. It must now be queued on a background worker.
+    # Depth Anything 3 takes tens of milliseconds. It used to run inline in the frame loop,
+    # so the live snapshot advanced in bursts (70-95 ms gaps) and the camera stream sampled
+    # down to roughly 20 fps. It must now be queued on a background worker.
     engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
     engine._models_loaded = True
     engine._load_depth_enabled = True
-    engine._depth_models = {"indoor": (object(), 20.0)}
+    engine._depth_model = object()
     engine._depth_executor = ThreadPoolExecutor(max_workers=1)
+    # Depth is demand-driven now; a measurement or the depth view turns it on.
+    engine.request_depth(hold_s=10.0)
     started = threading.Event()
     release = threading.Event()
 
-    def slow_infer(bgr, env, scale):
+    def slow_infer(bgr):
         started.set()
         assert release.wait(timeout=2.0)
-        raw = np.full(bgr.shape[:2], 2.0, dtype=np.float32)
-        return env, raw, raw * scale
+        return np.full(bgr.shape[:2], 2.0, dtype=np.float32)
 
     engine._infer_depth = slow_infer  # type: ignore[assignment]
     try:
@@ -777,10 +773,7 @@ def test_depth_inference_runs_off_the_frame_loop() -> None:
         engine._depth_future.result(timeout=2.0)  # type: ignore[union-attr]
         snap2 = engine.process_frame_sync(2, time.monotonic(), frame)
         assert snap2.depth_map_m is not None
-        expected_scale = engine._depth_calibrator.scale_for(
-            "indoor", width=frame.shape[1], height=frame.shape[0], hfov_deg=engine._hfov_deg
-        )
-        assert np.allclose(snap2.depth_map_m, 2.0 * expected_scale)
+        assert np.allclose(snap2.depth_map_m, 2.0)
     finally:
         release.set()
         executor, engine._depth_executor = engine._depth_executor, None
@@ -788,24 +781,198 @@ def test_depth_inference_runs_off_the_frame_loop() -> None:
             executor.shutdown(wait=True)
 
 
+def _wait_until(predicate, timeout_s: float = 2.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return bool(predicate())
+
+
+def test_depth_inference_is_demand_driven() -> None:
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    engine._models_loaded = True
+    engine._load_depth_enabled = True
+    engine._depth_model = object()
+    engine._depth_executor = ThreadPoolExecutor(max_workers=1)
+    submitted: list[np.ndarray] = []
+
+    def infer(bgr):
+        submitted.append(bgr)
+        return np.full(bgr.shape[:2], 2.0, dtype=np.float32)
+
+    engine._infer_depth = infer  # type: ignore[assignment]
+    frame = _synthetic_scene(160, 120)
+    try:
+        # Idle: no lock, no measurement, depth tab closed. The GPU stays with DAM4SAM.
+        engine.process_frame_sync(1, time.monotonic(), frame)
+        assert submitted == []
+
+        # The Studio depth view (or get_depth_frame) turns inference on.
+        engine.request_depth_view()
+        engine.process_frame_sync(2, time.monotonic(), frame)
+        assert _wait_until(lambda: bool(submitted))
+        assert _wait_until(lambda: engine._last_depth_map is not None)
+        engine.process_frame_sync(3, time.monotonic(), frame)
+        assert engine.latest_snapshot().depth_map_m is not None
+
+        # Once the view stops polling, the stale map is dropped and inference idles.
+        with engine._lock:
+            engine._depth_view_until = 0.0
+            engine._depth_demand_until = 0.0
+        assert _wait_until(lambda: engine._depth_future is None)
+        # Let any callback that already saw the old deadline finish before counting.
+        time.sleep(0.15)
+        before = len(submitted)
+        engine.process_frame_sync(4, time.monotonic(), frame)
+        engine.process_frame_sync(5, time.monotonic(), frame)
+        assert len(submitted) == before
+        assert engine.latest_snapshot().depth_map_m is None
+
+        # A one-shot agent measurement turns it back on.
+        engine.request_depth(hold_s=5.0)
+        engine.process_frame_sync(6, time.monotonic(), frame)
+        assert _wait_until(lambda: len(submitted) > before)
+    finally:
+        executor, engine._depth_executor = engine._depth_executor, None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+
+def test_live_camera_frame_is_published_before_sam_processes() -> None:
+    # The live view must advance at the camera rate even when DAM4SAM is still busy,
+    # while latest_snapshot() stays the last SAM processed frame for agent reads.
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    engine._models_loaded = True
+    frame = _synthetic_scene(160, 120)
+
+    engine.push_frame(1, time.monotonic(), frame)
+    live = engine.latest_live_frame()
+    assert live is not None and live.frame_id == 1
+    assert engine.latest_snapshot() is None
+
+    engine.push_frame(2, time.monotonic(), frame)
+    assert engine.latest_live_frame().frame_id == 2
+
+    engine.process_frame_sync(1, time.monotonic(), frame)
+    assert engine.latest_snapshot().frame_id == 1
+    assert engine.latest_live_frame().frame_id == 2
+
+
+def test_live_bbox_follows_gimbal_motion_between_sam_updates() -> None:
+    # SAM updates slowly; the live overlay must still move the box when the gimbal pans.
+    attitude = [0.0, 0.0, 0.0]
+    engine = VisionEngine(
+        load_depth=False,
+        tracker_factory=lambda: None,
+        attitude_provider=lambda: (attitude[0], attitude[1], attitude[2]),
+    )
+    engine._models_loaded = True
+    engine._hfov_deg = 90.0
+    engine._locked_target = TrackedTarget(
+        track_id=1,
+        description="box",
+        bbox_norm=(0.4, 0.4, 0.6, 0.6),
+        bbox_xyxy=(128.0, 96.0, 192.0, 144.0),
+        center_norm=(0.5, 0.5),
+        area_frac=0.04,
+    )
+    engine._ema_bbox = (128.0, 96.0, 192.0, 144.0)
+    engine._last_visible_world_yaw = 0.0
+    engine._last_visible_world_pitch = 0.0
+    frame = _synthetic_scene(160, 120)
+
+    engine.push_frame(1, time.monotonic(), frame)
+    live = engine.latest_live_frame()
+    assert live is not None and live.bbox_xyxy is not None
+    assert live.bbox_xyxy == pytest.approx((128.0, 96.0, 192.0, 144.0), abs=2.0)
+
+    attitude[2] = 20.0  # gimbal pans right, so the target moves left in the image
+    engine.push_frame(2, time.monotonic(), frame)
+    live = engine.latest_live_frame()
+    assert live is not None and live.bbox_xyxy is not None
+    center_x = 0.5 * (live.bbox_xyxy[0] + live.bbox_xyxy[2])
+    assert center_x < 120.0
+
+
+def test_depth_failure_backs_off_instead_of_spinning() -> None:
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    engine._models_loaded = True
+    engine._load_depth_enabled = True
+    engine._depth_model = object()
+    engine._depth_executor = ThreadPoolExecutor(max_workers=1)
+    calls: list[float] = []
+
+    def infer(bgr):
+        calls.append(time.monotonic())
+        return None
+
+    engine._infer_depth = infer  # type: ignore[assignment]
+    frame = _synthetic_scene(160, 120)
+    try:
+        engine.request_depth(hold_s=5.0)
+        engine.process_frame_sync(1, time.monotonic(), frame)
+        assert _wait_until(lambda: len(calls) == 1)
+        time.sleep(0.15)
+        engine.process_frame_sync(2, time.monotonic(), frame)
+        assert len(calls) == 1
+        assert engine._depth_failure_until > time.monotonic()
+    finally:
+        executor, engine._depth_executor = engine._depth_executor, None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+
+def test_ensure_depth_snapshot_waits_for_a_fresh_map() -> None:
+    engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
+    engine._models_loaded = True
+    engine._load_depth_enabled = True
+    engine._depth_model = object()
+    engine._depth_executor = ThreadPoolExecutor(max_workers=1)
+    engine._infer_depth = lambda bgr: np.full(bgr.shape[:2], 3.0, dtype=np.float32)  # type: ignore[assignment]
+    frame = _synthetic_scene(160, 120)
+    engine.process_frame_sync(1, time.monotonic(), frame)
+    assert engine.latest_snapshot().depth_map_m is None
+
+    def pump() -> None:
+        for frame_id in range(2, 40):
+            engine.process_frame_sync(frame_id, time.monotonic(), frame)
+            time.sleep(0.01)
+
+    worker = threading.Thread(target=pump, daemon=True)
+    worker.start()
+    try:
+        snap = engine.ensure_depth_snapshot(max_age_s=0.0, timeout_s=2.0)
+        assert snap is not None
+        assert snap.depth_map_m is not None
+        assert np.allclose(snap.depth_map_m, 3.0)
+    finally:
+        worker.join(timeout=3.0)
+        executor, engine._depth_executor = engine._depth_executor, None
+        if executor is not None:
+            executor.shutdown(wait=True)
+
+
 def test_depth_view_renders_only_on_demand_and_caches_each_depth_update(monkeypatch) -> None:
-    # The depth tab polls faster than Depth Anything completes. Rendering is on demand (no
+    # The depth tab polls faster than Depth Anything 3 completes. Rendering is on demand (no
     # connection, no work) and the same depth map must not be colorized and encoded twice.
     engine = VisionEngine(load_depth=False, tracker_factory=lambda: None)
     assert engine.render_depth_snapshot_jpeg() is None
 
     depth = np.linspace(0.5, 9.0, 240 * 320, dtype=np.float32).reshape(240, 320)
+    depth[0:20, 0:20] = np.inf
     with engine._lock:
-        engine._environment = "outdoor"
         engine._last_depth_map = depth
         engine._last_raw_depth_map = depth
         engine._depth_times.append(1000.0)
 
     jpeg, meta = engine.render_depth_snapshot_jpeg()
     assert jpeg.startswith(b"\xff\xd8")
-    # No model loaded: fall back to the default model range, not an arbitrary display value.
-    assert meta["max_range_m"] == 80.0
-    assert meta["environment_mode"] == "outdoor"
+    assert meta["range_m"] == [0.5, 20.0]
+    assert meta["inverse_depth"] is True
+    assert meta["depth_model"] == "depth-anything/DA3METRIC-LARGE"
+    assert "environment_mode" not in meta
     decoded = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
     assert decoded is not None and decoded.shape[:2] == depth.shape
 
@@ -813,20 +980,10 @@ def test_depth_view_renders_only_on_demand_and_caches_each_depth_update(monkeypa
     assert cached_jpeg is jpeg
     assert cached_meta["frame_id"] == meta["frame_id"]
 
-    # The range follows the loaded model's configured max_depth when it is known.
+    # A new depth update invalidates the JPEG cache and paints sky / inf pixels dark.
     with engine._lock:
-        engine._depth_models = {"outdoor": (object(), 25.0)}
+        engine._last_depth_map = np.full_like(depth, 4.0)
         engine._depth_times.append(1001.0)
-    configured_jpeg, configured_meta = engine.render_depth_snapshot_jpeg()
-    assert configured_jpeg is not jpeg
-    assert configured_meta["max_range_m"] == 25.0
-
-    # HORUS_DEPTH_VIEW_RANGE_M pins a display window when the model range is too wide for contrast.
-    monkeypatch.setenv("HORUS_DEPTH_VIEW_RANGE_M", "12")
-    pinned = VisionEngine(load_depth=False, tracker_factory=lambda: None)
-    with pinned._lock:
-        pinned._environment = "outdoor"
-        pinned._last_depth_map = depth
-        pinned._depth_times.append(1002.0)
-    _, pinned_meta = pinned.render_depth_snapshot_jpeg()
-    assert pinned_meta["max_range_m"] == 12.0
+    refreshed_jpeg, refreshed_meta = engine.render_depth_snapshot_jpeg()
+    assert refreshed_jpeg is not jpeg
+    assert refreshed_meta["depth_seq"] == meta["depth_seq"]

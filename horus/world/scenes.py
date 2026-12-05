@@ -14,6 +14,21 @@ from horus.world.textures import generate_scene_textures, write_png
 
 SCENE_NAMES = ("indoor_sar", "forest_sar", "urban_plaza", "procedural")
 
+# Built-in 3D drone camera: MuJoCo renders 640x480 with an 85 degree vertical FOV.
+# HORUS converts Depth Anything 3 canonical depth to metres with the matching
+# horizontal FOV, so this is the single source for that value (101.4006 degrees).
+DRONE_CAMERA_FOVY_DEG = 85.0
+DRONE_CAMERA_WIDTH = 640
+DRONE_CAMERA_HEIGHT = 480
+DRONE_CAMERA_HFOV_DEG = math.degrees(
+    2.0
+    * math.atan(
+        math.tan(math.radians(DRONE_CAMERA_FOVY_DEG) / 2.0)
+        * DRONE_CAMERA_WIDTH
+        / DRONE_CAMERA_HEIGHT
+    )
+)
+
 # Canonical Tag36h11 ID 0 fallback bitmap (10x10 with 1px white border -> 8x8 tag, 6x6 data)
 # Used only if cv2.aruco is unavailable; otherwise cv2.aruco generates the exact marker.
 _TAG36H11_ID0_FALLBACK = np.array(
@@ -340,7 +355,7 @@ def _quad_body_mjcf(home_pose: tuple[float, float, float]) -> str:
       <site name="tof_back_left" pos="-0.035 -0.035 0" zaxis="-0.707107 -0.707107 0"/>
       <site name="tof_front_left" pos="-0.035 0.035 0" zaxis="-0.707107 0.707107 0"/>
       <site name="tof_down" pos="0 0 -0.05" zaxis="0 0 -1"/>
-      <camera name="drone_cam" pos="0 0.155 -0.052" fovy="85" euler="90 0 0"/>
+      <camera name="drone_cam" pos="0 0.155 -0.052" fovy="{DRONE_CAMERA_FOVY_DEG:g}" euler="90 0 0"/>
     </body>
     <camera name="spectator_cam" pos="-2.6 -3.2 2.2" xyaxes="0.78 -0.62 0 0.28 0.35 0.89" fovy="65"/>"""
 

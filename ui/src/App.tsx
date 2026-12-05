@@ -745,11 +745,7 @@ export function App() {
               />
               <span>
                 {(studioStatus?.autonomy?.control_system || autonomyStatus?.control_system) === "autonomy"
-                  ? `Autonomous Vision · ${
-                      (studioStatus?.autonomy?.environment_mode || autonomyStatus?.environment_mode) === "outdoor"
-                        ? "Outdoor"
-                        : "Indoor"
-                    }`
+                  ? "Autonomous Vision"
                   : "Classic Mode"}
               </span>
             </button>
@@ -992,11 +988,7 @@ export function App() {
                     autonomyStatus && (
                       <AutonomyFlightBar
                         token={token}
-                        autonomy={{
-                          ...autonomyStatus,
-                          environment_mode:
-                            studioStatus?.autonomy?.environment_mode || autonomyStatus.environment_mode,
-                        }}
+                        autonomy={autonomyStatus}
                         onUpdated={refreshStudio}
                       />
                     )}

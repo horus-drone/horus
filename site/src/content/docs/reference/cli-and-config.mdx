@@ -19,7 +19,7 @@ horus tui                         # Interactive terminal control app (--server-u
 horus mcp                         # Run the Drone board MCP server (--no-perception for flight-only)
 
 # Setup, diagnostics & logs
-horus setup                       # Download and verify SITL, ONNX, SAM 2.1, and Depth Anything V2 models (--check, --skip-vision-models, --sam2-size)
+horus setup                       # Download and verify SITL, ONNX, SAM 2.1, and Depth Anything 3 Metric Large models; install a CUDA PyTorch wheel when needed (--check, --skip-vision-models, --sam2-size, --skip-torch-install)
 horus setup --local-vlm qwen3.5-4b  # Also download Qwen/Gemma GGUF + mmproj + pinned llama.cpp (b12900) into ./models/
 horus doctor                      # Check Python, MuJoCo, SITL, models, serial ports, and AI keys (--json)
 horus logs                        # Inspect and tail Studio, Drone board, World, SITL, and event logs (-f, --service, --level)
@@ -91,7 +91,10 @@ YAML configs are parsed **strictly**: unknown keys are rejected at startup so ty
 | `HORUS_SITL_BIN`, `HORUS_YOLO_MODEL`, `HORUS_REID_MODEL` | Explicit binary/model overrides |
 | `HORUS_GROUNDER_HF_CACHE` | Offline Hugging Face cache directory (`HF_HUB_OFFLINE=1`) |
 | `HORUS_GROUNDER_THREADS` | CPU threads for the simulator's grounder (`6`). Each busy core slows Gazebo on a laptop-class CPU: lower it when bench trials fall below the 0.5 real-time-factor validity line |
-| `HORUS_CONTROL_SYSTEM`, `HORUS_ENVIRONMENT_MODE` | Select Layer 2 engine (`classic` or `autonomy`) and scene profile (`indoor` or `outdoor`) |
+| `HORUS_CONTROL_SYSTEM` | Select the Layer 2 engine (`classic` or `autonomy`) |
 | `HORUS_SAM2_SIZE`, `HORUS_OUT_OF_VIEW_TIMEOUT_S` | Select DAM4SAM SAM 2.1 model size (`sam2.1-hiera-tiny`, `sam2.1-hiera-small`, `sam2.1-hiera-base-plus`) and out-of-view wait timeout before re-anchor (`6.0` s) |
+| `HORUS_DEPTH_PROCESS_RES`, `HORUS_DEPTH_LOCKED_INTERVAL_S`, `HORUS_DEPTH_VIEW_HOLD_S` | Depth Anything 3 processing resolution (`504`, also the Studio **Depth Resolution** setting; lower it when GPU time matters more than detail), minimum seconds between depth updates while a target is locked (`0.5`), and seconds the depth view keeps inference alive after its last poll (`2.0`) |
 | `HORUS_GROUNDING_PROVIDER`, `HORUS_AUTONOMY_LOCAL_*` | Visual spotter (`agent`, `moondream`, `gemini`, or `local`) and local VLM mode (`managed` via `llama.cpp` `llama-server` on `:8081`, or `external`), model dir (`qwen3.5-4b`), URL, model ID, and coordinate format |
 | `HORUS_MODELS_DIR`, `HORUS_LOCAL_VLM_PORT` | Override `./models/` root directory and managed `llama-server` port (`8081`) |
+
+Depth Anything 3 predicts canonical depth that assumes a 300 px virtual focal length. HORUS converts it to metres as `raw * focal_px / 300`, where `focal_px` comes from the configured horizontal FOV at DA3 processing resolution. The HFOV must match the actual camera: Built-in 3D scenes use 101.4 degrees (derived from the scene camera's 85 degree vertical FOV at 640x480), GTA V and Gazebo use 84 degrees (matching `HorusGta.ini` and the Gazebo camera), and a real drone uses the Studio **Camera HFOV** setting. A wrong HFOV scales every metre reading by the same focal ratio, so set it from the lens's horizontal (not diagonal) field of view.

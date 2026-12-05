@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from pathlib import Path
 import threading
 import time
 
 import httpx
 import numpy as np
+import pytest
 
 from horus.commander.server import create_app
 from horus.config import HorusConfig
@@ -48,7 +50,6 @@ class _FakeVision:
             perception_latency_ms=12.0,
             vision_fps=42.0,
             depth_fps=14.0,
-            environment_mode="indoor",
         )
 
     def start(self) -> None:
@@ -151,8 +152,7 @@ class _FakeVision:
             "depth_fps": 14.0,
             "perception_latency_ms": 12.0,
             "vram_mb": 0.0,
-            "depth_residency_mode": "both_resident",
-            "environment_mode": self._env,
+            "depth_residency_mode": "loaded",
             "locked_track_id": self._locked.track_id if self._locked else None,
             "tracking_score": self._locked.tracking_score if self._locked else None,
             "tracking_health": self._locked.health if self._locked else None,
@@ -179,6 +179,10 @@ def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Pat
 
     # The fake airframe does not move, so skip the real 90-degree turn waits between panorama views.
     monkeypatch.setattr(AutonomySkills, "_yaw_step", lambda self, cancel, step: None)
+    monkeypatch.setattr(
+        "horus.autonomy.control_mode_manager.check_autonomy_readiness",
+        lambda **kw: {"ready": True, "items": [], "models_dir": str(tmp_path)},
+    )
     store = StudioSettingsStore(tmp_path)
     flight = FakeFlight(mode="GUIDED", armed=True)
     bus = EventBus()
@@ -725,7 +729,12 @@ def test_out_of_view_auto_reacquire_anywhere_with_zero_vlm_calls(monkeypatch) ->
 
 
 def test_world_frame_gimbal_stabilizes_under_stale_frames_and_body_yaw() -> None:
-    """Repeating the same frame_id while the drone yaws must NEVER double-integrate stale pixel error."""
+    """Stale detector frames must hold the last gimbal setpoint.
+
+    Camera aim is determined only by DAM4SAM detector frames: with no new
+    frame, body yaw alone must not re-aim the gimbal (no double integration
+    of stale pixel error, no video-rate counter-rotation).
+    """
     from horus.flight import Pose
 
     flight = FakeFlight(Pose(0.0, 0.0, 3.0), mode="GUIDED", armed=True)
@@ -771,13 +780,13 @@ def test_world_frame_gimbal_stabilizes_under_stale_frames_and_body_yaw() -> None
         skills.stop_and_hover()
         th.join(timeout=2.0)
 
-        # Gimbal must track world ray cleanly: initial ~ +20 deg, then counter-rotate down to ~ +5 deg
-        # (never jumping up to 10 + 20 = 30+ deg from double integration!)
+        # Initial detector frame aims at ~ +20 deg; the stale frame that
+        # follows (despite the body yaw step) must hold that setpoint.
         max_cmd_yaw = max(y for _p, y in gimbal.points)
         min_cmd_yaw = min(y for _p, y in gimbal.points)
         assert 15.0 <= first_yaw <= 25.0
         assert max_cmd_yaw <= first_yaw + 1.5
-        assert min_cmd_yaw < first_yaw - 10.0
+        assert min_cmd_yaw >= first_yaw - 1.5
     finally:
         ctrl.close()
 
@@ -961,6 +970,86 @@ def test_critically_damped_gimbal_eliminates_shake_under_quantized_heading_and_j
         dy = [yaws[i] - yaws[i - 1] for i in range(1, len(yaws))]
         reversals = sum(1 for i in range(1, len(dy)) if dy[i] * dy[i - 1] < -0.25)
         assert reversals == 0, f"unexpected gimbal reversals under small jitter: {yaws}"
+    finally:
+        stop.set()
+        ctrl.close()
+
+
+def test_gimbal_tracks_moving_drone_without_snap_or_reversal() -> None:
+    """Low-rate SAM updates must not snap the gimbal while the drone translates.
+
+    Gimbal commands are issued only on detector frames (here the fake SAM
+    thread updates the frame at 50 Hz with the true bearing); between
+    detector frames the last setpoint is held and the device slews to it.
+    """
+    from horus.flight import Pose
+
+    flight = FakeFlight(Pose(0.0, 0.0, 3.0), mode="GUIDED", armed=True)
+    flight._telemetry.heading_deg = 0.0  # type: ignore[attr-defined]
+    gimbal = FakeGimbal(pitch_deg=-15.0)
+    gimbal.report(-15.0, 0.0, 0.0)
+    vision = _FakeVision()
+    vision._snap.capture_heading_deg = 0.0
+    vision._snap.capture_gimbal_pitch_deg = -15.0
+    vision._snap.capture_gimbal_yaw_deg = 0.0
+    vision._snap.advisory_obstacle_m = 20.0
+    target = vision.lock_bbox((0.50, 0.45, 0.56, 0.55), "moving drone target")
+    target.distance_m = 15.0
+    target.world_pos = (14.0, 6.0, 1.0)
+
+    stop = threading.Event()
+
+    def _move_and_frame() -> None:
+        fid = 1
+        east = 0.0
+        tan_hx = math.tan(math.radians(101.4) / 2.0)
+        tan_hy = tan_hx * (240 / 320)
+        while not stop.is_set():
+            east += 0.06
+            flight._telemetry.pose = Pose(0.0, east, 3.0)  # type: ignore[attr-defined]
+            yaw_deg = math.degrees(math.atan2(6.0 - east, 14.0))
+            pitch_deg = math.degrees(math.atan2(-2.0, math.hypot(14.0, 6.0 - east)))
+            fid += 1
+            target.center_norm = (
+                0.5 + math.tan(math.radians(yaw_deg)) / (2.0 * tan_hx),
+                0.5 + math.tan(math.radians(-15.0 - pitch_deg)) / (2.0 * tan_hy),
+            )
+            target.distance_m = math.hypot(14.0, 6.0 - east, -2.0)
+            vision._snap.frame_id = fid
+            time.sleep(0.02)
+
+    ctrl = AutonomyFlightController(flight, environment_mode="outdoor")
+    ctrl.start()
+    th = threading.Thread(target=_move_and_frame, daemon=True)
+    th.start()
+    try:
+        skills = AutonomySkills(
+            vision,  # type: ignore[arg-type]
+            MockGroundingProvider(),
+            ctrl,
+            gimbal=gimbal,  # type: ignore[arg-type]
+            hfov_deg=101.4,
+            verify_interval_s=0.0,
+        )
+        t_run = threading.Thread(
+            target=lambda: skills.approach_target(
+                description="moving drone target", stop_distance_m=2.0, timeout_s=4.0, environment="outdoor"
+            ),
+            daemon=True,
+        )
+        t_run.start()
+        time.sleep(0.9)
+        skills.stop_and_hover()
+        t_run.join(timeout=2.0)
+
+        yaws = [y for _p, y in gimbal.points]
+        assert len(yaws) >= 5
+        steps = [abs(yaws[i] - yaws[i - 1]) for i in range(1, len(yaws))]
+        assert max(steps) <= 4.0, f"gimbal yaw snapped between commands: {yaws}"
+        dy = [yaws[i] - yaws[i - 1] for i in range(1, len(yaws))]
+        reversals = sum(1 for i in range(1, len(dy)) if dy[i] * dy[i - 1] < -0.25)
+        assert reversals == 0, f"gimbal yaw reversed while tracking a moving drone: {yaws}"
+        assert 8.0 < yaws[-1] < 20.0
     finally:
         stop.set()
         ctrl.close()

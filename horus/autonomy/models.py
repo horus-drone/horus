@@ -1,12 +1,22 @@
-"""Offline model resolution, CUDA VRAM inspection, and DAM4SAM (SAM 2.1) / Depth readiness."""
+"""Offline model resolution, accelerator inspection, and DAM4SAM / Depth Anything 3 readiness."""
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
+from horus.accelerator import (
+    accelerator_info,
+    cuda_mismatch_warning,
+    describe_accelerator,
+    memory_stats,
+)
 from horus.paths import default_assets_dir, detect_project_root
+
+logger = logging.getLogger(__name__)
+_READINESS_WARNINGS_LOGGED: set[str] = set()
 
 DEFAULT_SAM2_SIZE = "sam2.1-hiera-small"
 SAM2_MODEL_SPECS: dict[str, dict[str, str]] = {
@@ -77,42 +87,6 @@ def resolve_sam2_model_path(
     return resolve_autonomy_models_dir(models_dir) / size_key
 
 
-def resolve_depth_model_path(
-    environment: Literal["indoor", "outdoor"],
-    models_dir: Path | str | None = None,
-) -> Path | None:
-    """Auto-detect Indoor or Outdoor Depth-Anything-V2-Metric-*-Small model inside `./models/`."""
-    base = resolve_autonomy_models_dir(models_dir)
-    if not base.is_dir():
-        return None
-    target_token = "indoor" if str(environment).strip().lower() == "indoor" else "outdoor"
-    # Prefer HF directories containing config.json + model.safetensors.
-    dirs = sorted(
-        p for p in base.iterdir()
-        if p.is_dir()
-        and "depth-anything" in p.name.lower()
-        and target_token in p.name.lower()
-        and (p / "config.json").is_file()
-    )
-    if dirs:
-        return dirs[0]
-    # Fallback to any matching folder or standalone safetensors file.
-    any_dirs = sorted(
-        p for p in base.iterdir()
-        if p.is_dir() and "depth-anything" in p.name.lower() and target_token in p.name.lower()
-    )
-    if any_dirs:
-        return any_dirs[0]
-    files = sorted(
-        p for p in base.iterdir()
-        if p.is_file()
-        and "depth-anything" in p.name.lower()
-        and target_token in p.name.lower()
-        and p.suffix.lower() in {".safetensors", ".bin", ".pt"}
-    )
-    return files[0] if files else None
-
-
 def check_sam2_available() -> tuple[bool, str]:
     """Verify `transformers.Sam2VideoModel` and `Sam2VideoProcessor` are importable."""
     try:
@@ -124,102 +98,9 @@ def check_sam2_available() -> tuple[bool, str]:
         return False, f"Sam2VideoModel unavailable ({type(exc).__name__}: {exc}); install transformers>=4.56.0"
 
 
-def build_depth_anything_config(environment: Literal["indoor", "outdoor"]):
-    """Build exact offline DepthAnythingConfig for Metric Small (20m indoor / 80m outdoor)."""
-    from transformers import DepthAnythingConfig, Dinov2Config
-
-    max_depth = 20 if str(environment).strip().lower() == "indoor" else 80
-    backbone_cfg = Dinov2Config(
-        hidden_size=384,
-        num_hidden_layers=12,
-        num_attention_heads=6,
-        mlp_ratio=4,
-        image_size=518,
-        patch_size=14,
-        out_features=["stage3", "stage6", "stage9", "stage12"],
-        reshape_hidden_states=False,
-    )
-    return DepthAnythingConfig(
-        backbone_config=backbone_cfg,
-        reassemble_hidden_size=384,
-        reassemble_factors=[4, 2, 1, 0.5],
-        neck_hidden_sizes=[48, 96, 192, 384],
-        fusion_hidden_size=64,
-        head_in_index=-1,
-        head_hidden_size=32,
-        depth_estimation_type="metric",
-        max_depth=max_depth,
-    )
-
-
-def load_depth_model_offline(
-    path: Path,
-    environment: Literal["indoor", "outdoor"],
-    device: str = "cuda:0",
-    *,
-    fp16: bool = True,
-) -> tuple[Any, float]:
-    """Load Depth Anything V2 Metric Small completely offline (`local_files_only=True`)."""
-    import torch
-    from transformers import DepthAnythingConfig, DepthAnythingForDepthEstimation
-
-    max_depth = 20.0 if str(environment).strip().lower() == "indoor" else 80.0
-    if path.is_dir() and (path / "config.json").is_file():
-        import json as _json
-
-        cfg_obj = None
-        try:
-            raw_cfg = _json.loads((path / "config.json").read_text(encoding="utf-8"))
-            if isinstance(raw_cfg, dict):
-                raw_md = raw_cfg.get("max_depth")
-                if isinstance(raw_md, (int, float)) and raw_md > 0:
-                    max_depth = float(raw_md)
-                    raw_cfg["max_depth"] = int(round(max_depth))
-                cfg_obj = DepthAnythingConfig.from_dict(raw_cfg)
-        except Exception:
-            cfg_obj = None
-        fp_kwargs: dict[str, Any] = {"local_files_only": True}
-        if cfg_obj is not None:
-            fp_kwargs["config"] = cfg_obj
-        model = DepthAnythingForDepthEstimation.from_pretrained(str(path), **fp_kwargs)
-        cfg_max = getattr(model.config, "max_depth", None)
-        if isinstance(cfg_max, (int, float)) and cfg_max > 0:
-            max_depth = float(cfg_max)
-    elif path.is_file() and path.suffix.lower() == ".safetensors":
-        from safetensors.torch import load_file
-
-        cfg = build_depth_anything_config(environment)
-        model = DepthAnythingForDepthEstimation(cfg)
-        sd = load_file(str(path))
-        model.load_state_dict(sd, strict=True)
-    else:
-        raise FileNotFoundError(f"Unsupported or incomplete depth model path: {path}")
-
-    model.eval()
-    if fp16 and str(device).startswith("cuda"):
-        model = model.to(device=device, dtype=torch.float16)
-    else:
-        model = model.to(device=device)
-    return model, max_depth
-
-
 def cuda_vram_mb() -> dict[str, float]:
     """Return current and peak CUDA VRAM metrics in MiB (zeros when CUDA is unavailable)."""
-    try:
-        import torch
-
-        if not torch.cuda.is_available():
-            return {"allocated_mb": 0.0, "reserved_mb": 0.0, "peak_mb": 0.0, "total_mb": 0.0}
-        mib = 1024.0 * 1024.0
-        total = torch.cuda.get_device_properties(0).total_memory / mib
-        return {
-            "allocated_mb": round(torch.cuda.memory_allocated(0) / mib, 1),
-            "reserved_mb": round(torch.cuda.memory_reserved(0) / mib, 1),
-            "peak_mb": round(torch.cuda.max_memory_allocated(0) / mib, 1),
-            "total_mb": round(total, 1),
-        }
-    except Exception:
-        return {"allocated_mb": 0.0, "reserved_mb": 0.0, "peak_mb": 0.0, "total_mb": 0.0}
+    return memory_stats("cuda")
 
 
 def check_autonomy_readiness(
@@ -231,29 +112,42 @@ def check_autonomy_readiness(
     local_model_dir: str | None = None,
     local_base_url: str | None = None,
 ) -> dict[str, Any]:
-    """Inspect local CUDA GPU, DAM4SAM (SAM 2.1), Depth Anything V2, and optional Local VLM availability."""
+    """Inspect the PyTorch accelerator, DAM4SAM (SAM 2.1), Depth Anything 3, and optional Local VLM."""
+    from horus.autonomy.depth_models import (
+        DEPTH_MODEL_ID,
+        DEPTH_MODEL_LABEL,
+        check_depth_available,
+        depth_model_files_ready,
+        resolve_depth_model_path,
+    )
+
     base = resolve_autonomy_models_dir(models_dir)
     items: list[dict[str, Any]] = []
+    warnings: list[str] = []
 
-    # 1. CUDA GPU (for DAM4SAM SAM 2.1 + Depth Anything V2 Metric Small)
-    cuda_ok = False
-    cuda_detail = "PyTorch CUDA unavailable"
-    try:
-        import torch
-
-        cuda_ok = bool(torch.cuda.is_available())
-        if cuda_ok:
-            name = torch.cuda.get_device_name(0)
-            total_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
-            cuda_detail = f"{name} ({total_gb:.1f} GB VRAM)"
-    except Exception as exc:
-        cuda_detail = f"PyTorch unavailable ({type(exc).__name__})"
+    # 1. PyTorch accelerator and precision (CUDA, MPS, or CPU).
+    accelerator = accelerator_info()
+    device_ok = "error" not in accelerator
+    device_detail = describe_accelerator(accelerator)
+    mismatch = cuda_mismatch_warning(accelerator)
+    if mismatch:
+        warnings.append(mismatch)
+        device_detail = f"{device_detail} | WARNING: {mismatch}"
+        if mismatch not in _READINESS_WARNINGS_LOGGED:
+            _READINESS_WARNINGS_LOGGED.add(mismatch)
+            logger.warning("%s", mismatch)
+    if not device_ok:
+        device_detail = f"PyTorch unavailable ({accelerator.get('error', 'unknown error')})"
     items.append({
-        "id": "cuda",
-        "label": "CUDA GPU",
-        "ok": cuda_ok,
-        "detail": cuda_detail,
-        "fix_hint": "Install CUDA-enabled PyTorch and NVIDIA drivers.",
+        "id": "torch_device",
+        "label": "PyTorch Device",
+        "ok": device_ok,
+        "detail": device_detail,
+        "fix_hint": (
+            "Run `horus setup` to install a CUDA-enabled PyTorch wheel, or update the NVIDIA driver."
+            if mismatch
+            else "Install PyTorch (CUDA, MPS, or CPU build) for Depth Anything 3."
+        ),
     })
 
     # 2. DAM4SAM (SAM 2.1 Video Model in ./models/sam2.1-hiera-*/)
@@ -275,17 +169,28 @@ def check_autonomy_readiness(
         "fix_hint": f"Run `horus setup --sam2-size {eff_sam2_size}` or place {eff_sam2_size} in {base}.",
     })
 
-    # 3. Depth Indoor & Outdoor
-    for env_name, label in (("indoor", "Indoor depth model"), ("outdoor", "Outdoor depth model")):
-        dpath = resolve_depth_model_path(env_name, base)  # type: ignore[arg-type]
-        d_ok = dpath is not None and dpath.exists()
-        items.append({
-            "id": f"depth_{env_name}",
-            "label": label,
-            "ok": d_ok,
-            "detail": dpath.name if d_ok and dpath is not None else f"Missing in {base}",
-            "fix_hint": f"Run `horus setup` or place Depth-Anything-V2-Metric-{env_name.capitalize()}-Small-hf in {base}",
-        })
+    # 3. Depth Anything 3 Metric Large weights and Python package.
+    depth_path = resolve_depth_model_path(base)
+    depth_files_ok = depth_model_files_ready(depth_path)
+    depth_api_ok, depth_api_detail = check_depth_available()
+    items.append({
+        "id": "depth",
+        "label": DEPTH_MODEL_LABEL,
+        "ok": depth_files_ok and depth_api_ok,
+        "detail": (
+            f"{depth_path.name} ({depth_api_detail})"
+            if depth_files_ok and depth_api_ok
+            else (
+                depth_api_detail
+                if not depth_api_ok
+                else f"Missing {DEPTH_MODEL_ID} weights at {depth_path}"
+            )
+        ),
+        "fix_hint": (
+            "Run `horus setup` to download "
+            f"{DEPTH_MODEL_ID} into {depth_path} and install depth-anything-3."
+        ),
+    })
 
     # 4. Optional Local VLM checks when grounding_provider == "local"
     if str(grounding_provider or "").strip().lower() == "local":
@@ -335,6 +240,8 @@ def check_autonomy_readiness(
         "ready": all_ok,
         "models_dir": str(base),
         "items": items,
+        "warnings": warnings,
+        "accelerator": accelerator,
     }
 
 
@@ -343,34 +250,37 @@ def check_autonomy_model_files(
     *,
     sam2_size: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Fast disk-only check for SAM 2.1 and Depth Anything V2 Metric Indoor/Outdoor Small weights."""
+    """Fast disk-only check for SAM 2.1 and Depth Anything 3 Metric Large weights."""
+    from horus.autonomy.depth_models import (
+        DEPTH_MODEL_ID,
+        depth_model_files_ready,
+        resolve_depth_model_path,
+    )
+
     base = resolve_autonomy_models_dir(models_dir)
     eff_sam2_size = normalize_sam2_size(sam2_size)
     sam2_path = resolve_sam2_model_path(eff_sam2_size, base)
     sam2_ok = (sam2_path / "config.json").is_file() and (
         (sam2_path / "model.safetensors").is_file() or (sam2_path / "pytorch_model.bin").is_file()
     )
-    statuses: dict[str, dict[str, Any]] = {
+    depth_path = resolve_depth_model_path(base)
+    depth_ok = depth_model_files_ready(depth_path)
+    return {
         "sam2": {
             "available": sam2_ok,
             "path": str(sam2_path) if sam2_ok else None,
             "detail": f"{sam2_path.name} ({sam2_path})" if sam2_ok else f"Missing {eff_sam2_size} in {base}",
-        }
+        },
+        "depth": {
+            "available": depth_ok,
+            "path": str(depth_path) if depth_ok else None,
+            "detail": (
+                f"{depth_path.name} ({depth_path})"
+                if depth_ok
+                else f"Missing {DEPTH_MODEL_ID} in {base}"
+            ),
+        },
     }
-    for env_name in ("indoor", "outdoor"):
-        dpath = resolve_depth_model_path(env_name, base)  # type: ignore[arg-type]
-        d_ok = bool(
-            dpath is not None
-            and dpath.is_dir()
-            and (dpath / "config.json").is_file()
-            and ((dpath / "model.safetensors").is_file() or (dpath / "pytorch_model.bin").is_file())
-        )
-        statuses[f"depth_{env_name}"] = {
-            "available": d_ok,
-            "path": str(dpath) if d_ok and dpath is not None else None,
-            "detail": f"{dpath.name} ({dpath})" if d_ok and dpath is not None else f"Missing Depth V2 {env_name} in {base}",
-        }
-    return statuses
 
 
 def autonomy_models_ready(
@@ -378,6 +288,6 @@ def autonomy_models_ready(
     *,
     sam2_size: str | None = None,
 ) -> bool:
-    """Return True when SAM 2.1 and both Depth Anything V2 Metric Small models are present on disk."""
+    """Return True when SAM 2.1 and Depth Anything 3 Metric Large are present on disk."""
     statuses = check_autonomy_model_files(models_dir, sam2_size=sam2_size)
     return all(bool(entry.get("available")) for entry in statuses.values())

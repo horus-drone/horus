@@ -224,7 +224,7 @@ def autonomy_commander_guidance(link_loss_rth_delay_s: float) -> str:
         "- Track and fly: lock_target, approach_target, follow_target, orbit_target.\n"
         "- Transit: take_off, goto, move, turn, look, hold, land, rth, wait_for_task.\n"
         "- World: get_state, get_drone_state, get_map, find_place, get_area_map, mark_place, "
-        "plan_route, set_environment_mode.\n"
+        "plan_route.\n"
         "- More: prompts/get horus_flight_guide (one page).\n"
     )
 
