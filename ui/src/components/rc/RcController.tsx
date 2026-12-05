@@ -50,11 +50,17 @@ const KEY_CODES = new Set([
   "KeyW", "KeyS", "KeyA", "KeyD", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
 ]);
 
+/** Input types that do not take typed text: keys still fly while one of these has focus. */
+const NON_TEXT_INPUT_TYPES = new Set([
+  "checkbox", "radio", "button", "submit", "reset", "range", "color", "file", "image",
+]);
+
 function isTextTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  if (target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+  if (target instanceof HTMLInputElement) return !NON_TEXT_INPUT_TYPES.has(target.type.toLowerCase());
+  return false;
 }
 
 export function RcController({
@@ -201,6 +207,11 @@ export function RcController({
       changed();
     };
     const onKeyUp = (e: KeyboardEvent) => {
+      // A focused button or checkbox activates on Space at keyup: block it so nothing follows the Hold.
+      if (e.code === "Space" && !isTextTarget(e.target)) {
+        e.preventDefault();
+        return;
+      }
       if (!keysDown.current.has(e.code)) return;
       if (e.code.startsWith("Arrow")) e.preventDefault();
       keysDown.current.delete(e.code);
