@@ -934,8 +934,6 @@ export function App() {
                       studioStatus={studioStatus}
                       frame={frame}
                       events={events}
-                      controlsDisabled={!running}
-                      onManualMove={manualMove}
                       onSpectatorHeading={onSpectatorHeading}
                     />
                   )}
