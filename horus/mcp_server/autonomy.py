@@ -35,9 +35,16 @@ def _format_skill_result(result: dict[str, Any]) -> list[Any]:
 
     payload = dict(result)
     jpeg = payload.pop("snapshot_jpeg", None)
+    # Per-tile panorama pictures (look_around include_tiles): each tile is its own
+    # image block in views[] order, after the panorama, before the JSON text.
+    tile_jpegs = payload.pop("tile_jpegs", None)
     blocks: list[Any] = []
     if isinstance(jpeg, (bytes, bytearray)) and len(jpeg) > 0:
         blocks.append(Image(data=bytes(jpeg), format="jpeg"))
+    if isinstance(tile_jpegs, (list, tuple)):
+        for tile in tile_jpegs:
+            if isinstance(tile, (bytes, bytearray)) and len(tile) > 0:
+                blocks.append(Image(data=bytes(tile), format="jpeg"))
     blocks.append(TextContent(type="text", text=to_json(payload)))
     return blocks
 
@@ -71,12 +78,20 @@ async def look_around(
     num_views: int = 4,
     pitch_deg: float = -15.0,
     environment: Literal["indoor", "outdoor"] | None = None,
+    include_tiles: bool = True,
 ) -> list[Any]:
     """Capture a labeled 4-view (2x2) compass panorama in one call.
 
     Each `views[]` entry reports its own `frame_id`, compass heading and
     `tile_origin_px`/`tile_size_px`; pass that frame_id to `zoom_frame` to inspect a tile
-    without turning back. The stitched panorama itself has no frame_id.
+    without turning back. The stitched panorama itself has no frame_id. The result also
+    reports the start/end heading and drift: a target in one tile is not in the live
+    picture after the panorama turns back, so the easiest next step is
+    `look(pitch_deg=-25, heading_deg=<that view's heading_deg>)`, then
+    `capture_snapshot()` and lock in that normal picture. By default each tile is also
+    returned as its own picture (after the panorama, in `views[]` order), so points can
+    be read directly in a tile picture instead of converting stitched-panorama
+    coordinates; pass `include_tiles=False` to save the extra pictures.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -86,6 +101,7 @@ async def look_around(
         num_views,
         pitch_deg,
         environment,
+        include_tiles,
     )
     return _format_skill_result(res)
 
@@ -104,17 +120,24 @@ async def lock_target(
 
     Send the snapshot's `frame_id` and `coord_space="norm"`. On "success", keep
     `lock.track_id` for approach_target, and check the returned picture: the box must
-    hold only the target. Lock from far away is fine (approach_target corrects the rough
+    hold only the target. `lock.slant_distance_m` is the direct camera-to-target
+    distance (`lock.distance_m` is its alias) and `lock.horizontal_distance_m` the
+    ground estimate for stop bands. Lock from far away is fine (approach_target corrects the rough
     distance), but only when you are SURE it is the right thing - enlarge it with
     zoom_frame first when small or unclear. A box covering something else means: fly
     closer and lock again, do not approach.
 
     On "no_lock" nothing is locked (`lock.track_id` is null, nothing flies): the
-    tracker saw no clear outline, or it was too small. For too small, `fly_closer`
+    tracker saw no clear outline, or it was too small, or the mask changed size by
+    4x or more between your inspected frame and the live frame (`seed_suspect_forward`
+    - the camera had turned away from the inspected picture, so the live mask is a
+    different object; point the camera back, capture, and lock there). For too small, `fly_closer`
     suggests one short goto leg toward the target (use it only when the identity is
     confirmed). A failed lock moves neither drone nor camera, so points from the same
     picture stay valid; a successful lock turns the camera, so capture a new picture
-    before reusing old points.
+    before reusing old points. When your frame is not the live frame, the returned
+    picture is the live one (`returned_image_is_seed_frame` is false): verify the box
+    in that live picture holds only the target before approaching.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -178,7 +201,10 @@ async def approach_target(
     distances; `lock.distance_m` is the direct distance from the camera, so it reads
     larger at height even on success - check `lock.horizontal_distance_m`. On
     "success" the find is complete: do not fly on searching. `already_in_range=true`:
-    already close enough, it did not move. `checkpoint`: keep going with the same
+    already close enough, it did not move. If you locked while already closer than
+    the stop distance on the ground (for example almost overhead), it backs away
+    into the stop band instead - that retreat is expected, not a failure.
+    `checkpoint`: keep going with the same
     lock. `no_lock`/`not_found`: spot it again. `target_lost`: holding, spot again.
     `blocked`/`stalled`: go around. `not_airborne`: take off first.
     """
@@ -368,8 +394,10 @@ async def measure_distance(
     Send the inspected picture's `frame_id` (same id as zoom_frame/lock_target): the
     picture stays available 90 s and is measured from where the drone was when it took
     it, so capture, zoom, measure and lock can chain on one picture. Returns per-point
-    `distance_m` (direct distance from the camera) and `world_pose` (north_m, east_m,
-    up_m from home); with `point` + `point_b` also the separation between them.
+    `slant_distance_m` (direct camera-to-that-point distance; `distance_m` is kept as
+    its alias), `optical_depth_m`, `horizontal_distance_m` when a world pose is
+    available, and `world_pose` (north_m, east_m, up_m from home); with `point` +
+    `point_b` also the separation between them.
     `stale_frame` only when that picture has expired: capture a new one.
     """
     mgr = _require_autonomy(ctx)
@@ -402,9 +430,13 @@ async def zoom_frame(
     Send a `point` or `bbox` from a captured picture plus its `frame_id`. Returns the
     enlarged crop and `crop_norm`, which converts points in the crop back to the
     original picture. `lock_point` is the point you asked to enlarge, where
-    `distance_m`/`world_pose` were measured (`measured_point_norm`): lock it directly
+    `depth_at_inspected_point_m`/`world_pose` were measured (`measured_point_norm`;
+    `distance_m` is kept as an alias of the depth): lock it directly
     only when the target is actually there; otherwise convert the target's place in
-    the crop with `crop_norm` and lock that.
+    the crop with `crop_norm` and lock that. Never goto this `world_pose` itself: it
+    is the inspected point's estimate (it can be ground behind the target), and flying
+    there can put you over the target; lock and let `approach_target` fly, or stop well
+    short of the estimate.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -424,6 +456,7 @@ async def zoom_frame(
 def capture_snapshot(
     ctx: ToolContext,
     include_hud: bool = False,
+    include_coord_guide: bool = False,
 ) -> list[Any]:
     """Take the current camera picture, with its frame_id, pose, battery and lock status.
 
@@ -434,6 +467,10 @@ def capture_snapshot(
     the drone was when it took the picture. heading_deg is the drone's compass
     direction, gimbal_yaw_deg is the camera relative to the nose, and
     camera_world_bearing_deg is the compass direction the picture looks at.
+    The full coordinate guide text is sent once per board session (first picture
+    result), then replaced by a short omitted-note; pass
+    `include_coord_guide=True` to resend it (for example when you joined a session
+    already in progress).
     """
     from mcp.server.fastmcp.utilities.types import Image
     from mcp.types import TextContent
@@ -491,9 +528,14 @@ def capture_snapshot(
     )
     if target is not None:
         dist = getattr(target, "distance_m", None)
+        _verify_lock = (
+            "First check this picture: the box must hold ONLY that target. If the box is on a "
+            "different object, call clear_target_lock() and re-spot it - do not approach on the "
+            "tracker ID alone. "
+        )
         if isinstance(dist, (int, float)) and not isinstance(dist, bool) and dist <= 4.5:
             next_hint = (
-                f"LOCK ACTIVE #{target.track_id} at {float(dist):.2f}m. Call "
+                f"LOCK ACTIVE #{target.track_id} at {float(dist):.2f}m. {_verify_lock}If it is correct, call "
                 f"approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
                 "max_distance_m=4.5); if it returns success without flying, the find is complete. "
                 "Do NOT fly a new search leg. If the box looks small or partly hidden, call "
@@ -503,7 +545,7 @@ def capture_snapshot(
             )
         elif isinstance(dist, (int, float)) and not isinstance(dist, bool):
             next_hint = (
-                f"LOCK ACTIVE #{target.track_id} at {float(dist):.2f}m. If the box contains only "
+                f"LOCK ACTIVE #{target.track_id} at {float(dist):.2f}m. {_verify_lock}If the box contains only "
                 "the target, call "
                 f"approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
                 "max_distance_m=4.5) and require status='success'. If the box also covers a "
@@ -581,7 +623,22 @@ def capture_snapshot(
         "next": next_hint,
     }
     if getattr(mgr, "grounding_provider_name", "agent") == "agent":
-        meta["coord_guide"] = COORD_GUIDE_TEXT
+        _guide = None
+        _once = getattr(mgr.skills, "coord_guide_once", None)
+        if callable(_once):
+            _guide = _once("coord", COORD_GUIDE_TEXT, force=bool(include_coord_guide))
+        else:  # skills doubles without the once-helper keep the old always-send behaviour
+            _guide = COORD_GUIDE_TEXT
+        if _guide is not None:
+            meta["coord_guide"] = _guide
+        else:
+            meta["coord_guide_omitted"] = True
+            meta["coord_guide_note"] = (
+                "Full coordinate guide already sent this session (see the first "
+                "capture_snapshot result); points are norm fractions in the returned "
+                "picture - send that picture's frame_id with coord_space='norm'. "
+                "capture_snapshot(include_coord_guide=True) resends the full guide."
+            )
     return [
         Image(data=jpeg, format="jpeg"),
         TextContent(type="text", text=to_json(meta)),

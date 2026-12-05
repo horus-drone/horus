@@ -53,13 +53,19 @@ Rules for every agent-facing text (MCP server instructions, commander and crew p
 flight guide, tool descriptions, and guidance carried inside tool results):
 
 - Plain and short: everyday words over jargon, one idea per sentence or bullet, only as long
-  as the job needs. Define a term the first time it is needed, or use a plainer word instead
+  as the job needs. Keep every agent-facing text as short, clear and understandable as
+  possible: a long, crowded or ambiguous instruction is likely to confuse the agent reading
+  it and make it misunderstand or misuse the tools, so cut wording, split ideas, and prefer
+  the plainest phrasing that still says exactly what to do next. Define a term the first
+  time it is needed, or use a plainer word instead
   (say "the tracker", not an internal model name; "direct distance from the camera", not
   unexplained "slant"; "metres from home", not an unexplained frame acronym).
 - General, never mission-specific: describe the drone, the camera, coordinates and the tool
   contract. Never write instructions for one particular target, place, scene or past flight,
-  and never name a past mission or its date in agent-facing text. Lessons from a flight belong
-  here in CLAUDE.md (generalized), in `PLAN.md` status history, or in tests, not in prompts.
+  and never name a past mission or its date in agent-facing text. Generalized lessons a
+  flying agent needs belong in these served texts themselves (flying agents work outside
+  this repo and never see this file); mission history belongs in `PLAN.md` status history
+  or in tests, not in prompts.
 - Self-contained: assume the reader sees only the tool list, these texts and tool results.
   State units, coordinate frames, angles and what each result field means, every time it
   matters. Generic call shapes (tool name plus arguments) are fine; worked stories are not.
@@ -101,6 +107,10 @@ flight guide, tool descriptions, and guidance carried inside tool results):
   Never commit or push to any branch (including `main`) before the user has verified and
   approved. Open a PR only when you want a review or are unsure, and merge your own PR yourself
   once it is tested and verified. Never force-push `main` or rewrite its history.
+- When the user asks you to commit, base the commit message on the entire git diff at
+  commit time (`git diff` plus `git diff --cached`): read the full diff first and cover
+  every changed area in it, including earlier staged or unstaged work. Never base the
+  message only on what you changed in the last message or edit, or on a partial summary.
 - Never use an em dash (the long dash character) in docs, commit messages, PR comments or replies.
   Use a hyphen, a colon, commas or parentheses instead.
 - Before posting PR or issue comments on the user's behalf, show the draft comment(s) and wait
@@ -123,25 +133,3 @@ flight guide, tool descriptions, and guidance carried inside tool results):
   if the failing part of a mission or bug was tooling or instructions, test that layer (the
   MCP tools and prompts), not only the internals below it.
 
-## Flight lessons for agents
-
-General lessons for flying with the tools, independent of any one mission:
-
-- Chain read-only geometry on ONE inspected frame: `capture_snapshot` pins its frame for
-  90 s, so `zoom_frame` -> `measure_distance(point, frame_id)` -> `lock_target(point,
-  frame_id)` on that same id needs no re-capture. `stale_frame` means the frame truly
-  expired, not merely that the live camera advanced.
-- A zoom's `distance_m`/`world_pose` describe the depth sampled at `measured_point_norm`
-  (the inspected point), and a zoom `lock_point` is only that inspected point. Map the
-  target's own crop center through `crop_norm` before locking; never lock a point that
-  sits on a neighbouring object instead of the target.
-- `no_lock` is never a lock: `lock.track_id` is null there. For a too-small mask, fly the
-  result's `fly_closer` suggested goto (bounded, about half the estimated horizontal
-  distance) only after a zoom confirmed the identity, then re-capture and re-lock.
-- Distances named `distance_m` in lock/approach results are line-of-sight slant; approach
-  stop bands are horizontal. Report `horizontal_distance_m` and expect slant to read
-  larger at altitude even on a correct stop.
-- A failed lock moves neither drone nor gimbal (same-frame points stay valid); an accepted
-  lock aims the gimbal at the target, so re-capture before reusing points read earlier.
-- `capture_snapshot` now reports `vehicle_pose` (the frame's capture pose) and battery;
-  use them instead of a separate `get_state` round trip when sizing a leg from a frame.

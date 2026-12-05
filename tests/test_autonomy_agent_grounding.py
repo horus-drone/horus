@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
+import threading
 import time
 
 import cv2
@@ -906,6 +907,289 @@ def test_lock_target_success_warns_not_to_approach_a_merged_box() -> None:
         assert res["lock"]["seed_warning"] is not None
         assert "ONLY" in res["message"]
         assert "do NOT approach on this lock" in res["message"]
+    finally:
+        ctrl.close()
+
+
+def _forward_ratio_vision(ratio: float):
+    """Fake vision whose lock returns a forward-propagated seed with a given area ratio."""
+    vision = _FakeVision()
+    orig_lock = vision.lock_target
+
+    def _forward(description, **kwargs):
+        target = orig_lock(description, **kwargs)
+        target.seed_source = "forward"
+        target.seed_area_ratio = ratio
+        return target
+
+    vision.lock_target = _forward  # type: ignore[method-assign]
+    return vision
+
+
+def test_lock_target_rejects_a_forward_seed_whose_mask_exploded_between_frames() -> None:
+    """Seeding from an older frame taken facing elsewhere must not return a confident
+    wrong-object lock: a mask that grows 13x between the inspected frame and the live
+    frame is on a different object in the live picture, so lock_target must say
+    no_lock (null track, lock cleared) instead of success."""
+    vision = _forward_ratio_vision(13.0)
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        res = skills.lock_target(point=[0.5, 0.5], description="person wearing red", frame_id=6)
+        assert res["status"] == "no_lock"
+        assert res["lock"]["track_id"] is None
+        assert res["lock"]["active"] is False
+        assert res["lock"]["seed_suspect_forward"] is True
+        assert "Nothing was locked" in res["message"]
+        assert "capture_snapshot" in res["message"]
+        assert vision.locked_target() is None
+        # The returned picture is the live frame, and the result says so.
+        assert res["seed_frame_id"] == 6
+        assert res["live_frame_id"] == 7
+        assert res["returned_image_is_seed_frame"] is False
+    finally:
+        ctrl.close()
+
+
+def test_lock_target_keeps_a_moderate_forward_seed() -> None:
+    """A forward seed whose mask area barely changed (camera essentially still) is a
+    normal lock and must still succeed."""
+    vision = _forward_ratio_vision(1.8)
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        res = skills.lock_target(point=[0.5, 0.5], description="person", frame_id=6)
+        assert res["status"] == "success"
+        assert res["lock"]["seed_suspect_forward"] is False
+        assert res["lock"]["track_id"] is not None
+        assert res["returned_image_is_seed_frame"] is False
+        assert "LIVE frame" in res["message"]
+    finally:
+        ctrl.close()
+
+
+def test_look_around_reports_end_heading_and_drift(monkeypatch) -> None:
+    """The panorama must report where the nose ended up: a yaw step that under-rotates
+    by 17 degrees on every step must show up as heading_drift_deg, not silently leave
+    the agent believing it still faces its start heading."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    flight._telemetry.heading_deg = 90.0
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        def _under_rotating_yaw_step(cancel, step):
+            flight._telemetry.heading_deg = (flight._telemetry.heading_deg + step - 17.0) % 360.0
+            return None
+
+        monkeypatch.setattr(skills, "_yaw_step", _under_rotating_yaw_step)
+        res = skills.look_around(num_views=4, pitch_deg=-20.0)
+        assert res["status"] == "success"
+        assert res["start_heading_deg"] == 90.0
+        assert res["end_heading_deg"] == pytest.approx(73.0)
+        assert res["heading_drift_deg"] == pytest.approx(-17.0)
+        assert "heading_drift_deg=-17.0" in res["next"]
+    finally:
+        ctrl.close()
+
+
+def test_yaw_step_turns_closed_loop_on_heading() -> None:
+    """_yaw_step must steer on measured heading, not timed open-loop rate: with a
+    vehicle that only achieves 75% of the commanded yaw rate, the closed loop still
+    lands on the target heading (the timed version under-rotated by a quarter)."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        state = {"hdg": 10.0}
+
+        class _StubProfile:
+            max_yaw_rate_deg_s = 30.0
+
+        class _StubController:
+            profile = _StubProfile()
+            pilot_override_triggered = False
+
+            def begin_streaming(self, require_perception=False):
+                pass
+
+            def set_command(self, _vx, _vy, _vz, yaw_rate):
+                state["hdg"] = (state["hdg"] + 0.75 * float(yaw_rate) * 0.04) % 360.0
+
+            def stop_and_hover(self):
+                pass
+
+        skills.controller = _StubController()  # type: ignore[assignment]
+        skills._current_heading_deg = lambda: state["hdg"]  # type: ignore[method-assign]
+        err = skills._yaw_step(threading.Event(), 36.0)
+        assert err is None
+        landed = abs((state["hdg"] - 46.0 + 180.0) % 360.0 - 180.0)
+        assert landed <= 3.0
+    finally:
+        ctrl.close()
+
+
+def test_zoom_frame_reports_actual_zoom_for_a_small_bbox() -> None:
+    """A bbox smaller than the requested crop returns a larger magnification; say so
+    in zoom_note instead of leaving requested_zoom and zoom disagreeing silently."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        res = skills.zoom_frame(bbox=[0.42, 0.55, 0.48, 0.65], zoom=4.0, include_image=False)
+        assert res["status"] == "success"
+        assert res["requested_zoom"] == 4.0
+        assert res["zoom"] > 4.0
+        assert "minimum crop" in res["zoom_note"]
+    finally:
+        ctrl.close()
+
+
+def test_guidance_warns_about_live_picture_locks_panorama_tiles_and_world_pose_goto() -> None:
+    from horus.mcp_server.guidance import (
+        autonomy_commander_guidance,
+        flight_guide,
+        mcp_server_instructions,
+    )
+
+    texts = (
+        mcp_server_instructions("autonomy"),
+        autonomy_commander_guidance(30.0),
+        flight_guide(),
+    )
+    for text in texts:
+        lowered = text.lower()
+        assert "clear_target_lock" in lowered
+        assert "never goto" in lowered and "world_pose" in lowered
+        assert "heading_deg=<that view's heading_deg>" in text
+        assert "backs away into the stop band" in lowered
+        assert "slant_distance_m" in text
+        assert "include_coord_guide=true" in lowered
+        assert "tile pictures follow" in lowered
+        # Lessons for flying agents live in these served texts (and tool results),
+        # never only in repo-internal docs a flying agent outside the repo cannot see.
+        assert "vehicle_pose" in lowered
+        assert "stale_frame only means" in lowered
+        assert "turns the camera" in lowered
+
+
+def test_coord_guide_is_sent_once_per_session_then_omitted_with_a_note() -> None:
+    """The ~900-char coordinate guide must not repeat on every picture result: first
+    send carries it, later sends carry a short omitted-note, reset brings it back."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        first = skills.zoom_frame(point=[0.5, 0.5], zoom=4.0, include_image=False)
+        assert "lock_point" in first["coord_guide"]
+        second = skills.zoom_frame(point=[0.5, 0.5], zoom=4.0, include_image=False)
+        assert "coord_guide" not in second
+        assert second["coord_guide_omitted"] is True
+        assert "include_coord_guide=True" in second["coord_guide_note"]
+        skills.reset_coord_guides()
+        third = skills.zoom_frame(point=[0.5, 0.5], zoom=4.0, include_image=False)
+        assert "lock_point" in third["coord_guide"]
+
+        lock_first = skills.lock_target(point=[0.5, 0.5], description="person")
+        assert lock_first["status"] == "success"
+        assert "coord_space" in lock_first["coord_guide"]
+        lock_second = skills.lock_target(point=[0.5, 0.5], description="person")
+        assert lock_second["status"] == "success"
+        assert "coord_guide" not in lock_second
+        assert lock_second["coord_guide_omitted"] is True
+    finally:
+        ctrl.close()
+
+
+def test_capture_snapshot_coord_guide_once_and_force_resend(tmp_path: Path) -> None:
+    store = StudioSettingsStore(tmp_path)
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    cmm = ControlModeManager(
+        flight,
+        settings_store=store,
+        vision_factory=lambda **kw: _FakeVision(**kw),  # type: ignore[arg-type]
+    )
+    assert cmm.switch_mode("autonomy")["ok"] is True
+    try:
+        mcp = create_mcp(
+            HorusConfig(),
+            _DummyExecutor(),
+            flight,
+            None,
+            control_mode_manager=cmm,
+        )
+        ctx = mcp._tool_ctx  # type: ignore[attr-defined]
+        first = json.loads(autonomy_tools.capture_snapshot(ctx)[1].text)
+        assert "lock_target" in first["coord_guide"]
+        second = json.loads(autonomy_tools.capture_snapshot(ctx)[1].text)
+        assert "coord_guide" not in second
+        assert second["coord_guide_omitted"] is True
+        forced = json.loads(autonomy_tools.capture_snapshot(ctx, include_coord_guide=True)[1].text)
+        assert "lock_target" in forced["coord_guide"]
+    finally:
+        cmm.close()
+
+
+def test_distance_fields_name_their_meaning() -> None:
+    """distance_m stays as a compatibility alias, but every result also names what
+    the number is: slant for locks/measures, inspected-point depth for zoom."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        zoomed = skills.zoom_frame(point=[0.5, 0.5], zoom=4.0, include_image=False)
+        assert zoomed["depth_at_inspected_point_m"] == zoomed["distance_m"]
+        assert zoomed["inspected_point_slant_distance_m"] is not None
+        assert "optical depth at" in zoomed["distance_m_meaning"]
+
+        measured = skills.measure_distance(point=[0.5, 0.5])
+        entry = measured["measurements"][0]
+        assert entry["slant_distance_m"] == entry["distance_m"]
+        assert "optical_depth_m" in entry
+        assert "slant" in measured["distance_m_meaning"]
+
+        locked = skills.lock_target(point=[0.5, 0.5], description="person")
+        assert locked["status"] == "success"
+        assert locked["lock"]["slant_distance_m"] == locked["lock"]["distance_m"]
+        assert locked["lock"]["horizontal_distance_m"] is not None
+        assert "slant" in locked["lock"]["distance_m_meaning"]
+    finally:
+        ctrl.close()
+
+
+def test_look_around_returns_each_tile_as_its_own_picture(monkeypatch) -> None:
+    """Tile pictures follow the panorama in views[] order so points can be read in a
+    single tile picture; the MCP formatter emits them as image blocks and keeps the
+    JSON text free of binary payloads."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    flight._telemetry.heading_deg = 90.0
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        monkeypatch.setattr(skills, "_yaw_step", lambda cancel, step: None)
+        res = skills.look_around(num_views=4, pitch_deg=-20.0)
+        assert res["status"] == "success"
+        assert res["tile_image_count"] == 4
+        assert len(res["tile_jpegs"]) == 4
+        assert all(isinstance(t, (bytes, bytearray)) and len(t) > 0 for t in res["tile_jpegs"])
+
+        blocks = autonomy_tools._format_skill_result(res)
+        # FastMCP Image blocks carry no `.type`; they expose to_image_content().
+        images = [b for b in blocks if hasattr(b, "to_image_content")]
+        assert len(images) == 5  # panorama + 4 tiles
+        payload = json.loads(blocks[-1].text)
+        assert "tile_jpegs" not in payload
+        assert payload["tile_image_count"] == 4
+
+        bare = skills.look_around(num_views=4, pitch_deg=-20.0, include_tiles=False)
+        assert "tile_jpegs" not in bare
     finally:
         ctrl.close()
 

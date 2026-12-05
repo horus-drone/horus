@@ -83,6 +83,11 @@ class TrackedTarget:
             "tracking_score": round(float(self.tracking_score), 3),
             "object_score_logit": round(float(self.object_score_logit), 2),
             "distance_m": None if self.distance_m is None else round(float(self.distance_m), 2),
+            "slant_distance_m": None if self.distance_m is None else round(float(self.distance_m), 2),
+            "distance_m_meaning": (
+                "slant: direct camera-to-target-centre distance; distance_m is its "
+                "compatibility alias. Stop bands use horizontal distance (see approach results)."
+            ),
             "bearing_deg": round(float(self.bearing_deg), 1),
             "tracker_state": self.tracker_state,
             "visible": self.visible,
@@ -458,7 +463,12 @@ def project_image_point_3d(
 
     out: dict[str, Any] = {
         "point_norm": [round(float(point_norm[0]), 4), round(float(point_norm[1]), 4)],
+        # distance_m is the direct (slant) camera-to-point distance, kept as a
+        # compatibility alias of slant_distance_m; optical_depth_m is the
+        # along-axis depth the caller sampled. horizontal_distance_m (below,
+        # when a world pose is available) is the ground/stop-band distance.
         "distance_m": round(distance_m, 2),
+        "slant_distance_m": round(distance_m, 2),
         "optical_depth_m": round(z_cam, 2),
         "bearing_deg": round(dx_deg, 1),
         "elevation_deg": round(-dy_deg, 1),
