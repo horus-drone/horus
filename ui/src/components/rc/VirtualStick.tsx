@@ -69,6 +69,7 @@ export function VirtualStick({
 
   const onDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (disabled || activeId.current !== null) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
     activeId.current = e.pointerId;
     e.currentTarget.setPointerCapture(e.pointerId);
     e.preventDefault();
@@ -77,6 +78,10 @@ export function VirtualStick({
 
   const onMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (disabled || e.pointerId !== activeId.current) return;
+    if (e.pointerType === "mouse" && e.buttons === 0) {
+      release();
+      return;
+    }
     report(e);
   };
 
@@ -95,6 +100,7 @@ export function VirtualStick({
       role="group"
       aria-label={label}
       aria-disabled={disabled || undefined}
+      onContextMenu={(e) => e.preventDefault()}
       onPointerDown={onDown}
       onPointerMove={onMove}
       onPointerUp={onEnd}

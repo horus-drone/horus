@@ -33,6 +33,8 @@ export interface RcControllerProps {
   getFrame: () => Frame | undefined;
   /** Set: the right stick is greyed out with this reason and contributes nothing. */
   rightBlockedReason?: string;
+  /** Shown on both sticks while no session runs. */
+  idleReason?: string;
   emergency: EmergencySignal;
   onCommand: (cmd: RcCommand) => Promise<boolean>;
   onTakeOff: () => void;
@@ -69,6 +71,7 @@ export function RcController({
   keyboard,
   getFrame,
   rightBlockedReason,
+  idleReason = "No active session",
   emergency,
   onCommand,
   onTakeOff,
@@ -288,6 +291,7 @@ export function RcController({
           value={drawn.left}
           onChange={onLeft}
           disabled={disabledSticks}
+          disabledReason={disabledSticks ? idleReason : undefined}
         />
         <VirtualStick
           key={`r${stickEpoch}`}
@@ -296,7 +300,7 @@ export function RcController({
           value={drawn.right}
           onChange={onRight}
           disabled={disabledSticks || Boolean(rightBlockedReason)}
-          disabledReason={rightBlockedReason}
+          disabledReason={disabledSticks ? idleReason : rightBlockedReason}
         />
       </div>
 
