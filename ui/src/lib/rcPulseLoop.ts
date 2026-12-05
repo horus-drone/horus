@@ -86,14 +86,15 @@ export function createPulseLoop<C>(opts: PulseLoopOptions<C>): PulseLoop {
 
   function settle(ok: boolean): void {
     inFlight = false;
-    if (!ok && state === "active") {
-      cancelTimer();
-      setState("disarmed");
-    }
+    // Re-assert first, so a throwing UI callback cannot drop it.
     if (pendingEmergency !== null) {
       const a = pendingEmergency;
       pendingEmergency = null;
       opts.reassertEmergency(a);
+    }
+    if (!ok && state === "active") {
+      cancelTimer();
+      setState("disarmed");
     }
     if (state === "active") schedule(remaining());
   }
@@ -112,8 +113,9 @@ export function createPulseLoop<C>(opts: PulseLoopOptions<C>): PulseLoop {
     },
     emergency(action) {
       cancelTimer();
-      setState("disarmed");
       if (inFlight) pendingEmergency = action;
+      // Sticks already at centre (idle) stay armed: the next touch must fly.
+      if (state === "active") setState("disarmed");
     },
     stop() {
       cancelTimer();

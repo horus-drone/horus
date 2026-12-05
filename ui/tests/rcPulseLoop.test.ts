@@ -212,3 +212,41 @@ test("onState reports transitions", async () => {
   h.loop.update(true);
   assert.deepEqual(h.states, ["active", "idle"]);
 });
+
+test("emergency while idle does not disarm", () => {
+  const h = setup();
+  h.loop.emergency("hold");
+  assert.equal(h.loop.state(), "idle");
+  h.loop.update(false);
+  assert.equal(h.sent.length, 1);
+});
+
+test("emergency while released with pulse in flight re-asserts and stays idle", async () => {
+  const h = setup();
+  h.loop.update(false);
+  h.loop.update(true);
+  h.loop.emergency("land");
+  await h.resolve();
+  assert.deepEqual(h.reasserts, ["land"]);
+  assert.equal(h.loop.state(), "idle");
+});
+
+test("reassert survives a throwing onState", async () => {
+  const reasserts: EmergencyAction[] = [];
+  let resolveSend: (ok: boolean) => void = () => {};
+  const loop = createPulseLoop<string>({
+    getCommand: () => "a",
+    send: () => new Promise<boolean>((r) => { resolveSend = r; }),
+    reassertEmergency: (a) => reasserts.push(a),
+    intervalMs: 300,
+    now: () => 0,
+    setTimer: () => 1,
+    clearTimer: () => {},
+    onState: (s) => { if (s === "disarmed") throw new Error("ui"); },
+  });
+  loop.update(false);
+  try { loop.emergency("hold"); } catch { /* ignored: UI callback threw */ }
+  resolveSend(false);
+  await flush();
+  assert.deepEqual(reasserts, ["hold"]);
+});
