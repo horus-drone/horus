@@ -65,4 +65,3 @@
   its history.
 - Work with many atomic items runs as a seref_loop ledger `LOOP_<SLUG>.md` (see `PLAN.md`,
   "How to run a phase as a loop"); `LOOP_DIAGRAM_ALIGN.md` is the worked example.
-- Leave pick-up notes for the next session in `NEXT_SESSION.md`.

@@ -314,7 +314,7 @@ Done when:
 - Its tests pass on Koko in an isolated scratch checkout and test container, with a real-model
   no-world depth-2 run (scratch service on port 8877, a separate free board port, never 8766 or the
   18080 tunnel) and a browser proof; GTA/SITL are already stopped and are not restarted, and the
-  live simulation was not touched. README, the design document, `PLAN.md` and `NEXT_SESSION.md`
+  live simulation was not touched. README, the design document and `PLAN.md`
   describe the built state only after the ledger is done.
 
 Built 2026-11-17 (ledger `LOOP_DYNAMIC_CREW.md`, all 13 items): recursive depth-2 board roles and
