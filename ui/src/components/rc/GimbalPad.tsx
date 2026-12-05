@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, LocateFixed } from "lucide-react";
 import { Button } from "../common/Button";
 
@@ -16,32 +16,35 @@ const isNum = (v: number | undefined): v is number => typeof v === "number" && N
 
 export function GimbalPad({ running, reportedPitchDeg, reportedYawDeg, onLook, compact = false }: GimbalPadProps) {
   const [local, setLocal] = useState({ pitch: -15, yaw: 0 });
-  // Reported value last seen; while it is unchanged after a nudge, the local value wins.
-  const seen = useRef<{ pitch?: number; yaw?: number }>({});
-  const [useLocal, setUseLocal] = useState({ pitch: true, yaw: true });
+  // Set by a nudge: the local value wins until the Drone board echoes it back or 3 s pass.
+  const [pending, setPending] = useState<{ pitch: number; yaw: number } | null>(null);
 
   const rp = isNum(reportedPitchDeg) ? reportedPitchDeg : undefined;
   const ry = isNum(reportedYawDeg) ? reportedYawDeg : undefined;
-  let nextUse = useLocal;
-  if (rp !== seen.current.pitch) {
-    seen.current.pitch = rp;
-    if (useLocal.pitch) nextUse = { ...nextUse, pitch: false };
-  }
-  if (ry !== seen.current.yaw) {
-    seen.current.yaw = ry;
-    if (useLocal.yaw) nextUse = { ...nextUse, yaw: false };
-  }
-  if (nextUse !== useLocal) setUseLocal(nextUse);
 
-  const pitch = Math.round(rp !== undefined && !nextUse.pitch ? rp : local.pitch);
-  const yaw = Math.round(ry !== undefined && !nextUse.yaw ? ry : local.yaw);
+  useEffect(() => {
+    if (pending && rp !== undefined && ry !== undefined && Math.abs(rp - pending.pitch) <= 0.5 && Math.abs(ry - pending.yaw) <= 0.5) {
+      setPending(null);
+    }
+  }, [pending, rp, ry]);
+
+  useEffect(() => {
+    if (!pending) return;
+    const t = setTimeout(() => setPending(null), 3000);
+    return () => clearTimeout(t);
+  }, [pending]);
+
+  const curPitch = pending ? local.pitch : (rp ?? local.pitch);
+  const curYaw = pending ? local.yaw : (ry ?? local.yaw);
+  const pitch = Math.round(curPitch);
+  const yaw = Math.round(curYaw);
 
   const look = (np: number, ny: number) => {
     setLocal({ pitch: np, yaw: ny });
-    setUseLocal({ pitch: true, yaw: true });
+    setPending({ pitch: np, yaw: ny });
     onLook(np, ny);
   };
-  const nudge = (dp: number, dy: number) => look(clampPitch(pitch + dp), clampYaw(yaw + dy));
+  const nudge = (dp: number, dy: number) => look(clampPitch(curPitch + dp), clampYaw(curYaw + dy));
 
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border bg-surface px-3 py-2.5">
