@@ -98,7 +98,7 @@ cd horus
   </TabItem>
 </Tabs>
 
-On first launch, `horus` automatically runs `horus setup` if required SITL/ONNX assets are missing (pass `--no-auto-setup` or set `HORUS_SKIP_SETUP=1` to skip, or run `horus setup` manually ahead of time).
+On launch, `horus` automatically runs `horus setup` if required SITL, ONNX, SAM 2.1, or Depth Anything V2 model files are missing (pass `--no-auto-setup` or set `HORUS_SKIP_SETUP=1` to skip, or run `horus setup` manually ahead of time).
 
 </details>
 
@@ -133,7 +133,7 @@ When installing into a specialized environment (a lean **AI pilot** host, a head
 
 | Extra | What it installs | Typical use |
 | --- | --- | --- |
-| *(default)* | Studio, built-in 3D **Test world** (MuJoCo), **Drone board**, ONNX Runtime, OpenCV contrib, Anthropic & OpenAI SDKs | Standard laptop / workstation install |
+| *(default)* | Studio, built-in 3D **Test world** (MuJoCo), **Drone board**, **Autonomous Vision Mode** (`torch`, `transformers`, `huggingface_hub`, `google-genai`, `pydantic`, `Pillow`), ONNX Runtime, OpenCV contrib, Anthropic & OpenAI SDKs | Standard laptop / workstation install (no extra tag needed) |
 | `board` | `PyYAML`, `mcp`, `uvicorn`, `pymavlink`, `numpy`, `onnxruntime`, `pyserial` | Companion computers running `horus mcp` only |
 | `commander` | `mcp`, `httpx`, `uvicorn` | Lean host running **HORUS Studio** / `horus tui` against a remote **Drone board** |
 | `server` | `commander` + `pymavlink` | Flight-only **Drone board** (`horus mcp --no-perception`) |

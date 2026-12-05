@@ -1,7 +1,7 @@
 import { RotateCcw, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { horusApi } from "../api";
-import type { StudioSettingsData, StudioStatus } from "../types";
+import type { EnvironmentMode, StudioSettingsData, StudioStatus } from "../types";
 import { Button } from "./common/Button";
 import { StatusDot } from "./common/StatusDot";
 import { Switch } from "./common/Surface";
@@ -28,6 +28,7 @@ interface FlightDraft {
   landingStallS: number;
   gimbalPitch: number;
   maxFps: number;
+  cameraHfovDeg: number;
   detectorMaxFps: number;
   openVocabHz: number;
   renderWidthPx: number;
@@ -53,6 +54,7 @@ function draftFromSettings(s?: Partial<StudioSettingsData>): FlightDraft {
     landingStallS: s?.precision_landing_stall_s ?? 12,
     gimbalPitch: s?.default_gimbal_pitch_deg ?? -15,
     maxFps: s?.camera_max_fps ?? 30,
+    cameraHfovDeg: s?.camera_hfov_deg ?? 114.6,
     detectorMaxFps: s?.detector_max_fps ?? 5,
     openVocabHz: s?.open_vocab_hz ?? 0.5,
     renderWidthPx: s?.perception_render_width_px ?? 640,
@@ -122,6 +124,10 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
   const [perceptionMode, setPerceptionMode] = useState<"active" | "paused">("active");
   const [applyingMode, setApplyingMode] = useState(false);
 
+  const [switchingEnv, setSwitchingEnv] = useState(false);
+  const envMode: EnvironmentMode = studioStatus?.autonomy?.environment_mode || "indoor";
+  const envVisible = studioStatus?.autonomy?.control_system === "autonomy";
+
   useEffect(() => {
     setDelayMs(studioStatus?.link_shaper.delay_ms ?? 0);
     setLinkCut(studioStatus?.link_shaper.link_cut ?? false);
@@ -169,6 +175,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
         precision_landing_stall_s: draft.landingStallS,
         default_gimbal_pitch_deg: draft.gimbalPitch,
         camera_max_fps: draft.maxFps,
+        camera_hfov_deg: draft.cameraHfovDeg,
         detector_max_fps: draft.detectorMaxFps,
         open_vocab_hz: draft.openVocabHz,
         perception_render_width_px: draft.renderWidthPx,
@@ -213,6 +220,20 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
       toast.error("Link shaper failed", e instanceof Error ? e.message : String(e));
     } finally {
       setApplyingShaper(false);
+    }
+  };
+
+  const applyEnvironmentMode = async (mode: EnvironmentMode) => {
+    if (mode === envMode || switchingEnv) return;
+    setSwitchingEnv(true);
+    try {
+      await horusApi.setAutonomyMode(token, { environment_mode: mode });
+      onUpdated();
+      toast.success(`Environment set to ${mode === "indoor" ? "Indoor" : "Outdoor"}`);
+    } catch (e: unknown) {
+      toast.error("Environment switch failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setSwitchingEnv(false);
     }
   };
 
@@ -271,6 +292,50 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4">
+        {/* Autonomous Vision environment profile (moved here from the camera bar) */}
+        {envVisible && (
+          <section className="flex flex-col gap-2">
+            <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
+              Environment Profile · Autonomous Vision
+            </span>
+            <span className="-mt-1 px-0.5 text-[11.5px] text-muted">
+              Depth range, speed limit and obstacle brake for Autonomous Vision Mode.
+            </span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={switchingEnv}
+                onClick={() => void applyEnvironmentMode("indoor")}
+                className={`rounded-[10px] border p-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                  envMode === "indoor"
+                    ? "border-accent bg-canvas ring-1 ring-accent"
+                    : "border-border bg-canvas hover:border-border-strong"
+                }`}
+              >
+                <div className="text-[13px] font-semibold text-primary">Indoor</div>
+                <div className="mt-0.5 text-[11.5px] text-secondary">
+                  Small rooms &amp; tight spaces, 0.6 m/s limit, 1.2 m obstacle brake
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={switchingEnv}
+                onClick={() => void applyEnvironmentMode("outdoor")}
+                className={`rounded-[10px] border p-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                  envMode === "outdoor"
+                    ? "border-accent bg-canvas ring-1 ring-accent"
+                    : "border-border bg-canvas hover:border-border-strong"
+                }`}
+              >
+                <div className="text-[13px] font-semibold text-primary">Outdoor</div>
+                <div className="mt-0.5 text-[11.5px] text-secondary">
+                  Parks and fields, 1.5 m/s limit, 2.0 m obstacle brake
+                </div>
+              </button>
+            </div>
+          </section>
+        )}
+
         {/* Live AI Link Fault Lab */}
         <section className="flex flex-col gap-2">
           <div className="flex items-center justify-between px-0.5">
@@ -386,6 +451,16 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               max={15}
               step={5}
               onChange={(v) => patch("gimbalPitch", v)}
+            />
+            <RangeRow
+              label="Camera HFOV"
+              hint="Horizontal field of view of the live camera. Used to scale Depth Anything depth to metres and to place targets in the world. Built-in simulator scenes use their own camera value."
+              value={draft.cameraHfovDeg}
+              valueLabel={`${draft.cameraHfovDeg.toFixed(1)}°`}
+              min={30}
+              max={170}
+              step={0.1}
+              onChange={(v) => patch("cameraHfovDeg", v)}
             />
             <RangeRow
               label="Camera Stream Max FPS"
@@ -521,7 +596,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
             />
             <RangeRow
               label="Command Lease TTL"
-              hint="Longest time a single move command may run before it is cancelled as timed out."
+              hint="Minimum wall-clock lease for a queued or active move. Long legs raise it automatically to cover their flight time and a slow simulator; an obstructed leg still stops after a few seconds without progress."
               value={draft.commandTtl}
               valueLabel={`${Math.round(draft.commandTtl)} s`}
               min={5}

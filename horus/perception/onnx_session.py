@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
+logger = logging.getLogger(__name__)
+
 _PREFERRED_PROVIDERS = (
+    "TensorrtExecutionProvider",
     "CUDAExecutionProvider",
+    "ROCMExecutionProvider",
     "DmlExecutionProvider",
     "CoreMLExecutionProvider",
     "CPUExecutionProvider",
@@ -30,12 +35,30 @@ def load_onnx_session(
     options.intra_op_num_threads = intra_op_num_threads
     options.inter_op_num_threads = inter_op_num_threads
     available = set(onnxruntime.get_available_providers())
-    providers = [p for p in _PREFERRED_PROVIDERS if p in available] or ["CPUExecutionProvider"]
-    session = onnxruntime.InferenceSession(
-        model_path,
-        sess_options=options,
-        providers=providers,
-    )
+    candidates = [p for p in _PREFERRED_PROVIDERS if p in available]
+    session = None
+    for provider in candidates:
+        try:
+            session = onnxruntime.InferenceSession(
+                model_path,
+                sess_options=options,
+                providers=[provider],
+            )
+            logger.info("%s ONNX session using %s", purpose, provider)
+            break
+        except Exception as exc:
+            logger.warning(
+                "%s ONNX provider %s failed (%s); trying the next provider",
+                purpose,
+                provider,
+                exc,
+            )
+    if session is None:
+        session = onnxruntime.InferenceSession(
+            model_path,
+            sess_options=options,
+            providers=["CPUExecutionProvider"],
+        )
     inputs = session.get_inputs()
     if not inputs:
         raise RuntimeError(f"{purpose} ONNX model has no inputs: {model_path}")

@@ -18,7 +18,7 @@ from horus.commander.backends import CommanderBackend, create_backend, redact_se
 from horus.commander.intents import is_reset_command
 from horus.config import CommanderSettings
 from horus.event_log import JsonlEventLog, _safe_value, event_log_from_environment
-from horus.events import EVENT_KINDS, REGION_TRANSITION_KINDS
+from horus.events import EVENT_KINDS, REGION_TRANSITION_KINDS, AUTONOMY_EVENT_KINDS
 from horus.mcp_client import call_json, open_session, raise_for_error, tool_text
 
 if TYPE_CHECKING:
@@ -32,6 +32,7 @@ class CommanderEvent:
     response: asyncio.Future[str]
     # Emergency generation at submission; an emergency discards requests not yet sent.
     generation: int = 0
+    stopped: bool = False
 
 
 # Kinds that can repeat in bursts (flaky link): wake the commander at most once per cooldown and
@@ -61,7 +62,7 @@ class _EventWakePolicy:
 
     def admit(self, event: Mapping[str, Any], now: float) -> bool:
         kind = str(event.get("kind", ""))
-        if kind == "task_waiting":
+        if kind == "task_waiting" or kind in AUTONOMY_EVENT_KINDS:
             return False
         if kind == "object_detected":
             data = event.get("data")
@@ -151,6 +152,7 @@ class HorusCommander:
         self._mcp_session: Any = None
         self._mission_active = False
         self._message_tasks: set[asyncio.Task[None]] = set()
+        self._active_events: dict[asyncio.Task[None], CommanderEvent] = {}
         self._event_message_tasks: set[asyncio.Task[None]] = set()
         # Records of helpers opened mid-mission (tagged with their agent path), forwarded as the
         # members' are and cancelled with the mission's run.
@@ -166,6 +168,8 @@ class HorusCommander:
         if self.server_url and self.bearer_token:
             self._bound_event.set()
         self._rebind_event = asyncio.Event()
+        self._session_closed = asyncio.Event()
+        self._session_closed.set()
         self._session_task: asyncio.Task[None] | None = None
         self._recent_backend_views: dict[tuple[str, int], float] = {}
 
@@ -184,6 +188,58 @@ class HorusCommander:
             CommanderEvent(text=text, response=response, generation=self._emergency_generation)
         )
         return await response
+
+    async def stop_turn(self) -> dict[str, Any]:
+        """Interrupt active AI generation & hover active drone motion while preserving chat history."""
+        self._emergency_generation += 1
+        self._wake_policy.drain_suppressed()
+        current = asyncio.current_task()
+        for ev in self._active_events.values():
+            ev.stopped = True
+        active_tasks = self._message_tasks | self._event_message_tasks
+        for task in tuple(active_tasks):
+            if task is not current:
+                task.cancel()
+        while True:
+            try:
+                pending = self._events.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if pending is None:
+                await self._events.put(None)
+                break
+            pending.stopped = True
+            if not pending.response.done():
+                pending.response.cancel()
+        await self._interrupt_models(self.backend)
+        if active_tasks:
+            await asyncio.gather(
+                *(task for task in active_tasks if task is not current),
+                return_exceptions=True,
+            )
+
+        drone_halted = False
+        session = self._mcp_session
+        if session is not None:
+            try:
+                res = await session.call_tool("stop_and_hover", {})
+                if not getattr(res, "isError", False):
+                    drone_halted = True
+            except Exception:
+                pass
+            try:
+                st = await call_json(session, "get_state", {"passive": True})
+                if isinstance(st, Mapping):
+                    active_task_id = st.get("active_task_id")
+                    if isinstance(active_task_id, str) and active_task_id:
+                        await session.call_tool("cancel", {"task_id": active_task_id})
+                        drone_halted = True
+                    elif st.get("state") == "EXECUTING":
+                        await session.call_tool("hold", {})
+                        drone_halted = True
+            except Exception:
+                pass
+        return {"drone_halted": drone_halted}
 
     async def reset(self) -> None:
         """End the mission and discard queued, active, and backend conversation state."""
@@ -315,14 +371,22 @@ class HorusCommander:
         self._failure = None
         self._bound_event.set()
         self._rebind_event.set()
+        try:
+            await asyncio.wait_for(self._session_closed.wait(), timeout=3.0)
+        except asyncio.TimeoutError:
+            pass
 
     async def unbind(self) -> None:
-        """Detach from the current Drone board session while keeping Studio alive."""
+        """Detach from the current Drone board session and wait cleanly until closed."""
         await self.reset()
         self._bound_event.clear()
         self.server_url = ""
         self.bearer_token = ""
         self._rebind_event.set()
+        try:
+            await asyncio.wait_for(self._session_closed.wait(), timeout=3.0)
+        except asyncio.TimeoutError:
+            pass
 
     async def run(self) -> None:
         """Serve one MCP connection (or rebindable Studio sessions) until stopped."""
@@ -335,6 +399,7 @@ class HorusCommander:
             if not url or not token:
                 await asyncio.sleep(0.05)
                 continue
+            self._session_closed.clear()
             try:
                 await self._run_session(url, token)
             except Exception as exc:
@@ -351,12 +416,42 @@ class HorusCommander:
                             RuntimeError("commander MCP session failed before processing the request")
                         )
                 raise
+            finally:
+                self._session_closed.set()
             if not self._rebind_event.is_set():
                 return
 
+    async def _yield_to_external_mcp(self, client: str, tool: str) -> None:
+        """Pause any running built-in AI Pilot turn when an external MCP agent takes flight control."""
+        if not self._mission_active:
+            return
+        self._emergency_generation += 1
+        self._wake_policy.drain_suppressed()
+        current = asyncio.current_task()
+        for ev in self._active_events.values():
+            ev.stopped = True
+        active_tasks = self._message_tasks | self._event_message_tasks
+        for task in tuple(active_tasks):
+            if task is not current:
+                task.cancel()
+        await self._interrupt_models(self.backend)
+        if active_tasks:
+            await asyncio.gather(
+                *(task for task in active_tasks if task is not current),
+                return_exceptions=True,
+            )
+        self._mission_active = False
+        self._append_event({
+            "kind": "mcp_handover",
+            "source": "commander",
+            "client": client,
+            "tool": tool,
+            "summary": f"External MCP ({client}) took control via {tool}; built-in AI Pilot paused to avoid conflict.",
+        })
+
     async def _run_session(self, server_url: str, bearer_token: str) -> None:
         """Serve one MCP connection and mission backend until stopped or rebound."""
-        async with open_session(server_url, bearer_token) as raw_session:
+        async with open_session(server_url, bearer_token, client_name="horus-commander") as raw_session:
             session: Any = raw_session
             if self.link_shaper is not None:
                 from horus.studio.link_shaper import ShapedMCPSession
@@ -409,6 +504,8 @@ class HorusCommander:
                     if event is None or self._stopped.is_set():
                         break
                     task = asyncio.create_task(self._process_message(event))
+                    self._active_events[task] = event
+                    task.add_done_callback(lambda t: self._active_events.pop(t, None))
                     self._track_task(task, self._message_tasks)
             finally:
                 rebind_wait.cancel()
@@ -453,7 +550,10 @@ class HorusCommander:
                 event.response.set_result(result)
         except asyncio.CancelledError:
             if not event.response.done():
-                event.response.set_exception(RuntimeError("operator task was interrupted"))
+                if event.stopped:
+                    event.response.cancel()
+                else:
+                    event.response.set_exception(RuntimeError("operator task was interrupted"))
             raise
         except Exception as exc:
             if not event.response.done():
@@ -648,6 +748,32 @@ class HorusCommander:
                         "data": event.get("data", {}),
                     }
                     self._append_event(mirrored)
+                    if kind in {"mcp_tool_start", "mcp_tool_result"}:
+                        data_map = event.get("data")
+                        tool_name = str(data_map.get("tool") or "") if isinstance(data_map, Mapping) else ""
+                        client_label = str(data_map.get("client") or "external-mcp") if isinstance(data_map, Mapping) else "external-mcp"
+                        _control_tools = {
+                            "take_off",
+                            "goto",
+                            "move",
+                            "turn",
+                            "look",
+                            "hold",
+                            "land",
+                            "rth",
+                            "locate_and_lock",
+                            "approach_target",
+                            "follow_target",
+                            "orbit_target",
+                            "look_around",
+                            "yaw_and_scan",
+                            "stop_and_hover",
+                            "clear_target_lock",
+                            "set_vocabulary",
+                        }
+                        if kind == "mcp_tool_start" and tool_name in _control_tools and self._mission_active:
+                            asyncio.create_task(self._yield_to_external_mcp(client_label, tool_name))
+                        continue
                     if kind == "emergency" and _event_source(event) in _ECHOED_EMERGENCY_SOURCES:
                         # The model's own emergency: it knows. Waking it would cost a turn.
                         continue

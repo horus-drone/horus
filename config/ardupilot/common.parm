@@ -24,6 +24,22 @@ RNGFND1_MAX 4.0
 # runs its own AprilTag precision landing in GUIDED and hands touchdown to plain LAND.
 PLND_ENABLED 0
 
+# GUIDED velocity tracking (Copter 4.7 metre-unit parameter names; the pre-4.7 WPNAV_*/ATC_SLEW_YAW
+# names do not exist in 4.7.1 and are silently dropped). The defaults (WP_JERK 1.0 m/s^3,
+# PSC_NE_JERK/PSC_D_JERK 5 m/s^3) jerk-limit every acceleration change so GUIDED velocity setpoints
+# feel floaty and the vehicle slowly swings through accel/brake tilt reversals with overshoot.
+# HORUS streams velocity targets directly and shapes its own commands, so raise the autopilot jerk
+# limits and accel caps to remove the extra lag. WP_YAW_BEHAVIOR 0 stops the autopilot from yawing
+# into the travel direction and overriding HORUS yaw commands; GUID_TIMEOUT 0.8 stops the vehicle
+# quickly if HORUS commands pause.
+WP_JERK 7.0
+PSC_NE_JERK 20.0
+PSC_D_JERK 20.0
+WP_ACC 3.5
+WP_ACC_Z 3.0
+WP_YAW_BEHAVIOR 0
+GUID_TIMEOUT 0.8
+
 # Simulated battery that never runs out (decided 2026-11-02): SITL's default 3.3 Ah pack drains
 # to 0 % in a few hours of hovering. 100,000 Ah lasts thousands of hours; the percentage stays
 # near 100 and no battery failsafe is configured.

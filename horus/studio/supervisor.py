@@ -25,8 +25,13 @@ from horus.studio.link_shaper import LinkShaper
 from horus.studio.mcp_configs import generate_mcp_configs
 from horus.studio.preflight import list_serial_ports, run_preflight
 from horus.studio.proc import ProcessGroup
-from horus.studio.settings import StudioSettings, StudioSettingsStore, test_ai_connection
-from horus.world.scenes import SCENE_SPECS
+from horus.studio.settings import (
+    StudioSettings,
+    StudioSettingsStore,
+    list_ai_provider_models,
+    test_ai_connection,
+)
+from horus.world.scenes import DRONE_CAMERA_HFOV_DEG, SCENE_SPECS
 from horus.worlds import (
     WorldAdapter,
     WorldAdapterRegistry,
@@ -35,7 +40,7 @@ from horus.worlds import (
     builtin_sim_config,
     default_world_registry,
 )
-from horus.worlds.base import child_log_env, preferred_mcp_port
+from horus.worlds.base import allocate_loopback_port, child_log_env, preferred_mcp_port
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +70,10 @@ class StudioSupervisor:
         publish_event: Callable[[Mapping[str, Any]], Any] | None = None,
         commander: Any = None,
         display: Any = None,
-        session_opener: Callable[[str, str], Any] = open_session,
+        session_opener: Callable[[str, str], Any] | None = None,
         adapter_registry: WorldAdapterRegistry | None = None,
         bench_studio: BenchmarkStudio | None = None,
+        mcp_gateway: Any | None = None,
     ) -> None:
         self.settings_store = settings_store or StudioSettingsStore()
         self.link_shaper = link_shaper or LinkShaper()
@@ -79,7 +85,7 @@ class StudioSupervisor:
         self.publish_event = publish_event
         self.commander = commander
         self.display = display
-        self._session_opener = session_opener
+        self._session_opener = session_opener or (lambda u, t: open_session(u, t, client_name="horus-manual"))
         self._adapters = adapter_registry or default_world_registry()
 
         self._lock = asyncio.Lock()
@@ -89,7 +95,12 @@ class StudioSupervisor:
         self._grounder_backend: str | None = None
         self._active_adapter: WorldAdapter | None = None
         self._active_world_ctx: WorldContext | None = None
-        self._state = StudioState()
+        self._mcp_gateway = mcp_gateway
+        self._gateway_paused_for_external = False
+        self._backend_mcp_url: str | None = None
+        self._state = StudioState(
+            mcp_url=mcp_gateway.public_url if (mcp_gateway is not None and getattr(mcp_gateway, "running", False)) else None
+        )
         self._active_mcp_token: str | None = None
         self._last_start_params: dict[str, Any] | None = None
         self._bootstrap_task: asyncio.Task[Any] | None = None
@@ -139,11 +150,13 @@ class StudioSupervisor:
             for name, st in raw_assets.items()
         }
         ai_public = self.settings_store.public_view()["ai_status"]
+        autonomy_public = self.settings_store.public_view()["autonomy"]
         return {
             **asdict(self._state),
             "assets": assets,
             "assets_ready": assets_ready(raw_assets),
             "ai_status": ai_public,
+            "autonomy": autonomy_public,
             "link_shaper": self.link_shaper.to_dict(),
             "scenes": [
                 {
@@ -201,10 +214,30 @@ class StudioSupervisor:
                 self._state.lifecycle = "idle"
                 self._emit_status()
 
+    def _internal_mcp_url(self) -> str | None:
+        return self._backend_mcp_url or self._state.mcp_url
+
     async def start_session(self, params: Mapping[str, Any]) -> dict[str, Any]:
         async with self._lock:
             await self._stop_unlocked()
             mode = str(params.get("mode") or "builtin_sim").strip().lower()
+            action = str(params.get("action") or "attach").strip().lower()
+            submode = str(params.get("submode") or "").strip().lower()
+            needs_direct_port = mode in {"gazebo", "gta"} and action == "launch"
+            if needs_direct_port and self._mcp_gateway is not None and self._mcp_gateway.running:
+                await self._mcp_gateway.close()
+                self._gateway_paused_for_external = True
+
+            effective_params = dict(params)
+            if (
+                not needs_direct_port
+                and self._mcp_gateway is not None
+                and self._mcp_gateway.running
+                and (mode == "builtin_sim" or (mode == "real_drone" and submode == "direct"))
+                and (effective_params.get("mcp_port") is None or str(effective_params.get("mcp_port")).strip() == "")
+            ):
+                effective_params["mcp_port"] = allocate_loopback_port()
+
             self._last_start_params = dict(params)
             run_id = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}_{uuid4().hex[:6]}"
             self._state = StudioState(
@@ -213,6 +246,7 @@ class StudioSupervisor:
                 scene=str(params.get("scene") or "indoor_sar") if mode == "builtin_sim" else None,
                 target_label=f"Starting {mode}…",
                 run_id=run_id,
+                mcp_url=self._mcp_gateway.public_url if (self._mcp_gateway is not None and self._mcp_gateway.running) else None,
             )
             self._emit_status()
             try:
@@ -227,9 +261,14 @@ class StudioSupervisor:
                 )
                 self._active_adapter = adapter
                 self._active_world_ctx = ctx
-                endpoints = await adapter.start(ctx, params)
+                endpoints = await adapter.start(ctx, effective_params)
                 self._active_mcp_token = endpoints.mcp_token
-                self._state.mcp_url = endpoints.mcp_url
+                self._backend_mcp_url = endpoints.mcp_url
+                if self._mcp_gateway is not None and self._mcp_gateway.running:
+                    await self._mcp_gateway.set_backend(endpoints.mcp_url, endpoints.mcp_token)
+                    self._state.mcp_url = self._mcp_gateway.public_url
+                else:
+                    self._state.mcp_url = endpoints.mcp_url
                 self._state.spectator_url = endpoints.spectator_url
                 self._state.target_label = endpoints.target_label
                 if endpoints.scene is not None:
@@ -285,6 +324,11 @@ class StudioSupervisor:
         self._state.lifecycle = "stopping"
         self._emit_status()
         logger.info("Stopping Studio session (%s)", self._state.mode)
+        if self._mcp_gateway is not None and self._mcp_gateway.running:
+            try:
+                await self._mcp_gateway.clear_backend()
+            except Exception as exc:
+                logger.debug("mcp gateway clear note: %s", exc)
         if self.commander is not None and hasattr(self.commander, "unbind"):
             try:
                 await self.commander.unbind()
@@ -303,10 +347,18 @@ class StudioSupervisor:
         else:
             await asyncio.to_thread(self._procs.stop_all)
         self._active_mcp_token = None
+        self._backend_mcp_url = None
+        if self._gateway_paused_for_external and self._mcp_gateway is not None:
+            self._gateway_paused_for_external = False
+            try:
+                await self._mcp_gateway.start()
+            except Exception as exc:
+                logger.debug("mcp gateway resume note: %s", exc)
         self._state = StudioState(
             lifecycle="error" if keep_error else "idle",
             mode="none",
             target_label="No active drone session",
+            mcp_url=self._mcp_gateway.public_url if (self._mcp_gateway is not None and self._mcp_gateway.running) else None,
             error=keep_error,
         )
 
@@ -322,13 +374,18 @@ class StudioSupervisor:
         return check_capabilities(self.settings_store, probe_external_tools=probe_external_tools)
 
     def mcp_configs(self, *, include_token: bool = False) -> dict[str, Any]:
-        default_port, _ = preferred_mcp_port()
-        default_url = f"http://127.0.0.1:{default_port}/mcp"
+        if self._mcp_gateway is not None and self._mcp_gateway.running:
+            default_url = self._mcp_gateway.public_url
+            live_url = self._backend_mcp_url
+        else:
+            default_port, _ = preferred_mcp_port()
+            default_url = f"http://127.0.0.1:{default_port}/mcp"
+            live_url = self._state.mcp_url
         token = self._active_mcp_token
         if token is None and include_token:
             token = self.settings_store.get_or_create_mcp_token()
         return generate_mcp_configs(
-            self._state.mcp_url,
+            live_url,
             default_url=default_url,
             bearer_token=token,
             include_token=include_token,
@@ -529,16 +586,34 @@ class StudioSupervisor:
     async def manual_move(self, action: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Execute an authenticated operator manual move or vision command (never waits on AI)."""
         base_moves = {"take_off", "move", "turn", "goto"}
-        allowed = base_moves | {"look", "set_vocabulary", "point", "set_mode"}
+        allowed = base_moves | {
+            "look",
+            "operator_release",
+            "set_vocabulary",
+            "point",
+            "set_mode",
+            "lock_target",
+            "locate_and_lock",
+            "stop_and_hover",
+            "set_gimbal_lock",
+        }
         if action not in allowed:
             raise ValueError(f"manual action must be one of {sorted(allowed)}")
-        if not self._state.mcp_url or not self._active_mcp_token:
+        internal_url = self._internal_mcp_url()
+        if not internal_url or not self._active_mcp_token:
             raise RuntimeError("No active Drone board session")
         from horus.mcp_client import call_json
 
         args = dict(params or {})
+        if action == "set_gimbal_lock":
+            # Operator-only board settings action (not an MCP tool): toggles the background
+            # gimbal follower that manual moves must not release.
+            result = await self._board_settings_action(
+                {"_action": "set_gimbal_lock", "enabled": bool(args.get("enabled"))}
+            )
+            return {"action": action, "result": result}
         try:
-            async with self._session_opener(self._state.mcp_url, self._active_mcp_token) as session:
+            async with self._session_opener(internal_url, self._active_mcp_token) as session:
                 if action in base_moves or action == "look":
                     await call_json(session, "operator_release")
                 if action in base_moves:
@@ -606,6 +681,7 @@ class StudioSupervisor:
             "link_loss_rth_delay_s": payload.get("link_loss_rth_delay_s", current.link_loss_rth_delay_s),
             "default_gimbal_pitch_deg": payload.get("default_gimbal_pitch_deg", current.default_gimbal_pitch_deg),
             "camera_max_fps": payload.get("camera_max_fps", current.camera_max_fps),
+            "camera_hfov_deg": payload.get("camera_hfov_deg", current.camera_hfov_deg),
             "detector_max_fps": payload.get("detector_max_fps", current.detector_max_fps),
             "open_vocab_hz": payload.get("open_vocab_hz", current.open_vocab_hz),
             "perception_render_width_px": payload.get(
@@ -633,6 +709,51 @@ class StudioSupervisor:
             "ai_max_turns": payload.get("ai_max_turns", current.ai_max_turns),
             "grounder_url": payload.get("grounder_url", current.grounder_url),
             "grounder_backend": payload.get("grounder_backend", current.grounder_backend),
+            "control_system": payload.get("control_system", current.control_system),
+            "environment_mode": payload.get("environment_mode", current.environment_mode),
+            "autonomy_grounding_provider": payload.get(
+                "autonomy_grounding_provider", current.autonomy_grounding_provider
+            ),
+            "autonomy_sam2_size": payload.get(
+                "autonomy_sam2_size", current.autonomy_sam2_size
+            ),
+            "autonomy_local_mode": payload.get(
+                "autonomy_local_mode", current.autonomy_local_mode
+            ),
+            "autonomy_local_model_dir": payload.get(
+                "autonomy_local_model_dir", current.autonomy_local_model_dir
+            ),
+            "autonomy_local_base_url": payload.get(
+                "autonomy_local_base_url", current.autonomy_local_base_url
+            ),
+            "autonomy_local_model": payload.get(
+                "autonomy_local_model", current.autonomy_local_model
+            ),
+            "autonomy_local_coord_format": payload.get(
+                "autonomy_local_coord_format", current.autonomy_local_coord_format
+            ),
+            "autonomy_max_calls_per_skill": payload.get(
+                "autonomy_max_calls_per_skill", current.autonomy_max_calls_per_skill
+            ),
+            "autonomy_max_calls_per_mission": payload.get(
+                "autonomy_max_calls_per_mission", current.autonomy_max_calls_per_mission
+            ),
+            "autonomy_reanchor_cooldown_s": payload.get(
+                "autonomy_reanchor_cooldown_s", current.autonomy_reanchor_cooldown_s
+            ),
+            "autonomy_verify_interval_s": payload.get(
+                "autonomy_verify_interval_s", current.autonomy_verify_interval_s
+            ),
+            "custom_system_prompt_classic": (
+                payload["custom_system_prompt_classic"]
+                if "custom_system_prompt_classic" in payload
+                else current.custom_system_prompt_classic
+            ),
+            "custom_system_prompt_autonomy": (
+                payload["custom_system_prompt_autonomy"]
+                if "custom_system_prompt_autonomy" in payload
+                else current.custom_system_prompt_autonomy
+            ),
             "recent_hardware": payload.get("recent_hardware", current.recent_hardware),
         }
         self.settings_store.save_settings(StudioSettings.from_dict(merged))
@@ -660,7 +781,8 @@ class StudioSupervisor:
 
     async def apply_live_settings(self) -> dict[str, Any] | None:
         """Push updated executor & perception tuning to the active Drone board without restarting."""
-        if self._state.lifecycle != "running" or not self._state.mcp_url or not self._active_mcp_token:
+        internal_url = self._internal_mcp_url()
+        if self._state.lifecycle != "running" or not internal_url or not self._active_mcp_token:
             return None
         st = self.settings_store.load_settings()
         speed = (
@@ -690,9 +812,41 @@ class StudioSupervisor:
                 "ring_buffer_s": st.perception_ring_buffer_s,
                 "yolo_enabled": st.perception_yolo_enabled,
             },
+            **(
+                {"camera_hfov_deg": DRONE_CAMERA_HFOV_DEG}
+                if self._state.mode == "builtin_sim"
+                else {"camera_hfov_deg": st.camera_hfov_deg}
+                if self._state.mode == "real_drone"
+                else {}
+            ),
+            "autonomy": {
+                "control_system": st.control_system,
+                "environment_mode": st.environment_mode,
+                "local_mode": st.autonomy_local_mode,
+                "local_model_dir": st.autonomy_local_model_dir,
+                "local_base_url": st.autonomy_local_base_url,
+                "local_model": st.autonomy_local_model,
+                "local_coord_format": st.autonomy_local_coord_format,
+                "local_api_key": (
+                    self.settings_store.load_secrets().get("AUTONOMY_LOCAL_API_KEY")
+                    or self.settings_store.load_secrets().get("ROBOTICS_LOCAL_API_KEY")
+                    or ""
+                ),
+                "grounding_provider": st.autonomy_grounding_provider,
+                "sam2_size": st.autonomy_sam2_size,
+                "max_calls_per_skill": st.autonomy_max_calls_per_skill,
+                "max_calls_per_mission": st.autonomy_max_calls_per_mission,
+                "reanchor_cooldown_s": st.autonomy_reanchor_cooldown_s,
+                "verify_interval_s": st.autonomy_verify_interval_s,
+            },
+            "system_prompts": {
+                "classic": st.custom_system_prompt_classic,
+                "autonomy": st.custom_system_prompt_autonomy,
+            },
         }
-        base = self._state.mcp_url.rstrip("/")
+        base = internal_url.rstrip("/")
         settings_url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/settings"
+        result_payload: dict[str, Any] | None = None
         try:
             resp = await self._http_client.post(
                 settings_url,
@@ -700,10 +854,353 @@ class StudioSupervisor:
                 json=body,
             )
             if resp.status_code == 200:
-                return resp.json()
+                result_payload = resp.json()
         except Exception as exc:
             logger.debug("live board settings push skipped: %s", exc)
-        return None
+
+        if self._mcp_gateway is not None and self._mcp_gateway.running:
+            try:
+                await self._mcp_gateway.notify_tools_changed()
+            except Exception:
+                pass
+
+        if self.commander is not None and hasattr(self.commander, "rebind"):
+            try:
+                new_cs, new_api_key, _ = self.settings_store.commander_settings()
+                cur_cs = getattr(self.commander, "settings", None)
+                cur_key = getattr(self.commander, "api_key", None)
+                if cur_cs != new_cs or cur_key != new_api_key:
+                    await self.commander.rebind(
+                        internal_url,
+                        self._active_mcp_token,
+                        new_cs,
+                        api_key=new_api_key,
+                    )
+                    self._emit_status()
+                    if isinstance(result_payload, dict):
+                        result_payload["commander_rebound"] = True
+            except Exception as exc:
+                logger.warning("Failed to rebind commander on live settings update: %s", exc)
+
+        return result_payload
+
+    async def test_gemini_key(self, api_key_override: str | None = None) -> dict[str, Any]:
+        from horus.autonomy.key_manager import test_gemini_connection
+
+        return await asyncio.to_thread(
+            test_gemini_connection,
+            self.settings_store,
+            api_key_override=api_key_override,
+        )
+
+    async def test_grounding_key(
+        self,
+        provider: str,
+        api_key_override: str | None = None,
+        **local_kwargs: Any,
+    ) -> dict[str, Any]:
+        from horus.autonomy.key_manager import test_grounding_connection
+
+        return await asyncio.to_thread(
+            test_grounding_connection,
+            provider,
+            self.settings_store,
+            api_key_override=api_key_override,
+            **local_kwargs,
+        )
+
+    async def list_local_vlm_models(self, base_url: str | None = None) -> dict[str, Any]:
+        from horus.autonomy.local_models import (
+            LOCAL_VLM_PRESETS,
+            discover_local_vlm_models,
+            find_llama_server_binary,
+        )
+
+        discovered = await asyncio.to_thread(discover_local_vlm_models)
+        llama_bin = await asyncio.to_thread(find_llama_server_binary)
+        presets = [
+            {
+                "key": p.key,
+                "label": p.label,
+                "repo_id": p.repo_id,
+                "model_file": p.model_file,
+                "mmproj_file": p.mmproj_file,
+                "coord_format": p.coord_format,
+                "notes": p.notes,
+            }
+            for p in LOCAL_VLM_PRESETS.values()
+        ]
+        remote_models: list[str] | None = None
+        remote_error: str | None = None
+        if base_url and base_url.strip():
+            root = base_url.strip().rstrip("/")
+            try:
+                sec = self.settings_store.load_secrets()
+                loc_key = (sec.get("AUTONOMY_LOCAL_API_KEY") or "").strip()
+                headers = {"Authorization": f"Bearer {loc_key}"} if loc_key else {}
+                resp = await self._http_client.get(f"{root}/models", headers=headers, timeout=2.0)
+                if 200 <= resp.status_code < 300:
+                    data = resp.json()
+                    items = data.get("data") if isinstance(data, Mapping) else None
+                    if isinstance(items, list):
+                        remote_models = [str(m.get("id")) for m in items if isinstance(m, Mapping) and m.get("id")]
+                    else:
+                        remote_models = []
+                else:
+                    remote_error = f"HTTP {resp.status_code} from {root}/models"
+            except Exception as exc:
+                remote_error = str(exc)
+
+        return {
+            "discovered_local_dirs": discovered,
+            "presets": presets,
+            "llama_server_ready": llama_bin is not None,
+            "llama_server": str(llama_bin) if llama_bin else None,
+            "remote_models": remote_models,
+            "remote_error": remote_error,
+        }
+
+    async def save_autonomy_key(
+        self,
+        api_key: str | None,
+        *,
+        provider: str = "gemini",
+    ) -> dict[str, Any]:
+        from horus.autonomy.key_manager import (
+            clear_gemini_key,
+            clear_moondream_key,
+            get_gemini_key_status,
+            get_moondream_key_status,
+            resolve_gemini_key,
+            resolve_moondream_key,
+            save_gemini_key,
+            save_moondream_key,
+        )
+
+        norm_provider = "moondream" if str(provider or "").strip().lower() == "moondream" else "gemini"
+        if norm_provider == "moondream":
+            if api_key is None or not str(api_key).strip():
+                await asyncio.to_thread(clear_moondream_key, store=self.settings_store)
+            else:
+                await asyncio.to_thread(save_moondream_key, str(api_key).strip(), store=self.settings_store)
+            resolved = resolve_moondream_key(self.settings_store).api_key
+        else:
+            if api_key is None or not str(api_key).strip():
+                await asyncio.to_thread(clear_gemini_key, store=self.settings_store)
+            else:
+                await asyncio.to_thread(save_gemini_key, str(api_key).strip(), store=self.settings_store)
+            resolved = resolve_gemini_key(self.settings_store).api_key
+
+        md_status = get_moondream_key_status(self.settings_store)
+        gm_status = get_gemini_key_status(self.settings_store)
+
+        internal_url = self._internal_mcp_url()
+        if self._state.lifecycle == "running" and internal_url and self._active_mcp_token:
+            base = internal_url.rstrip("/")
+            settings_url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/settings"
+            try:
+                await self._http_client.post(
+                    settings_url,
+                    headers={"Authorization": f"Bearer {self._active_mcp_token}"},
+                    json={"autonomy": {"reload_api_key": True, "api_key": resolved or ""}},
+                )
+            except Exception as exc:
+                logger.debug("live board key reload skipped: %s", exc)
+        self._emit_status()
+        return {"ok": True, "provider": norm_provider, "moondream_key": md_status, "gemini_key": gm_status}
+
+    def get_system_prompts(self) -> dict[str, Any]:
+        from horus.mcp_server.guidance import commander_guidance, autonomy_commander_guidance
+
+        st = self.settings_store.load_settings()
+        def_classic = commander_guidance(st.link_loss_rth_delay_s)
+        def_autonomy = autonomy_commander_guidance(st.link_loss_rth_delay_s)
+        cust_classic = st.custom_system_prompt_classic
+        cust_autonomy = st.custom_system_prompt_autonomy
+        return {
+            "active_control_system": st.control_system,
+            "default_classic": def_classic,
+            "default_autonomy": def_autonomy,
+            "custom_classic": cust_classic,
+            "custom_autonomy": cust_autonomy,
+            "effective_classic": cust_classic if cust_classic else def_classic,
+            "effective_autonomy": cust_autonomy if cust_autonomy else def_autonomy,
+        }
+
+    async def set_system_prompt(self, mode: str, prompt: str | None) -> dict[str, Any]:
+        norm_mode = str(mode or "").strip().lower()
+        if norm_mode in {"autonomous", "robotics", "autonomy", "gemini_robotics"}:
+            field_name = "custom_system_prompt_autonomy"
+            target_cs = "autonomy"
+        elif norm_mode == "classic":
+            field_name = "custom_system_prompt_classic"
+            target_cs = "classic"
+        else:
+            raise ValueError("mode must be 'classic' or 'autonomy'")
+
+        cleaned = str(prompt).strip() if isinstance(prompt, str) and prompt.strip() else None
+        self.update_settings({field_name: cleaned})
+        await self.apply_live_settings()
+
+        prompts = self.get_system_prompts()
+        st = self.settings_store.load_settings()
+        if st.control_system == target_cs and self.commander is not None:
+            new_effective = prompts["effective_autonomy"] if target_cs == "autonomy" else prompts["effective_classic"]
+            backend = getattr(self.commander, "backend", None)
+            if backend is not None:
+                if hasattr(backend, "system_prompt"):
+                    backend.system_prompt = new_effective
+                hist = getattr(backend, "_history", None)
+                if isinstance(hist, list) and hist and isinstance(hist[0], dict) and hist[0].get("role") == "system":
+                    hist[0]["content"] = new_effective
+                # For CLI subprocess backends (claude-code / omp), rebind cleanly if running
+                if getattr(backend, "provider", None) is None and hasattr(self.commander, "rebind"):
+                    internal_url = self._internal_mcp_url()
+                    if internal_url and self._active_mcp_token:
+                        cs, api_key, _ = self.settings_store.commander_settings()
+                        await self.commander.rebind(internal_url, self._active_mcp_token, cs, api_key=api_key)
+
+        return prompts
+
+    async def set_autonomy_mode(
+        self,
+        *,
+        control_system: str | None = None,
+        environment_mode: str | None = None,
+    ) -> dict[str, Any]:
+        current = self.settings_store.load_settings()
+        raw_cs = (
+            str(control_system).strip().lower()
+            if control_system is not None
+            else current.control_system
+        )
+        target_cs = (
+            "autonomy"
+            if raw_cs in {"autonomy", "autonomous", "robotics", "gemini_robotics"}
+            else raw_cs
+        )
+        target_env = (
+            str(environment_mode).strip().lower()
+            if environment_mode is not None
+            else current.environment_mode
+        )
+        if target_cs not in {"classic", "autonomy"}:
+            raise ValueError("control_system must be 'classic' or 'autonomy'")
+        if target_env not in {"indoor", "outdoor"}:
+            raise ValueError("environment_mode must be 'indoor' or 'outdoor'")
+
+        if target_cs == "autonomy":
+            from horus.autonomy.models import check_autonomy_readiness
+
+            readiness = check_autonomy_readiness(
+                sam2_size=current.autonomy_sam2_size,
+                grounding_provider=current.autonomy_grounding_provider,
+                local_mode=current.autonomy_local_mode,
+                local_model_dir=current.autonomy_local_model_dir,
+                local_base_url=current.autonomy_local_base_url,
+            )
+            if not readiness["ready"]:
+                missing = [i["label"] for i in readiness["items"] if not i["ok"]]
+                raise ValueError(f"Missing Autonomous Vision Mode prerequisites: {', '.join(missing)}")
+
+        live_autonomy: dict[str, Any] | None = None
+        internal_url = self._internal_mcp_url()
+        if self._state.lifecycle == "running" and internal_url and self._active_mcp_token:
+            base = internal_url.rstrip("/")
+            settings_url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/settings"
+            resp = await self._http_client.post(
+                settings_url,
+                headers={"Authorization": f"Bearer {self._active_mcp_token}"},
+                json={"autonomy": {"control_system": target_cs, "environment_mode": target_env}},
+                timeout=30.0,
+            )
+            if resp.status_code != 200:
+                detail = resp.text
+                try:
+                    detail = resp.json().get("error") or detail
+                except Exception:
+                    pass
+                raise RuntimeError(f"Drone board failed to switch mode: {detail}")
+            live_autonomy = resp.json().get("autonomy") or resp.json().get("robotics")
+            if control_system is not None and self.commander is not None and hasattr(self.commander, "rebind"):
+                cs, api_key, _ = self.settings_store.commander_settings()
+                await self.commander.rebind(internal_url, self._active_mcp_token, cs, api_key=api_key)
+
+        updated = self.update_settings({
+            "control_system": target_cs,
+            "environment_mode": target_env,
+        })
+        if self._mcp_gateway is not None and self._mcp_gateway.running:
+            try:
+                await self._mcp_gateway.notify_tools_changed()
+            except Exception:
+                pass
+        self._emit_status()
+        return {
+            "ok": True,
+            "control_system": target_cs,
+            "environment_mode": target_env,
+            "autonomy": live_autonomy or updated.get("autonomy"),
+        }
+
+    async def autonomy_status(self) -> dict[str, Any]:
+        public = self.settings_store.public_view()["autonomy"]
+        internal_url = self._internal_mcp_url()
+        if self._state.lifecycle == "running" and internal_url and self._active_mcp_token:
+            base = internal_url.rstrip("/")
+            url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/autonomy"
+            try:
+                resp = await self._http_client.get(
+                    url,
+                    headers={"Authorization": f"Bearer {self._active_mcp_token}"},
+                    timeout=2.0,
+                )
+                if resp.status_code == 200:
+                    live = resp.json()
+                    return {**public, **live, "readiness": public["readiness"], "limits": public["limits"]}
+            except Exception:
+                pass
+        return {
+            **public,
+            "active": False,
+            "vision_fps": 0.0,
+            "depth_fps": 0.0,
+            "loop_hz": 0.0,
+            "vram_mb": 0.0,
+            "mcp_clients": {"external_connected": False, "external_active": False, "total_external_calls": 0, "clients": []},
+        }
+
+    async def _board_settings_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST one `_action` payload to the running board's internal settings hook."""
+        internal_url = self._internal_mcp_url()
+        if self._state.lifecycle == "running" and internal_url and self._active_mcp_token:
+            base = internal_url.rstrip("/")
+            url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/settings"
+            resp = await self._http_client.post(
+                url,
+                headers={"Authorization": f"Bearer {self._active_mcp_token}"},
+                json=payload,
+            )
+            if resp.status_code == 200:
+                return resp.json()
+        return {"status": "stopped", "message": "No running session."}
+
+    async def autonomy_stop_hover(self) -> dict[str, Any]:
+        return await self._board_settings_action({"_action": "stop_and_hover"})
 
     async def test_ai(self) -> dict[str, Any]:
         return await asyncio.to_thread(test_ai_connection, self.settings_store)
+
+    async def list_ai_models(
+        self,
+        provider: str | None = None,
+        base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            list_ai_provider_models,
+            self.settings_store,
+            provider,
+            base_url_override=base_url,
+            api_key_override=api_key,
+        )

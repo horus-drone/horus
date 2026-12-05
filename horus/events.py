@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 # Final skill-task statuses (get_task_status, task_finished events); a task never leaves them.
-TERMINAL_TASK_STATUSES = frozenset({"succeeded", "failed", "cancelled", "expired"})
+TERMINAL_TASK_STATUSES = frozenset({"succeeded", "failed", "cancelled", "expired", "blocked"})
 
 # EventBus kinds by publisher. The commander mirrors every EVENT_KINDS event to its log and the
 # GUI; other kinds (vocabulary_changed) stay on the MCP wait_events stream only.
@@ -25,8 +25,24 @@ REGION_EVENT_KINDS = REGION_TRANSITION_KINDS | {
 }
 SCENE_EVENT_KINDS = REGION_EVENT_KINDS | {"object_detected"}
 # The Drone board publishes a camera handover (horus.mcp_server.lease): who may point the gimbal.
-BOARD_EVENT_KINDS = frozenset({"camera_lease"})
-EVENT_KINDS = EXECUTOR_EVENT_KINDS | SCENE_EVENT_KINDS | BOARD_EVENT_KINDS
+# External MCP client tool calls are also mirrored here so Studio shows live external MCP runs.
+BOARD_EVENT_KINDS = frozenset({"camera_lease", "mcp_tool_start", "mcp_tool_result"})
+# Autonomous Vision System 1 & System 2 structured telemetry events.
+AUTONOMY_EVENT_KINDS = frozenset({
+    "skill_started",
+    "candidates_found",
+    "target_locked",
+    "reid_switch",
+    "verify_mismatch",
+    "target_lost",
+    "arrived",
+    "obstacle_brake",
+    "watchdog_hover",
+    "gemini_call",
+    "grounding_unavailable",
+    "skill_finished",
+})
+EVENT_KINDS = EXECUTOR_EVENT_KINDS | SCENE_EVENT_KINDS | BOARD_EVENT_KINDS | AUTONOMY_EVENT_KINDS
 
 
 class EventBus:

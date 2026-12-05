@@ -1,5 +1,7 @@
 from horus.flight.link import (
+    BODY_VELOCITY_YAWRATE_MASK,
     DistanceSensor,
+    GUIDED_TUNING_PARAMS,
     MavlinkFlightLink,
     Pose,
     Telemetry,
@@ -9,8 +11,10 @@ from horus.flight.link import (
 from horus.flight.port import FlightLink
 
 __all__ = [
+    "BODY_VELOCITY_YAWRATE_MASK",
     "DistanceSensor",
     "FlightLink",
+    "GUIDED_TUNING_PARAMS",
     "MavlinkFlightLink",
     "Pose",
     "Telemetry",

@@ -11,7 +11,7 @@ from horus.events import EVENT_KINDS, TERMINAL_TASK_STATUSES
 from horus.mcp_server.context import ToolContext, to_json
 
 _WAIT_MAX_S = 60.0
-_WAIT_POLL_S = 0.5
+_WAIT_POLL_S = 0.1
 # wait_for_event never blocks longer than this, nor longer than 80 % of the link-loss RTH delay:
 # contact is noted only when a call starts and ends, so back-to-back waits keep a hold supervised.
 _EVENT_WAIT_MAX_S = 25.0
@@ -43,11 +43,19 @@ async def wait_for_task(ctx: ToolContext, task_id: str, timeout_s: float = 30.0)
     Returns the task status plus ``waited_s`` and ``timed_out``; call again to keep
     waiting on a long move.
     """
-    return await _poll_until(
+    res = await _poll_until(
         lambda: ctx.executor.get_task_status(task_id),
         lambda status: status.get("status") in TERMINAL_TASK_STATUSES,
         timeout_s,
     )
+    mgr = getattr(ctx, "control_mode_manager", None)
+    if mgr is not None and mgr.control_system == "autonomy":
+        try:
+            if mgr.skills is None or mgr.skills.active_skill() is None:
+                mgr.set_hud_phase("idle")
+        except Exception:
+            pass
+    return res
 
 
 async def wait_events(ctx: ToolContext, after_id: int = 0, timeout_s: float = 25.0) -> str:
