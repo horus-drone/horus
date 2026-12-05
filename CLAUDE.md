@@ -53,15 +53,27 @@
   Flight moves, Camera vision, Autopilot link, ArduPilot, Test world.
 - A change that alters behaviour updates `README.md`, the design document's "Built and planned"
   table and `PLAN.md`'s status in the same step.
+- Keep `README.md` short and clear for a first reader: what HORUS is, how to install and run it,
+  highlights, architecture sketch, safety principles, project structure, license. Do not add deep
+  technical detail to README (control contracts, model layouts, API key steps, autopilot
+  parameters, long comparison tables). That material belongs in `docs/` or the documentation
+  site (`site/`); put a one-line summary and a link in README instead. Edit README only when
+  install, quickstart, highlights or structure actually change, and keep any addition brief.
 
 ## Working rules
 
 - Never touch the lecture deliverables `docs/course/` and `docs/paf/`, or `annotated.jpg`,
   `omp-session-*.html`, `models/`, `data/`, `runs/`, `.venv-host/`.
-- Team rule (2026-11-30): a change you are sure of, have tested yourself, and that passes all
-  tests (the unit suite file by file as above, plus `npm run build` in `ui/` when the UI changed)
-  goes straight to `main`: commit and push, no PR. Open a PR only when you want a review or are
-  unsure, and merge your own PR yourself once it is tested. Never force-push `main` or rewrite
-  its history.
+- Team rule (2026-11-30, amended): a change you are sure of, have tested yourself, and that passes
+  all tests (the unit suite file by file as above, plus `npm run build` in `ui/` when the UI
+  changed) goes straight to `main` with no PR, but only after verification: commit locally, show
+  the user what changed and how it was verified, and ask the user to confirm. Never push commits
+  to any remote branch (including `main`) before the user has verified and approved. Open a PR
+  only when you want a review or are unsure, and merge your own PR yourself once it is tested and
+  verified. Never force-push `main` or rewrite its history.
+- Never use an em dash (the long dash character) in docs, commit messages, PR comments or replies.
+  Use a hyphen, a colon, commas or parentheses instead.
+- Before posting PR or issue comments on the user's behalf, show the draft comment(s) and wait
+  for the user's approval. Do not comment first and report afterwards.
 - Work with many atomic items runs as a seref_loop ledger `LOOP_<SLUG>.md` (see `PLAN.md`,
   "How to run a phase as a loop"); `LOOP_DIAGRAM_ALIGN.md` is the worked example.
