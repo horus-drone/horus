@@ -20,6 +20,16 @@ HORUS separates the **AI pilot** (`horus/commander/`) from the **AI model** so y
 
 Secrets entered in HORUS Studio are saved to `secrets.json` with `0600` permissions on POSIX and are never returned in API responses (only masked hints are displayed).
 
+## Visual Spotter keys (Autonomous Vision Mode)
+
+In Autonomous Vision Mode, the Visual Spotter that finds targets in a frame is configured in **Settings -> Flight Control Engine** (the Manual tab Lock section embeds the same configuration):
+
+1. **Moondream Cloud:** create a key at `console.moondream.ai`, paste it in **Settings -> Flight Control Engine**, click **Save Key**, and click **Test Connection**.
+2. **Gemini Robotics-ER 2:** open [Google AI Studio API Keys](https://aistudio.google.com/apikey), paste your key (or reuse your AI pilot `GEMINI_API_KEY`), and test the connection on `v1beta`.
+3. **Local Model (PC):** select **Built-in (`models/local_vlm/`)** (managed `llama-server` auto-starts and stops with Autonomous Vision Mode) or **External Server** (for example Ollama on `http://127.0.0.1:11434/v1`).
+
+Raw keys are never sent back to the frontend over HTTP.
+
 ## Reasoning models & token budgets
 
 When configuring reasoning models (such as DeepSeek thinking models, Claude extended thinking, or OpenAI `o`-series models), keep `commander.max_tokens` comfortably above the model's thinking budget. If a reasoning model exhausts `max_tokens` mid-thought, it returns an empty response with no tool call or message.

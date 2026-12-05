@@ -113,6 +113,32 @@ HORUS uses a hybrid storage layout based on how you run it:
 
 Override any location with `HORUS_ASSETS_DIR`, `HORUS_RUNS_DIR`, or `HORUS_CONFIG_DIR` (run `horus doctor` to inspect the resolved paths).
 
+### Autonomous Vision model files
+
+In a source checkout, all vision weights, local VLMs, and managed `llama.cpp` binaries live directly under `./models/`:
+
+```text
+models/
+├── sam2.1-hiera-small/                        # Default DAM4SAM SAM 2.1 weights (tiny / small / base-plus)
+│   ├── config.json
+│   └── model.safetensors
+├── Depth-Anything-V2-Metric-Indoor-Small-hf/
+│   ├── config.json
+│   ├── preprocessor_config.json
+│   └── model.safetensors
+├── Depth-Anything-V2-Metric-Outdoor-Small-hf/
+│   ├── config.json
+│   ├── preprocessor_config.json
+│   └── model.safetensors
+├── local_vlm/                                 # Local VLM spotters (Qwen 3.5 4B / 2B / Gemma 4 E2B)
+│   └── qwen3.5-4b/
+│       ├── Qwen3.5-4B-UD-Q4_K_XL.gguf
+│       └── mmproj-F16.gguf
+└── bin/                                       # Cross-platform llama.cpp llama-server (Windows .exe / Linux binary)
+```
+
+`horus setup` (which also runs automatically on one-line installs and on startup whenever required SITL or model files are missing) downloads SITL, ONNX, SAM 2.1 (`--sam2-size`), and the Indoor/Outdoor Depth Anything V2 models by default. Add `--local-vlm qwen3.5-4b` (lighter presets: `qwen3.5-2b`, `gemma-4-e2b`) to also install a local VLM. Built-in local VLM mode runs via managed `llama.cpp` (`llama-server`, pinned release `b12900`, with automatic CUDA, Vulkan, or CPU archive selection; it boots asynchronously so 3D world startup never blocks). Alternatively select **External Server** to point at Ollama (`ollama pull qwen3.5:4b` on `http://127.0.0.1:11434/v1`) or another external OpenAI-compatible vision server. See [CLI & Configuration](/horus/reference/cli-and-config/) for the full setup options and environment variables.
+
 ## Companion board install
 
 On an onboard companion computer (e.g., BeagleY-AI / AM67A) that only runs the **Drone board** (`horus mcp`) without MuJoCo or cloud LLM SDKs, install the lean `board` extra:

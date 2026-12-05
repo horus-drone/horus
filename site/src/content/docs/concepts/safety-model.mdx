@@ -45,6 +45,17 @@ Short exact imperatives typed into the mission box or `horus tui` (`stop`, `halt
 - **AI link-loss (`auto_rth`):** If no active MCP call reaches the **Drone board** for `executor.link_loss_rth_delay_s` (default `30` s), **Flight moves** holds position in `GUIDED` (`HOLDING`) and escalates to `rth`. `passive=True` UI reads never reset this timer. Note that `link_loss_rth` remains active even during `operator_lock`.
 - **Hardware RC priority (`PILOT`):** Flipping the RC transmitter out of `GUIDED` immediately hands control to the human pilot (`pilot_override: true`). HORUS never fights an RC override and blocks `look` / AI flight tools while the pilot holds control.
 
+## Autonomous Vision safety layers
+
+Autonomous Vision Mode adds these deterministic guards on top of the boundaries above:
+
+- **Pilot RC override yield:** Leaving ArduCopter `GUIDED` mode (for example `LOITER`, `BRAKE`, `STABILIZE`, `RTL`, or `LAND`) stops velocity streaming immediately and yields control (`pilot_override`).
+- **Dead-man watchdogs:** Stale perception frames or stale skill velocity commands (over 500 ms) automatically command a zero-velocity hover.
+- **Safety profiles and standoff bounds:** There is a hard minimum `1.0 m` target standoff. Person targets are clamped to at least `1.8 m` indoors and `2.5 m` outdoors (configurable with `HORUS_MIN_PERSON_STANDOFF_INDOOR` / `HORUS_MIN_PERSON_STANDOFF_OUTDOOR`). The indoor profile caps speeds at `0.9` / `0.8` / `0.6 m/s` (x / y / z) with a `1.2 m` obstacle brake; the outdoor profile caps at `2.2` / `1.8` / `1.2 m/s` with a `2.0 m` obstacle brake. `approach_target` can stop safely inside `[stop_distance_m, max_distance_m]` near obstacles or terrain.
+- **Rangefinder priority:** Fresh MAVLink `OBSTACLE_DISTANCE` / forward `DISTANCE_SENSOR` telemetry overrides advisory monocular depth.
+
+The shipped profiles leave the ArduPilot geofence off (see "No geofence" above). For untethered field flight, consider enabling `FENCE_ENABLE` with a suitable `FENCE_RADIUS` and `FENCE_ALT_MAX`, plus `FS_GCS_ENABLE`, as additional autopilot backstops.
+
 ## Network & token security
 
 - Both **HORUS Studio** (`127.0.0.1:8765`) and the **Drone board** (`127.0.0.1:8000`) bind to loopback by default and require bearer tokens on every HTTP request.

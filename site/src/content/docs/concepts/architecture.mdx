@@ -20,6 +20,27 @@ HORUS separates high-level semantic reasoning (which runs in the cloud or on you
 | **ArduPilot** | *(external)* | Flight controller or SITL owning attitude stabilization, 7-beam ToF proximity avoidance (`AVOID_ENABLE`), failsafes, and hardware RC `PILOT` override. No geofence. |
 | **Test world** | `horus/world/`, `sim/`, `gta/` | Built-in 3D Python/MuJoCo world, Gazebo Harmonic, or GTA V (strictly one active world at a time). |
 
+## Flight Control Engines
+
+HORUS separates Layer 1 (the brain: the **AI pilot** or an external MCP agent such as Claude Code, Codex, or Cursor) from Layer 2 (the flight control engine, selected in **Settings -> Flight Control Engine**). Switching engines updates the built-in **AI pilot** and external MCP clients together.
+
+| Layer | Who | Responsibility |
+| --- | --- | --- |
+| Mission | AI pilot or external MCP agent | Chooses the goal, reads frames, spots `[x, y]`, verifies results |
+| Skills | `AutonomySkills` | One call is one closed visual-servo task (`lock_target`, `approach_target`, ...) |
+| Flight loop | `AutonomyFlightController` | 20 Hz acceleration-shaped `GUIDED` velocity/yaw setpoints, stall and obstacle guards |
+| Autopilot | ArduPilot | Stabilization, 360 degree proximity avoidance, failsafes, RC override |
+
+| Capability | Classic Agent Mode (Step-by-Step) | Autonomous Vision Mode (20 Hz Flight Loop) |
+| --- | --- | --- |
+| Control loop | Turn-based discrete moves (`goto`, `move`, `turn`) chosen by the AI one snapshot at a time | 20 Hz acceleration-limited `GUIDED` flight/safety loop (`AutonomyFlightController`) fed by streaming GPU `DAM4SAM` + periodic Depth V2 + 20 Hz ToF, critically damped world-frame gimbal tracking, and 360 degree panorama search (`look_around`, `approach_target`, `follow_target`, `orbit_target`) |
+| Local GPU vision | None required (0 GB CUDA VRAM) | Streaming CUDA `DAM4SAM` (`sam2.1-hiera-small` by default, RAM+DRM memory) + periodic `Depth-Anything-V2-Metric-*-Small-hf` (FP16, stride 3 by default), `< 3 GB VRAM` auto-managed budget |
+| Visual spotter | Optional open-vocab grounder | Selectable: Agent Vision (clean image, no grid/numbers/border/padding; the returned image itself is the coordinate frame; default), Moondream Cloud (`moondream3.1-9B-A2B`), Gemini Robotics-ER 2 (`v1beta`), or Local Model (PC) via built-in managed `llama.cpp` (`llama-server`) or External Server |
+| Studio controls | Selectable AI pilot model, Stop AI turn button, persistent Studio MCP gateway (`:8000`), editable System Prompts | Same persistent Studio MCP gateway + AI pilot brain + editable System Prompts + Stop AI turn + SAM 2.1 model selector (`tiny` / `small` / `base-plus`) + minimal live HUD (thin target corners and one status line; no filled box, mask tint or center dot) |
+| Arrival & standoff | AI inspects telemetry/frames between moves | Eroded SAM 2.1 mask metric depth, rangefinder priority, configurable `max_distance_m` and `max_travel_m` click-to-fly checkpoints, hard `>= 1.0 m` minimum standoff (`1.8 m` indoor / `2.5 m` outdoor for people), stall/obstacle guard |
+
+DAM4SAM keeps a pinned first-frame anchor alongside bounded Recent Appearance Memory (RAM) and Distractor-Resolving Memory (DRM) slots, pruned each step to keep VRAM flat. When a target leaves the camera view or becomes occluded, HORUS holds a hover with the gimbal frozen and re-acquires automatically anywhere in frame, escalating only if the out-of-view timeout (`HORUS_OUT_OF_VIEW_TIMEOUT_S`, 6.0 s by default) expires.
+
 ## Key architectural boundaries
 
 ### Two-session design (`AI pilot` vs. passive display)
