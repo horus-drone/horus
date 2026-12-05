@@ -48,11 +48,12 @@ def test_worlds_without_a_profile_get_none_and_the_cli_prints_nothing():
 
 def test_guided_tuning_is_present_in_both_common_parm_copies():
     expected = {
-        "WPNAV_JERK": "7.0",
-        "WPNAV_ACCEL": "500",
-        "WPNAV_ACCEL_Z": "300",
+        "WP_JERK": "7.0",
+        "PSC_NE_JERK": "20.0",
+        "PSC_D_JERK": "20.0",
+        "WP_ACC": "3.5",
+        "WP_ACC_Z": "3.0",
         "WP_YAW_BEHAVIOR": "0",
-        "ATC_SLEW_YAW": "10000",
         "GUID_TIMEOUT": "0.8",
     }
     for relative in ("config/ardupilot/common.parm", "horus/world/data/ardupilot/common.parm"):

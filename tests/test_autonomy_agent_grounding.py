@@ -808,3 +808,190 @@ def test_look_around_labels_views_with_the_real_telemetry_heading(monkeypatch) -
         assert res["views"][3]["tile_origin_px"] == [640, 480]
     finally:
         ctrl.close()
+
+
+def test_certainty_is_the_gate_not_distance_or_a_tight_bbox() -> None:
+    """A far point lock is legitimate (DAM4SAM tracks it, approach closes the range); the
+    gate is being sure of the sighting. No agent-facing text may sell a tight bbox as the
+    fix for an uncertain or merged sighting."""
+    from horus.autonomy.skills import COORD_GUIDE_TEXT, ZOOM_COORD_GUIDE_TEXT
+    from horus.mcp_server.guidance import (
+        autonomy_commander_guidance,
+        flight_guide,
+        mcp_server_instructions,
+    )
+
+    texts = (
+        COORD_GUIDE_TEXT,
+        ZOOM_COORD_GUIDE_TEXT,
+        mcp_server_instructions("autonomy"),
+        autonomy_commander_guidance(30.0),
+        flight_guide(),
+    )
+    for text in texts:
+        assert "prefer a tight bbox" not in text.lower()
+        lowered = text.lower()
+        assert "sure" in lowered or "certain" in lowered
+    assert "approximate" in COORD_GUIDE_TEXT
+    assert "approach_target" in COORD_GUIDE_TEXT
+    assert "do not lock" in ZOOM_COORD_GUIDE_TEXT.lower()
+
+
+def test_lock_target_success_warns_not_to_approach_a_merged_box() -> None:
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    try:
+        orig_lock = vision.lock_target
+
+        def _merged(description, **kwargs):  # mask swallowed a neighbouring structure
+            target = orig_lock(description, **kwargs)
+            target.area_frac = 0.5
+            return target
+
+        vision.lock_target = _merged  # type: ignore[method-assign]
+        res = skills.lock_target(point=[0.5, 0.5], description="man by the table")
+        assert res["status"] == "success"
+        assert res["lock"]["seed_warning"] is not None
+        assert "ONLY" in res["message"]
+        assert "do NOT approach on this lock" in res["message"]
+    finally:
+        ctrl.close()
+
+
+def test_gimbal_lock_follows_until_released_and_survives_manual_move_stops() -> None:
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    gimbal = FakeGimbal(0.0)
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl, gimbal=gimbal)  # type: ignore[arg-type]
+    try:
+        refused = skills.set_gimbal_lock(True)
+        assert refused["status"] == "no_lock"
+        assert skills.gimbal_lock_enabled() is False
+
+        assert skills.lock_target(point=[0.6, 0.5], description="person")["status"] == "success"
+        gimbal.points.clear()
+        assert vision._locked is not None
+        vision._locked.center_norm = (0.85, 0.5)  # as if the drone moved by hand
+
+        on = skills.set_gimbal_lock(True)
+        assert on["status"] == "success" and on["gimbal_lock"] is True
+        for _ in range(60):
+            if gimbal.points and gimbal.points[-1][1] > 5.0:
+                break
+            time.sleep(0.02)
+        assert gimbal.points and gimbal.points[-1][1] > 5.0  # camera slewed onto the target
+
+        # A manual move stops the flying skill (clear_lock=False) but must not release aim.
+        skills.stop_and_hover()
+        assert skills.gimbal_lock_enabled() is True
+
+        # An emergency-style stop (clear_lock=True) drops target + gimbal lock together.
+        skills.stop_and_hover(clear_lock=True)
+        assert skills.gimbal_lock_enabled() is False
+
+        assert skills.lock_target(point=[0.6, 0.5], description="person")["status"] == "success"
+        assert skills.set_gimbal_lock(True)["status"] == "success"
+        skills.clear_target_lock()
+        assert skills.gimbal_lock_enabled() is False
+
+        # Explicit release keeps the DAM4SAM target lock itself.
+        assert skills.lock_target(point=[0.6, 0.5], description="person")["status"] == "success"
+        assert skills.set_gimbal_lock(True)["status"] == "success"
+        off = skills.set_gimbal_lock(False)
+        assert off["status"] == "cleared" and off["gimbal_lock"] is False
+        assert vision.locked_target() is not None
+    finally:
+        skills.set_gimbal_lock(False)
+        ctrl.close()
+
+
+def test_gimbal_lock_servo_ramps_instead_of_stepping_per_frame() -> None:
+    """A target that jumps across the frame must move the camera like a real gimbal servo:
+    ramping velocity, braking into the aim point - never an instant step to the new centre."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    gimbal = FakeGimbal(0.0)
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl, gimbal=gimbal)  # type: ignore[arg-type]
+    try:
+        assert skills.lock_target(point=[0.5, 0.5], description="person")["status"] == "success"
+        assert vision._locked is not None
+        vision._locked.center_norm = (0.9, 0.5)  # target suddenly far right in frame
+        skills._reset_gimbal_lock_servo()
+        gimbal.points.clear()
+        for frame_id in range(2, 82):
+            vision._snap.frame_id = frame_id
+            skills._gimbal_lock_step(vision._locked, vision._snap)
+        yaws = [p[1] for p in gimbal.points]
+        assert yaws, "governor should command a ramping move toward the target"
+        assert yaws[0] < 1.0  # first command is a ramp start, not a jump to the aim point
+        assert all(b >= a for a, b in zip(yaws, yaws[1:]))  # monotonic approach, no overshoot
+        assert yaws[-1] > 2.0  # and it does converge toward the target bearing
+    finally:
+        ctrl.close()
+
+
+def test_gimbal_lock_anchor_tracks_translation_smoothly() -> None:
+    """With the target fixed in the world and the drone sidestepping, the anchored follower
+    slews the camera continuously (line of sight to the anchor point) instead of holding a
+    stale world bearing and snapping back on the next frame."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    gimbal = FakeGimbal(0.0)
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl, gimbal=gimbal)  # type: ignore[arg-type]
+    try:
+        assert skills.lock_target(point=[0.5, 0.5], description="person")["status"] == "success"
+        assert vision._locked is not None
+        skills._reset_gimbal_lock_servo()
+        # Anchor the target straight ahead at the fused distance (2 m in the fake).
+        vision._snap.frame_id = 2
+        skills._gimbal_lock_step(vision._locked, vision._snap)
+        assert skills._gl_anchor_pos is not None
+        assert skills._gl_anchor_pos[0] == pytest.approx(2.0, abs=0.6)
+        gimbal.points.clear()
+        # Sidestep the drone 1 m east in small increments while stepping the follower; the
+        # camera must yaw left gradually toward the (now left-ahead) anchor, never stepping.
+        for i in range(1, 81):
+            flight._telemetry.pose = Pose(0.0, i / 80.0, 2.0)
+            vision._snap.frame_id = 2 + i
+            skills._gimbal_lock_step(vision._locked, vision._snap)
+        yaws = [p[1] for p in gimbal.points]
+        assert yaws
+        assert yaws[0] > -1.0  # ramp start, not a jump to the sidestepped bearing
+        assert all(b <= a + 1e-9 for a, b in zip(yaws, yaws[1:]))  # monotonic left slewing
+        assert yaws[-1] < -3.0  # converged toward the anchor's new bearing
+    finally:
+        ctrl.close()
+
+
+def test_control_mode_manager_gimbal_lock_status(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from horus.mcp_server.server import _apply_live_settings
+
+    store = StudioSettingsStore(tmp_path)
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0))
+    cmm = ControlModeManager(
+        flight,
+        settings_store=store,
+        vision_factory=lambda **kw: _FakeVision(**kw),  # type: ignore[arg-type]
+    )
+    try:
+        assert cmm.switch_mode("autonomy")["ok"] is True
+        ctx = SimpleNamespace(control_mode_manager=cmm)
+        refused = _apply_live_settings(ctx, {"_action": "set_gimbal_lock", "enabled": True})
+        assert refused["status"] == "no_lock"
+        assert cmm.status()["gimbal_lock"] is False
+
+        assert cmm.skills.lock_target(point=[0.5, 0.5], description="person")["status"] == "success"
+        on = _apply_live_settings(ctx, {"_action": "set_gimbal_lock", "enabled": True})
+        assert on["status"] == "success" and on["gimbal_lock"] is True
+        assert cmm.status()["gimbal_lock"] is True
+        assert cmm.set_gimbal_lock(False)["gimbal_lock"] is False
+        assert cmm.status()["gimbal_lock"] is False
+    finally:
+        cmm.close()

@@ -991,13 +991,11 @@ export function App() {
                   {(studioStatus?.autonomy?.control_system || autonomyStatus?.control_system) === "autonomy" &&
                     autonomyStatus && (
                       <AutonomyFlightBar
-                        token={token}
                         autonomy={{
                           ...autonomyStatus,
                           environment_mode:
                             studioStatus?.autonomy?.environment_mode || autonomyStatus.environment_mode,
                         }}
-                        onUpdated={refreshStudio}
                       />
                     )}
                 </div>
@@ -1113,6 +1111,7 @@ export function App() {
                       onManualMove={manualMove}
                       onHold={() => void sendEmergency("hold")}
                       onOpenSettings={openSettings}
+                      onUpdated={refreshStudio}
                     />
                   )}
 

@@ -205,6 +205,10 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
         return status_payload
     if action == "stop_and_hover":
         return mgr.stop_and_hover() if mgr is not None else {"status": "stopped"}
+    if action == "set_gimbal_lock":
+        if mgr is None:
+            return {"status": "no_lock", "message": "No Autonomous Vision manager.", "gimbal_lock": False}
+        return mgr.set_gimbal_lock(bool(payload.get("enabled")))
 
     applied: list[str] = []
 

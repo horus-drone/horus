@@ -202,11 +202,12 @@ def test_connect_applies_tuning_and_requests_40_hz_pose_streams(
         link.close()
 
     assert sent == {
-        "WPNAV_JERK": (7.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
-        "WPNAV_ACCEL": (500.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
-        "WPNAV_ACCEL_Z": (300.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "WP_JERK": (7.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "PSC_NE_JERK": (20.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "PSC_D_JERK": (20.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "WP_ACC": (3.5, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "WP_ACC_Z": (3.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
         "WP_YAW_BEHAVIOR": (0.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
-        "ATC_SLEW_YAW": (10000.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
         "GUID_TIMEOUT": (0.8, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
     }
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE] == 25_000

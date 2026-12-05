@@ -51,8 +51,14 @@ COORD_GUIDE_TEXT = (
     "model emits 0..1000 coordinates pass coord_space='0_1000'; if it emits image pixels pass "
     "coord_space='pixels'. Values are never auto-detected, because pixels and 0..1000 overlap. "
     "Prefer norm when the client may resize the image; pixels are exact only at the original size. "
-    "For a small or distant target prefer a tight bbox, and pass frame_id=<capture_snapshot frame_id> so the "
-    "seed lands on the exact frame you inspected. Use measure_distance(point=[x, y]) for calibrated depth "
+    "Pass frame_id=<capture_snapshot frame_id> so the seed lands on the exact frame you inspected. "
+    "CERTAINTY IS THE GATE, NOT DISTANCE OR BOX SHAPE: DAM4SAM can lock and track a target from far "
+    "away from a `point` or a `bbox` (either is fine), and `distance_m` at range is only approximate - "
+    "`approach_target` servo-closes that error as it flies. Lock and fly only when you are SURE the "
+    "sighting is the target (`zoom_frame` to confirm identity when it is small or ambiguous). A tight "
+    "bbox does not make an uncertain sighting certain. If you are not sure, or the returned box also "
+    "covers a neighbouring object or structure, do NOT approach on that lock: fly closer first, then "
+    "zoom and lock again. Use measure_distance(point=[x, y]) for calibrated depth "
     "without moving, or lock_target(point=[x, y], frame_id=...) to hold a lock without flying."
 )
 
@@ -62,9 +68,12 @@ ZOOM_COORD_GUIDE_TEXT = (
     "A point [u, v] in this zoomed image maps back to the original frame as "
     "x = x0 + u*(x1-x0), y = y0 + v*(y1-y0). `lock_point` is the original-frame point you asked to "
     "inspect; `crop_center` is the center of the crop (they differ when the crop is slid inward at "
-    "a frame edge). If the target is visible, call lock_target(point=lock_point, "
-    "frame_id=<frame_id>, coord_space='norm'); to lock a different spot, map it with `crop_norm` "
-    "first. To inspect another area, call zoom_frame(point=[x, y], frame_id=<frame_id>, zoom=...). "
+    "a frame edge). Call lock_target(point=lock_point, "
+    "frame_id=<frame_id>, coord_space='norm') ONLY if this zoom makes the target's identity certain - "
+    "locking from far away is fine, and approach_target closes the distance. If it is still ambiguous "
+    "or merged with a neighbouring object, do not lock it: fly closer (goto/move toward its "
+    "world_pose or bearing), then zoom and lock again. To lock a different spot, map it with "
+    "`crop_norm` first. To inspect another area, call zoom_frame(point=[x, y], frame_id=<frame_id>, zoom=...). "
     "Never pass a point read from the zoomed image to lock_target without mapping it."
 )
 
@@ -75,7 +84,7 @@ OUT_OF_VIEW_TIMEOUT_S = 6.0
 # it reports `stalled`. Tests shorten this; flight keeps the conservative five seconds.
 APPROACH_STALL_WINDOW_S = 5.0
 
-# Visual-servo tuning, re-checked for the faster GUIDED loop (WPNAV_JERK 7, 40 Hz pose/attitude).
+# Visual-servo tuning, re-checked for the faster GUIDED loop (PSC_NE_JERK 20, 40 Hz pose/attitude).
 # The yaw loop keeps a small center deadband and bounded integral/derivative terms so camera
 # jitter cannot hunt the nose now that ArduPilot tracks yaw rate crisply. The approach braking
 # envelope stays conservative, and the final creep is slow enough not to overfly the 0.3 m
@@ -367,6 +376,30 @@ class AutonomySkills:
         self._lock_info: dict[str, Any] | None = None
         self._gimbal_last_cmd: tuple[float, float] | None = None
         self._state_lock = threading.RLock()
+        self._gimbal_lock_enabled = False
+        self._gimbal_lock_thread: threading.Thread | None = None
+        self._gimbal_lock_stop = threading.Event()
+        # Gimbal-lock follower servo state: low-pass target estimates (updated only on new
+        # SAM frames) plus the acceleration-limited governor output, mirroring the approach
+        # loop so the camera moves like a real gimbal instead of stepping per focus frame.
+        self._gl_est_world_yaw: float | None = None
+        self._gl_est_rel_yaw: float | None = None
+        self._gl_est_pitch: float | None = None
+        self._gl_last_frame_id: int | None = None
+        self._gl_gov_p: float | None = None
+        self._gl_gov_y: float | None = None
+        self._gl_gov_vp: float = 0.0
+        self._gl_gov_vy: float = 0.0
+        self._gl_last_ts: float | None = None
+        # World-position anchor for the target (NED metres): while the drone translates, the
+        # line of sight to a fixed point moves continuously, whereas a world *bearing* anchor
+        # goes stale the moment the drone moves sideways - the follower then drifts off the
+        # target and snaps back on the next frame, which reads as swingy stepping. The anchor
+        # is corrected slowly (tau 0.8 s, outlier-gated) from new SAM frames only.
+        self._gl_anchor_pos: tuple[float, float, float] | None = None
+        self._gl_anchor_ts: float | None = None
+        self._gl_heading_f: float | None = None
+        self._gl_heading_ts: float | None = None
 
     def _use_agent_coord_guide(self) -> bool:
         """Whether to attach the normalized coordinate guide text for agent grounding."""
@@ -406,6 +439,299 @@ class AutonomySkills:
                 })
                 return info
             return dict(self._lock_info) if self._lock_info else None
+
+    def gimbal_lock_enabled(self) -> bool:
+        with self._state_lock:
+            return bool(self._gimbal_lock_enabled)
+
+    def _disable_gimbal_lock(self) -> None:
+        with self._state_lock:
+            self._gimbal_lock_enabled = False
+            self._gimbal_lock_stop.set()
+
+    def _reset_gimbal_lock_servo(self) -> None:
+        """Forget follower estimates/governor; the next step re-seeds from the live gimbal."""
+        with self._state_lock:
+            self._gl_est_world_yaw = None
+            self._gl_est_rel_yaw = None
+            self._gl_est_pitch = None
+            self._gl_last_frame_id = None
+            self._gl_gov_p = None
+            self._gl_gov_y = None
+            self._gl_gov_vp = 0.0
+            self._gl_gov_vy = 0.0
+            self._gl_last_ts = None
+            self._gl_anchor_pos = None
+            self._gl_anchor_ts = None
+            self._gl_heading_f = None
+            self._gl_heading_ts = None
+
+    def set_gimbal_lock(self, enabled: bool) -> dict[str, Any]:
+        """Keep the gimbal pointed at the locked target until explicitly released here.
+
+        Independent of the DAM4SAM target lock: releasing the gimbal lock leaves the target lock
+        untouched. Manual moves stop the flying skill but never clear this flag, so the camera
+        stays on the target while the operator flies by hand; while a flying skill runs, the
+        skill's own servo owns the gimbal and this follower pauses. Only an explicit release,
+        clearing the target lock, an operator emergency (`clear_lock=True` stop), or a mode
+        switch turns it off.
+        """
+        if enabled:
+            target = self.vision.locked_target()
+            if target is None or not getattr(target, "visible", False):
+                return _result(
+                    "no_lock",
+                    "No visible target lock for the gimbal to follow. Lock a target with "
+                    "`lock_target` first, then enable Gimbal lock.",
+                    extra={"gimbal_lock": False},
+                )
+            self._reset_gimbal_lock_servo()
+            with self._state_lock:
+                self._gimbal_lock_enabled = True
+                self._gimbal_lock_stop.clear()
+                thread = self._gimbal_lock_thread
+            if thread is None or not thread.is_alive():
+                thread = threading.Thread(
+                    target=self._gimbal_lock_loop, name="horus-gimbal-lock", daemon=True
+                )
+                with self._state_lock:
+                    self._gimbal_lock_thread = thread
+                thread.start()
+            self._emit(
+                "gimbal_lock",
+                f"Gimbal lock on #{target.track_id} ({target.description})",
+                {"track_id": target.track_id},
+            )
+            return _result(
+                "success",
+                f"Gimbal lock on `#{target.track_id} {target.description}`: the camera will stay "
+                "pointed at it during manual moves until Gimbal lock is released in the Manual tab.",
+                extra={"gimbal_lock": True},
+            )
+        self._disable_gimbal_lock()
+        self._emit("gimbal_lock_released", "Gimbal lock released; target lock kept.", {})
+        return _result(
+            "cleared",
+            "Gimbal lock released. The target lock is kept; use Clear in the Lock section to drop it.",
+            extra={"gimbal_lock": False},
+        )
+
+    def _gimbal_lock_step(self, target: TrackedTarget, snap: VisionSnapshot) -> None:
+        """One follower tick: update the target estimate on a new frame, then govern the servo.
+
+        Mirrors the approach loop's aim chain: low-pass world-bearing/pitch estimates (so SAM
+        mask jitter never becomes camera motion) feed an acceleration-limited servo governor
+        whose output is the only thing ever commanded. Aiming straight at each frame's mask
+        centre instead steps the camera in visible jumps per focus frame - motion no real
+        gimbal can make, since a real servo ramps velocity up and brakes into the target.
+        """
+        cur = self._current_gimbal_angles()
+        if cur is None:
+            return
+        now = time.monotonic()
+        # Filtered heading + current pose, once per tick: the world->nose conversion uses the
+        # filtered heading so nose sway/hunting is not fed straight into the gimbal demand
+        # (which coupled the two servos into a visible swing), and the anchor line of sight
+        # below uses the live pose so translation moves the aim continuously.
+        heading_f = self._gl_heading_f
+        pose_now: tuple[float, float, float] | None = None
+        try:
+            telem = self.controller.flight.telemetry()
+        except Exception:
+            telem = None
+        if telem is not None:
+            raw_hdg = getattr(telem, "heading_deg", None)
+            if isinstance(raw_hdg, (int, float)) and not isinstance(raw_hdg, bool):
+                if heading_f is None:
+                    heading_f = float(raw_hdg)
+                else:
+                    dt_h = (
+                        0.05
+                        if self._gl_heading_ts is None
+                        else max(0.005, min(0.30, now - self._gl_heading_ts))
+                    )
+                    heading_f = wrap_angle_deg(
+                        heading_f
+                        + (1.0 - math.exp(-dt_h / 0.30)) * wrap_angle_deg(float(raw_hdg) - heading_f)
+                    )
+                self._gl_heading_ts = now
+            pose = getattr(telem, "pose", None)
+            if pose is not None:
+                try:
+                    pose_now = (float(pose.north_m), float(pose.east_m), float(pose.up_m))
+                except (AttributeError, TypeError, ValueError):
+                    pose_now = None
+        self._gl_heading_f = heading_f
+        if int(snap.frame_id) != self._gl_last_frame_id:
+            self._gl_last_frame_id = int(snap.frame_id)
+            h_px, w_px = snap.bgr_frame.shape[:2]
+            dx_deg, dy_deg = pixel_offset_to_angles_deg(
+                target.center_norm[0] - 0.5,
+                target.center_norm[1] - 0.5,
+                self._hfov_deg,
+                w_px,
+                h_px,
+            )
+            cap_pitch = getattr(snap, "capture_gimbal_pitch_deg", None)
+            cap_yaw = getattr(snap, "capture_gimbal_yaw_deg", None)
+            cap_heading = getattr(snap, "capture_heading_deg", None)
+            raw_pitch = (float(cap_pitch) if cap_pitch is not None else cur[0]) - dy_deg
+            raw_yaw_world: float | None = None
+            if cap_heading is not None and cap_yaw is not None:
+                raw_yaw_world = wrap_angle_deg(float(cap_heading) + float(cap_yaw) + dx_deg)
+                # World-bearing of the target at capture time, re-expressed against the
+                # nose each tick, so a heading-holding (or turning) manual move keeps aim.
+                raw_world = wrap_angle_deg(float(cap_heading) + float(cap_yaw) + dx_deg)
+                if self._gl_est_world_yaw is None:
+                    self._gl_est_world_yaw = raw_world
+                else:
+                    self._gl_est_world_yaw = wrap_angle_deg(
+                        self._gl_est_world_yaw
+                        + 0.25 * wrap_angle_deg(raw_world - self._gl_est_world_yaw)
+                    )
+                self._gl_est_rel_yaw = None
+            else:
+                raw_rel = (float(cap_yaw) if cap_yaw is not None else cur[1]) + dx_deg
+                if heading_f is not None:
+                    raw_yaw_world = wrap_angle_deg(heading_f + raw_rel)
+                if self._gl_est_rel_yaw is None:
+                    self._gl_est_rel_yaw = raw_rel
+                else:
+                    self._gl_est_rel_yaw += 0.25 * (raw_rel - self._gl_est_rel_yaw)
+                self._gl_est_world_yaw = None
+            if self._gl_est_pitch is None:
+                self._gl_est_pitch = raw_pitch
+            else:
+                self._gl_est_pitch += 0.25 * (raw_pitch - self._gl_est_pitch)
+            # World-position anchor correction (slow, outlier-gated): a fixed point the line
+            # of sight is recomputed from the live pose every tick, so translating or turning
+            # slews the camera continuously instead of drifting off and snapping back.
+            dist_m = getattr(target, "distance_m", None)
+            if (
+                pose_now is not None
+                and raw_yaw_world is not None
+                and isinstance(dist_m, (int, float))
+                and not isinstance(dist_m, bool)
+                and math.isfinite(float(dist_m))
+                and float(dist_m) > 0.5
+            ):
+                yaw_r = math.radians(raw_yaw_world)
+                pitch_r = math.radians(raw_pitch)
+                dist_f = float(dist_m)
+                meas = (
+                    pose_now[0] + dist_f * math.cos(pitch_r) * math.cos(yaw_r),
+                    pose_now[1] + dist_f * math.cos(pitch_r) * math.sin(yaw_r),
+                    pose_now[2] + dist_f * math.sin(pitch_r),
+                )
+                if self._gl_anchor_pos is None:
+                    self._gl_anchor_pos = meas
+                    self._gl_anchor_ts = now
+                else:
+                    dh = math.hypot(
+                        meas[0] - self._gl_anchor_pos[0], meas[1] - self._gl_anchor_pos[1]
+                    )
+                    if dh <= max(1.5, 0.6 * dist_f):
+                        dt_a = (
+                            0.05
+                            if self._gl_anchor_ts is None
+                            else max(0.005, min(1.0, now - self._gl_anchor_ts))
+                        )
+                        alpha_a = 1.0 - math.exp(-dt_a / 0.8)
+                        self._gl_anchor_pos = tuple(
+                            a + alpha_a * (m - a) for a, m in zip(self._gl_anchor_pos, meas)
+                        )  # type: ignore[assignment]
+                        self._gl_anchor_ts = now
+        desired_pitch: float | None = None
+        desired_yaw: float | None = None
+        if self._gl_anchor_pos is not None and pose_now is not None:
+            rel_n = self._gl_anchor_pos[0] - pose_now[0]
+            rel_e = self._gl_anchor_pos[1] - pose_now[1]
+            rel_u = self._gl_anchor_pos[2] - pose_now[2]
+            horiz = math.hypot(rel_n, rel_e)
+            if horiz > 0.05 or abs(rel_u) > 0.05:
+                if heading_f is not None:
+                    desired_yaw = wrap_angle_deg(
+                        math.degrees(math.atan2(rel_e, rel_n)) - heading_f
+                    )
+                if horiz > 0.05:
+                    desired_pitch = math.degrees(math.atan2(rel_u, horiz))
+        if desired_pitch is None:
+            if self._gl_est_pitch is None:
+                return
+            desired_pitch = self._gl_est_pitch
+        if desired_yaw is None:
+            if self._gl_est_world_yaw is not None and heading_f is not None:
+                desired_yaw = wrap_angle_deg(self._gl_est_world_yaw - heading_f)
+            elif self._gl_est_rel_yaw is not None:
+                desired_yaw = self._gl_est_rel_yaw
+            else:
+                return
+        p_min, p_max, y_lim = self._gimbal_limits()
+        desired_pitch = max(p_min, min(p_max, self._gl_est_pitch))
+        desired_yaw = max(-y_lim, min(y_lim, desired_yaw))
+
+        if self._gl_gov_p is None or self._gl_gov_y is None:
+            self._gl_gov_p, self._gl_gov_y = cur
+            self._gl_gov_vp = 0.0
+            self._gl_gov_vy = 0.0
+            self._gl_last_ts = now
+        dt_s = 0.05 if self._gl_last_ts is None else max(0.001, min(0.25, now - self._gl_last_ts))
+        self._gl_last_ts = now
+        gimbal_settings = getattr(self.gimbal, "settings", None)
+        try:
+            servo_max_vel = float(getattr(gimbal_settings, "default_slew_rate_deg_s", 45.0))
+        except (TypeError, ValueError):
+            servo_max_vel = 45.0
+        servo_max_vel = max(15.0, min(45.0, servo_max_vel))
+        self._gl_gov_p, self._gl_gov_vp = _servo_axis_deg(
+            self._gl_gov_p, self._gl_gov_vp, desired_pitch, dt_s,
+            max_vel_deg_s=servo_max_vel, max_acc_deg_s2=90.0,
+        )
+        self._gl_gov_y, self._gl_gov_vy = _servo_axis_deg(
+            self._gl_gov_y, self._gl_gov_vy, desired_yaw, dt_s,
+            max_vel_deg_s=servo_max_vel, max_acc_deg_s2=90.0, wrap=True,
+        )
+        self._gl_gov_p = max(p_min, min(p_max, self._gl_gov_p))
+        self._gl_gov_y = max(-y_lim, min(y_lim, self._gl_gov_y))
+        self._point_gimbal_smooth(
+            self._gl_gov_p, self._gl_gov_y, speed_deg_s=servo_max_vel, min_delta_deg=0.1
+        )
+
+    def _gimbal_lock_loop(self) -> None:
+        """Background gimbal follower for manual flight; pauses while a flying skill owns aim."""
+        try:
+            while not self._gimbal_lock_stop.is_set():
+                if not self.gimbal_lock_enabled():
+                    break
+                with self._state_lock:
+                    skill_active = self._active_skill_name is not None
+                if skill_active:
+                    # The flying skill's servo owns the gimbal; forget our estimates so
+                    # resuming later re-seeds from the live gimbal instead of jumping.
+                    self._reset_gimbal_lock_servo()
+                    self._gimbal_lock_stop.wait(timeout=0.05)
+                    continue
+                target = self.vision.locked_target()
+                if target is None:
+                    # The target lock itself went away (Clear, emergency, mode switch):
+                    # there is nothing left for the gimbal to follow.
+                    self._disable_gimbal_lock()
+                    break
+                try:
+                    snap = self.vision.latest_snapshot()
+                except Exception:
+                    snap = None
+                if (
+                    snap is not None
+                    and getattr(target, "visible", False)
+                    and getattr(target, "tracker_state", "tracking") != "out_of_view"
+                ):
+                    self._gimbal_lock_step(target, snap)
+                self._gimbal_lock_stop.wait(timeout=0.05)
+        finally:
+            with self._state_lock:
+                if self._gimbal_lock_thread is threading.current_thread():
+                    self._gimbal_lock_thread = None
 
     def notify_reid_switch(self) -> None:
         """Kept for event-hook compatibility."""
@@ -474,6 +800,9 @@ class AutonomySkills:
                 self._lock_info = None
                 self._active_description = None
         if clear_lock:
+            # An emergency/mode-switch stop drops the target lock, so the gimbal follower
+            # goes with it. A plain stop (manual move) keeps both locks.
+            self._disable_gimbal_lock()
             self.vision.clear_lock()
             self.vision.set_hud_state("idle")
         else:
@@ -486,6 +815,7 @@ class AutonomySkills:
 
     def clear_target_lock(self) -> dict[str, Any]:
         """Explicitly drop the current DAM4SAM (SAM 2.1) target lock and return HUD to idle."""
+        self._disable_gimbal_lock()
         with self._state_lock:
             self._lock_info = None
             self._active_description = None
@@ -961,25 +1291,28 @@ class AutonomySkills:
         warning: str | None = None
         if not target.visible:
             warning = (
-                "SAM 2.1 did not confirm a mask at that point; pass a tighter bbox around the target "
-                "or re-read its center from a fresh capture_snapshot"
+                "SAM 2.1 did not confirm a mask at that point; re-read the target's body center from a "
+                "fresh capture_snapshot (zoom_frame first if you are not sure the sighting is the target)"
             )
         elif too_small:
             warning = (
                 f"the confirmed mask is only {box_w:.0f}x{box_h:.0f} px "
                 f"({target.area_frac:.3%} of the frame); it is too small for reliable tracking - "
-                "move closer with goto/move and lock again"
+                "fly closer with goto/move until the mask resolves, then lock again. Locking from far "
+                "away is fine once SAM confirms a mask; approach_target closes the distance"
             )
         elif target.area_frac > 0.35:
             warning = (
                 "the seed mask covers more than 35% of the frame; the point may be on the background, "
-                "a tree or a large structure - pass a tight bbox around the target instead"
+                "a tree or a large structure - verify the returned image shows ONLY the target, and if "
+                "the box also covers a neighbour, do not approach on this lock: fly closer and re-lock"
             )
         elif float(getattr(target, "seed_area_ratio", 0.0) or 0.0) >= 20.0:
             warning = (
                 f"SAM's mask grew {float(target.seed_area_ratio):.0f}x between the seed frame and the "
-                "current frame, so it may include background; verify the returned image and re-lock "
-                "with a tight bbox if the box is larger than the target"
+                "current frame, so it may include background or a neighbouring object; verify the "
+                "returned image shows ONLY the target, and if the mask merged with a neighbour, do "
+                "not approach on this lock - fly closer and re-lock"
             )
         elif getattr(target, "seed_source", "") == "prompt_fallback":
             warning = (
@@ -1055,24 +1388,25 @@ class AutonomySkills:
                         f"frame, and the appearance search was not confident (frame "
                         f"{lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
                         "The lock would be on a stale point, so nothing was locked and nothing will "
-                        "fly. Call `capture_snapshot()` again and lock on the target's current "
-                        "position, or pass a tight bbox."
+                        "fly. Call `capture_snapshot()` again and lock on the target's current position."
                     )
                 elif lock.get("seed_too_small"):
                     no_lock_msg = (
                         f"The confirmed mask for `{desc}` is only {lock.get('seed_box_px')} px "
                         f"(frame {lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
                         "It is too small for SAM 2.1 to track reliably, so nothing was locked and nothing "
-                        "will fly. Move closer with `goto`/`move` (use `measure_distance(point=[x, y])` for "
-                        "the target's world pose), then `capture_snapshot()` and lock again; or pass a tight "
-                        "bbox=[x1, y1, x2, y2]."
+                        "will fly. This is a mask-size limit, not a distance limit: zoom to confirm the "
+                        "sighting is the target, then fly closer with `goto`/`move` (use "
+                        "`measure_distance(point=[x, y])` for the target's world pose) until the mask "
+                        "resolves, then `capture_snapshot()` and lock again."
                     )
                 else:
                     no_lock_msg = (
                         f"SAM 2.1 could not confirm `{desc}` at point=[{lock.get('point_norm')}] "
                         f"(frame {lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
-                        "Nothing was locked and nothing will fly. Inspect the returned image, put the "
-                        "point on the target's body center, or pass a tight bbox=[x1, y1, x2, y2]."
+                        "Nothing was locked and nothing will fly. Inspect the returned image and put the "
+                        "point on the target's body center; if you are not sure the sighting is the "
+                        "target, `zoom_frame` first (or fly closer) before locking again."
                     )
                 return _result(
                     "no_lock",
@@ -1091,12 +1425,22 @@ class AutonomySkills:
                 lock,
             )
             dist_txt = f"{target.distance_m:.2f}m" if target.distance_m is not None else "unknown depth"
+            if lock.get("seed_warning"):
+                verify = (
+                    f"Verify the returned image first: the box must contain ONLY `{desc}`. If it also "
+                    "covers a neighbour or structure, do NOT approach on this lock - fly closer "
+                    "(`goto`/`move`) and lock again. If the box is only the target, call "
+                )
+            else:
+                verify = "If the returned box is only the target, call "
             msg = (
                 f"Locked `{desc}` (#{target.track_id}) at {dist_txt}, bearing {target.bearing_deg:+.1f} deg "
                 f"on frame {lock.get('seed_frame_id')} (coord_space={lock.get('coord_space_used')}). "
+                + verify
                 + (
-                    f"Now call `approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
-                    "max_distance_m=4.5)` to fly to it."
+                    f"`approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
+                    "max_distance_m=4.5)` to fly to it. The distance at range is approximate; the "
+                    "approach servo closes it as it flies."
                     if airborne
                     else "Vehicle is still disarmed on the ground; call `take_off()` and `wait_for_task()` "
                     "before calling `approach_target(track_id=...)`."
@@ -1334,6 +1678,8 @@ class AutonomySkills:
         use_guide = self._use_agent_coord_guide()
 
         last_vision_frame_id: int | None = None
+        prev_snap_ts: float | None = None
+        prev_dist_ts: float | None = None
         est_world_yaw: float | None = None
         est_nose_yaw: float | None = None
         est_pitch: float | None = None
@@ -1469,6 +1815,8 @@ class AutonomySkills:
                     parallax_anchor = None
                     stall_start_pose = None
                     last_vision_frame_id = None
+                    prev_snap_ts = None
+                    prev_dist_ts = None
                     self._hold_gimbal_current()
                     self.controller.brake()
                     self.vision.set_hud_state("out_of_view", "Waiting")
@@ -1683,8 +2031,20 @@ class AutonomySkills:
             on_new_frame = snap.frame_id != last_vision_frame_id
             if on_new_frame:
                 last_vision_frame_id = snap.frame_id
-                err_x_f = raw_err_x if err_x_f is None else (0.45 * raw_err_x + 0.55 * err_x_f)
-                err_y_f = raw_err_y if err_y_f is None else (0.45 * raw_err_y + 0.55 * err_y_f)
+                # Time-based estimator alphas: a fixed per-frame blend makes the bandwidth
+                # follow the SAM frame rate, so at high frame rates mask jitter passes
+                # straight into both the nose yaw PID and the gimbal governor (coupled
+                # hunting while heading + gimbal + translation all move at once).
+                dt_frame = (
+                    0.05
+                    if prev_snap_ts is None
+                    else min(0.5, max(0.005, float(snap.timestamp) - prev_snap_ts))
+                )
+                prev_snap_ts = float(snap.timestamp)
+                alpha_err = 1.0 - math.exp(-dt_frame / 0.20)
+                alpha_est = 1.0 - math.exp(-dt_frame / 0.35)
+                err_x_f = raw_err_x if err_x_f is None else (alpha_err * raw_err_x + (1.0 - alpha_err) * err_x_f)
+                err_y_f = raw_err_y if err_y_f is None else (alpha_err * raw_err_y + (1.0 - alpha_err) * err_y_f)
 
                 dx_deg, dy_deg = pixel_offset_to_angles_deg(
                     raw_err_x, raw_err_y, self._hfov_deg, w_px, h_px
@@ -1709,20 +2069,20 @@ class AutonomySkills:
                         est_world_yaw = wrap_angle_deg(float(cap_hdg) + base_cap_gy + dx_deg)
                     elif eff_dx != 0.0:
                         diff_wy = wrap_angle_deg(meas_wy - est_world_yaw)
-                        est_world_yaw = wrap_angle_deg(est_world_yaw + 0.25 * diff_wy)
+                        est_world_yaw = wrap_angle_deg(est_world_yaw + alpha_est * diff_wy)
                 else:
                     meas_ny = base_cap_gy + eff_dx
                     if est_nose_yaw is None:
                         est_nose_yaw = base_cap_gy + dx_deg
                     elif eff_dx != 0.0:
-                        est_nose_yaw = est_nose_yaw + 0.25 * (meas_ny - est_nose_yaw)
+                        est_nose_yaw = est_nose_yaw + alpha_est * (meas_ny - est_nose_yaw)
 
                 if cap_gp is not None:
                     meas_p = float(cap_gp) - eff_dy
                     if est_pitch is None:
                         est_pitch = float(cap_gp) - dy_deg
                     elif eff_dy != 0.0:
-                        est_pitch = est_pitch + 0.25 * (meas_p - est_pitch)
+                        est_pitch = est_pitch + alpha_est * (meas_p - est_pitch)
             else:
                 if err_x_f is None:
                     err_x_f = raw_err_x
@@ -1731,7 +2091,9 @@ class AutonomySkills:
 
             hdg_for_gimbal = cur_hdg_f if cur_hdg_f is not None else cur_hdg
             if est_world_yaw is not None and hdg_for_gimbal is not None:
-                total_bearing_deg = wrap_angle_deg(est_world_yaw - float(cur_hdg if cur_hdg is not None else hdg_for_gimbal))
+                # Both servos share the filtered heading: feeding raw heading to the nose PID
+                # while the gimbal used the filtered one coupled their hunting.
+                total_bearing_deg = wrap_angle_deg(est_world_yaw - float(hdg_for_gimbal))
                 gimbal_bearing_deg = wrap_angle_deg(est_world_yaw - float(hdg_for_gimbal))
             elif est_nose_yaw is not None:
                 total_bearing_deg = float(est_nose_yaw)
@@ -1869,7 +2231,20 @@ class AutonomySkills:
             else:
                 raw_dist = mono_dist if mono_dist is not None else snap.advisory_obstacle_m
             if raw_dist is not None:
-                dist_f = float(raw_dist) if dist_f is None else (0.45 * float(raw_dist) + 0.55 * dist_f)
+                # Time-based distance filter (tau 0.30 s): blending a fixed 0.45 every loop
+                # tick made the bandwidth tick-rate dependent (~0.04 s at 20 Hz), feeding
+                # depth/rangefinder jitter straight into surge commands and arrival checks.
+                if dist_f is None:
+                    dist_f = float(raw_dist)
+                else:
+                    dt_d = (
+                        0.05
+                        if prev_dist_ts is None
+                        else max(0.005, min(0.25, now - prev_dist_ts))
+                    )
+                    alpha_d = 1.0 - math.exp(-dt_d / 0.30)
+                    dist_f = alpha_d * float(raw_dist) + (1.0 - alpha_d) * dist_f
+                prev_dist_ts = now
             dist_m = dist_f
             ray_pitch_deg = (
                 float(est_pitch)
@@ -2210,23 +2585,23 @@ class AutonomySkills:
                         f"frame, and the appearance search was not confident (frame "
                         f"{lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
                         "The lock would be on a stale point, so nothing is flying. Call "
-                        "`capture_snapshot()` again and lock on the target's current position, or "
-                        "pass a tight bbox."
+                        "`capture_snapshot()` again and lock on the target's current position."
                     )
                 elif lock.get("seed_too_small"):
                     no_lock_msg = (
                         f"The confirmed mask for `{desc}` is only {lock.get('seed_box_px')} px "
                         f"(frame {lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
-                        "It is too small for SAM 2.1 to track reliably, so nothing is flying. Move closer "
-                        "with `goto`/`move` (use `measure_distance(point=[x, y])` for the world pose), then "
-                        "`capture_snapshot()` and lock again; or pass a tight bbox=[x1, y1, x2, y2]."
+                        "It is too small for SAM 2.1 to track reliably, so nothing is flying. Zoom to "
+                        "confirm the sighting is the target, then fly closer with `goto`/`move` (use "
+                        "`measure_distance(point=[x, y])` for the world pose) until the mask resolves, "
+                        "then `capture_snapshot()` and lock again."
                     )
                 else:
                     no_lock_msg = (
                         f"SAM 2.1 could not confirm `{desc}` at point=[{lock.get('point_norm')}] "
                         f"(frame {lock.get('seed_frame_id')}, coord_space={lock.get('coord_space_used')}). "
                         "Nothing is flying. Inspect the returned image and pass the target's body-center "
-                        "point again, or a tight bbox=[x1, y1, x2, y2]."
+                        "point again; if you are not sure it is the target, `zoom_frame` first."
                     )
                 return 0, _result(
                     "no_lock",
@@ -3048,9 +3423,11 @@ class AutonomySkills:
             "world_pose": world_pose,
             "coord_guide": ZOOM_COORD_GUIDE_TEXT,
             "next": (
-                "If this is the target, call lock_target(point=lock_point, "
-                f"frame_id={resolved_frame_id}, coord_space='norm'). If it is still too small, "
-                "call zoom_frame again with a larger zoom or fly closer with goto/move."
+                "ONLY if this zoom makes the target's identity certain, call lock_target("
+                f"point=lock_point, frame_id={resolved_frame_id}, coord_space='norm') - locking "
+                "from far away is fine and approach_target closes the distance. If it is still "
+                "ambiguous or merged with a neighbouring object, do not lock it: fly closer with "
+                "goto/move toward its world_pose/bearing and zoom again, or zoom_frame once more."
             ),
         }
         if capture is None and world_pose is not None:

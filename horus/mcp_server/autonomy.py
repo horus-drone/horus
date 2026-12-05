@@ -103,9 +103,13 @@ async def lock_target(
     """Lock a target at `point` or `bbox` without flying. Step 1 of a find.
 
     Pass the snapshot's `frame_id` and `coord_space="norm"`. Returns `success` with
-    `lock.track_id` when the target is confirmed, or `no_lock` when it cannot be
-    segmented (nothing flies). Use a tight `bbox` for a small target; fly closer and lock
-    again instead of trusting a few-pixel mask. Then call
+    `lock.track_id` when SAM 2.1 confirms a mask, or `no_lock` when it cannot segment
+    (nothing flies). Locking from far away is fine - DAM4SAM tracks the mask and
+    `approach_target` closes the (at range, approximate) distance - but ONLY when you are
+    sure the sighting is the target: `zoom_frame` to confirm identity when it is small or
+    ambiguous, and check the returned box contains only the target (a box that also covers
+    a neighbour means identity is not confirmed - fly closer and lock again instead of
+    approaching). A tight `bbox` is optional, never a substitute for certainty. Then call
     `approach_target(track_id=<lock.track_id>)`.
     """
     mgr = _require_autonomy(ctx)
@@ -478,8 +482,12 @@ def capture_snapshot(
         )
 
     workflow = (
-        "FIND FLOW: read [x, y] at the target's body center, call "
-        f"lock_target(point=[x, y], frame_id={snap.frame_id}, coord_space='norm'), then "
+        "FIND FLOW: read [x, y] at the target's body center. DAM4SAM can lock from far away "
+        "and distance_m there is approximate - approach_target closes it - so lock and fly "
+        "only when you are SURE the sighting is the target (zoom_frame to confirm identity "
+        "when small/ambiguous; if unsure, fly closer first). Then call "
+        f"lock_target(point=[x, y], frame_id={snap.frame_id}, coord_space='norm'), check the "
+        "returned box contains only the target, and call "
         "approach_target(track_id=<lock.track_id>, stop_distance_m=3.0, max_distance_m=4.5). "
         "A find is only complete after approach_target returns status='success'."
     )
@@ -497,9 +505,11 @@ def capture_snapshot(
             )
         elif isinstance(dist, (int, float)) and not isinstance(dist, bool):
             next_hint = (
-                f"LOCK ACTIVE #{target.track_id} at {float(dist):.2f}m. Call "
+                f"LOCK ACTIVE #{target.track_id} at {float(dist):.2f}m. If the box contains only "
+                "the target, call "
                 f"approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
-                "max_distance_m=4.5) and require status='success'."
+                "max_distance_m=4.5) and require status='success'. If the box also covers a "
+                "neighbouring object, fly closer and re-lock instead of approaching on it."
             )
         else:
             next_hint = (

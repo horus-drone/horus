@@ -9,7 +9,7 @@ Safety in HORUS never depends on LLM prompt compliance. Every critical boundary 
 
 **ArduCopter**'s simple proximity avoidance (`AVOID_ENABLE`) applies to `GUIDED` **velocity** targets, not position or attitude targets. All HORUS horizontal and vertical translations (`take_off`, `goto`, `move`) therefore run a closed-loop local pose-feedback controller inside **Flight moves** that sends velocity-only `SET_POSITION_TARGET_LOCAL_NED` messages at 10–20 Hz.
 
-The **Autopilot link** applies a snappier `GUIDED` tuning on connect (`WPNAV_JERK=7`, `WPNAV_ACCEL=500`, `WPNAV_ACCEL_Z=300`, `WP_YAW_BEHAVIOR=0`, `ATC_SLEW_YAW=10000`, `GUID_TIMEOUT=0.8`) and requests `ATTITUDE` and `LOCAL_POSITION_NED` at `40 Hz`. Autonomous body setpoints use the pure velocity + yaw-rate mask `1479` (`0x05C7`); every stop, hover, obstacle brake and out-of-view hold sends an explicit `(0, 0, 0, 0)` brake packet.
+The **Autopilot link** applies a snappier `GUIDED` tuning on connect (`WP_JERK=7`, `PSC_NE_JERK=20`, `PSC_D_JERK=20`, `WP_ACC=3.5`, `WP_ACC_Z=3.0`, `WP_YAW_BEHAVIOR=0`, `GUID_TIMEOUT=0.8`) and requests `ATTITUDE` and `LOCAL_POSITION_NED` at `40 Hz`. Autonomous body setpoints use the pure velocity + yaw-rate mask `1479` (`0x05C7`); every stop, hover, obstacle brake and out-of-view hold sends an explicit `(0, 0, 0, 0)` brake packet.
 
 HORUS intentionally **omits** the rest of ArduPilot's Guided and safety-bypass commands:
 - No raw attitude, rate, or position targets (which bypass simple proximity avoidance).

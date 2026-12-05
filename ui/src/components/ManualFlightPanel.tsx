@@ -6,6 +6,7 @@ import type { GrounderStatus, AutonomyStatus, SettingsTab } from "../types";
 import { Button } from "./common/Button";
 import { Input, StatusBadge } from "./common/Surface";
 import { useToast } from "./common/Toast";
+import { VisualSpotterConfig } from "./VisualSpotterConfig";
 
 const bodyMoves: Record<ScreenDirection, Record<string, number>> = {
   forward: { forward_m: 1.5 },
@@ -25,13 +26,14 @@ interface Props {
   onManualMove: (action: string, params: Record<string, unknown>) => Promise<boolean> | void;
   onHold: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
+  onUpdated?: () => void;
 }
 
 const SPOTTER_PROMPT_STORAGE_KEY = "horus.manual.spotter_prompt";
 
 export function ManualFlightPanel({
   token, running, autonomyStatus, spectatorActive, spectatorHeadingReady, getSpectatorHeading, droneHeading,
-  onManualMove, onHold, onOpenSettings,
+  onManualMove, onHold, onOpenSettings, onUpdated,
 }: Props) {
   const [vocab, setVocab] = useState<string>(() => {
     try {
@@ -47,6 +49,7 @@ export function ManualFlightPanel({
   const [grounder, setGrounder] = useState<GrounderStatus | null>(null);
   const [grounderBusy, setGrounderBusy] = useState<"start" | "stop" | null>(null);
   const [alignWithCamera, setAlignWithCamera] = useState(true);
+  const [gimbalLockBusy, setGimbalLockBusy] = useState(false);
   const toast = useToast();
   const isAutonomy = autonomyStatus?.control_system === "autonomy";
   const cameraAligned = spectatorActive && alignWithCamera;
@@ -87,6 +90,31 @@ export function ManualFlightPanel({
     const mod = autonomyStatus?.grounding?.model || "moondream3.1-9B-A2B";
     return `Moondream Cloud | ${mod}`;
   })();
+
+  const gimbalLock = Boolean(autonomyStatus?.gimbal_lock);
+  const lockedTarget = autonomyStatus?.locked_target ?? null;
+
+  const toggleGimbalLock = async (enabled: boolean) => {
+    if (gimbalLockBusy) return;
+    setGimbalLockBusy(true);
+    try {
+      const res = await horusApi.manualMove(token, "set_gimbal_lock", { enabled });
+      const payload = (res.result || {}) as Record<string, unknown>;
+      const message = String(payload.message || "");
+      if (payload.status === "success") {
+        toast.success("Gimbal lock on", message || "Camera will stay on the locked target during manual moves.");
+      } else if (payload.status === "cleared") {
+        toast.info("Gimbal lock released", message || "Target lock kept.");
+      } else {
+        toast.warning("Gimbal lock unchanged", message || `Status: ${String(payload.status || "error")}`);
+      }
+      onUpdated?.();
+    } catch (e: unknown) {
+      toast.error("Gimbal lock failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setGimbalLockBusy(false);
+    }
+  };
 
   const moveHorizontally = (direction: ScreenDirection) => {
     if (!cameraAligned) {
@@ -233,6 +261,26 @@ export function ManualFlightPanel({
           />
           Camera-aligned
         </label>
+        {isAutonomy && (
+          <div className="flex flex-col items-center gap-0.5">
+            <label className="flex items-center gap-1.5 text-[12.5px] text-secondary">
+              <input
+                type="checkbox"
+                checked={gimbalLock}
+                disabled={gimbalLockBusy || (!gimbalLock && !lockedTarget)}
+                onChange={(event) => void toggleGimbalLock(event.target.checked)}
+              />
+              Gimbal lock
+            </label>
+            <span className="text-center text-[11.5px] text-muted">
+              {gimbalLock
+                ? "Camera stays on the locked target while you fly by hand. Untick to release manually."
+                : lockedTarget
+                  ? "Keep the camera on the locked target during manual moves."
+                  : "Lock a target first (Lock section below), then enable here."}
+            </span>
+          </div>
+        )}
         <div className="grid grid-cols-3 gap-2">
           <div />
           <Button
@@ -376,14 +424,6 @@ export function ManualFlightPanel({
                     : "Idle"}
                 </StatusBadge>
               </div>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="!h-7 !px-2 !text-[12px]"
-                onClick={() => onOpenSettings("engine")}
-              >
-                Configure →
-              </Button>
             </>
           ) : (
             <>
@@ -428,6 +468,14 @@ export function ManualFlightPanel({
             </>
           )}
         </div>
+
+        {isAutonomy && (
+          <VisualSpotterConfig
+            token={token}
+            initialStatus={autonomyStatus ?? null}
+            onUpdated={() => onUpdated?.()}
+          />
+        )}
       </div>
     </div>
   );

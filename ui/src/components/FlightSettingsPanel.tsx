@@ -1,7 +1,7 @@
 import { RotateCcw, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { horusApi } from "../api";
-import type { StudioSettingsData, StudioStatus } from "../types";
+import type { EnvironmentMode, StudioSettingsData, StudioStatus } from "../types";
 import { Button } from "./common/Button";
 import { StatusDot } from "./common/StatusDot";
 import { Switch } from "./common/Surface";
@@ -124,6 +124,10 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
   const [perceptionMode, setPerceptionMode] = useState<"active" | "paused">("active");
   const [applyingMode, setApplyingMode] = useState(false);
 
+  const [switchingEnv, setSwitchingEnv] = useState(false);
+  const envMode: EnvironmentMode = studioStatus?.autonomy?.environment_mode || "indoor";
+  const envVisible = studioStatus?.autonomy?.control_system === "autonomy";
+
   useEffect(() => {
     setDelayMs(studioStatus?.link_shaper.delay_ms ?? 0);
     setLinkCut(studioStatus?.link_shaper.link_cut ?? false);
@@ -219,6 +223,20 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
     }
   };
 
+  const applyEnvironmentMode = async (mode: EnvironmentMode) => {
+    if (mode === envMode || switchingEnv) return;
+    setSwitchingEnv(true);
+    try {
+      await horusApi.setAutonomyMode(token, { environment_mode: mode });
+      onUpdated();
+      toast.success(`Environment set to ${mode === "indoor" ? "Indoor" : "Outdoor"}`);
+    } catch (e: unknown) {
+      toast.error("Environment switch failed", e instanceof Error ? e.message : String(e));
+    } finally {
+      setSwitchingEnv(false);
+    }
+  };
+
   const applyPerceptionMode = async (mode: "active" | "paused") => {
     if (!running || applyingMode) return;
     setApplyingMode(true);
@@ -274,6 +292,50 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
       </div>
 
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-4">
+        {/* Autonomous Vision environment profile (moved here from the camera bar) */}
+        {envVisible && (
+          <section className="flex flex-col gap-2">
+            <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
+              Environment Profile · Autonomous Vision
+            </span>
+            <span className="-mt-1 px-0.5 text-[11.5px] text-muted">
+              Depth range, speed limit and obstacle brake for Autonomous Vision Mode.
+            </span>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={switchingEnv}
+                onClick={() => void applyEnvironmentMode("indoor")}
+                className={`rounded-[10px] border p-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                  envMode === "indoor"
+                    ? "border-accent bg-canvas ring-1 ring-accent"
+                    : "border-border bg-canvas hover:border-border-strong"
+                }`}
+              >
+                <div className="text-[13px] font-semibold text-primary">Indoor</div>
+                <div className="mt-0.5 text-[11.5px] text-secondary">
+                  Small rooms &amp; tight spaces, 0.6 m/s limit, 1.2 m obstacle brake
+                </div>
+              </button>
+              <button
+                type="button"
+                disabled={switchingEnv}
+                onClick={() => void applyEnvironmentMode("outdoor")}
+                className={`rounded-[10px] border p-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                  envMode === "outdoor"
+                    ? "border-accent bg-canvas ring-1 ring-accent"
+                    : "border-border bg-canvas hover:border-border-strong"
+                }`}
+              >
+                <div className="text-[13px] font-semibold text-primary">Outdoor</div>
+                <div className="mt-0.5 text-[11.5px] text-secondary">
+                  Parks and fields, 1.5 m/s limit, 2.0 m obstacle brake
+                </div>
+              </button>
+            </div>
+          </section>
+        )}
+
         {/* Live AI Link Fault Lab */}
         <section className="flex flex-col gap-2">
           <div className="flex items-center justify-between px-0.5">

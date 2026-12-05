@@ -140,6 +140,7 @@ export interface AutonomyStatus {
   perception_latency_ms?: number;
   depth_residency_mode?: string;
   active_skill?: string | null;
+  gimbal_lock?: boolean;
   hud_phase?: string;
   hud_note?: string;
   tracker_score?: number | null;

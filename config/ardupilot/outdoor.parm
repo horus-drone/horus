@@ -17,7 +17,7 @@ SIM_WIND_TURB 2
 # AC_PosControl::input_vel_accel_NE_m(..., limit_output=false), so WP_SPD caps only
 # position/waypoint targets. The 8 m/s procedural cruise therefore needs no speed parameter: it
 # sits well inside the default ATC_ANGLE_MAX 30 deg (~5.7 m/s^2 of horizontal authority), and the
-# GUIDED tuning in common.parm (WPNAV_ACCEL 500) reaches it in ~1.6 s. The executor re-sends the
-# velocity at 15 Hz, far inside GUID_TIMEOUT 0.8 s.
+# GUIDED tuning in common.parm (WP_ACC 3.5, PSC_NE_JERK 20) reaches it in ~2.3 s. The executor
+# re-sends the velocity at 15 Hz, far inside GUID_TIMEOUT 0.8 s.
 
 # Keep the ArduCopter SITL GPS model enabled with its default non-glitched settings.

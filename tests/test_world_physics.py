@@ -8,6 +8,7 @@ import struct
 import threading
 
 import numpy as np
+import pytest
 
 from horus.world.physics import (
     MAGIC_16,
@@ -65,6 +66,25 @@ def test_gimbal_advances_continuously_on_camera_pose(tmp_path: Path) -> None:
     world._apply_camera_poses()
     _p2, yaw_after_apply = world.gimbal_angles()
     assert yaw_after_step < yaw_after_apply <= 30.0
+
+
+def test_gimbal_servo_ramps_velocity_and_brakes_without_overshoot(tmp_path: Path) -> None:
+    """A real gimbal servo accelerates from rest and brakes into its target; it never jumps
+    its velocity or steps instantly to a new focus-frame setpoint."""
+    world = MuJoCoQuadWorld(build_scene_bundle("indoor_sar", tmp_path / "assets"))
+    world.set_gimbal(-15.0, 0.0)
+    world.set_gimbal_target(-15.0, 30.0)
+    yaws: list[float] = []
+    for _ in range(200):
+        world.advance_gimbal(0.05)
+        yaws.append(world.gimbal_angles()[1])
+        if yaws[-1] >= 29.99:
+            break
+    # First 0.05 s step: velocity ramps from rest (240 deg/s^2), well under the 45 deg/s slew cap.
+    assert 0.0 < yaws[0] < 45.0 * 0.05
+    # Monotonic approach, settling exactly on the target with no overshoot past it.
+    assert all(b >= a for a, b in zip(yaws, yaws[1:]))
+    assert yaws[-1] == pytest.approx(30.0, abs=0.05)
 
 
 def test_servo_frame_decode_and_sitl_state_encode(tmp_path: Path) -> None:

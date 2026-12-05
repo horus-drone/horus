@@ -694,7 +694,9 @@ def test_turn_to_a_heading_goes_the_shorter_way_at_an_unclamped_rate_and_limits_
     executor.close()
 
 
-def test_move_resolves_its_body_frame_target_when_it_starts_and_flies_it_unclamped():
+def test_move_resolves_its_body_frame_target_when_it_starts_and_flies_it_unclamped(monkeypatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
     executor = HorusExecutor(flight, _settings(), autostart=False)
     task_id = executor.submit_skill("move", {"forward_m": 2.0, "right_m": 1.0, "up_m": 0.5})["task_id"]
@@ -709,6 +711,8 @@ def test_move_resolves_its_body_frame_target_when_it_starts_and_flies_it_unclamp
     assert status["executed_target"] == {"from_heading_deg": 90.0, "pose": target}
     assert status["clamp_reason"] is None
     # Toward the target at speed_m_s, climbing at vertical_speed_m_s, holding the 90 deg heading.
+    # The commanded velocity is accel-shaped, so tick until the ramp reaches the desired vector.
+    _advance_ticks(flight, executor, clock, 20)
     assert flight.commands[-1] == (
         "velocity", pytest.approx(-1.0 / math.sqrt(5.0)), pytest.approx(2.0 / math.sqrt(5.0)),
         pytest.approx(-0.5), pytest.approx(90.0),
@@ -1051,6 +1055,16 @@ def _last_velocity(flight):
     return velocities[-1][1:]
 
 
+def _advance_ticks(flight, executor, clock, n):
+    """Tick with a patched monotonic clock advancing one control period (1/15 s) per tick,
+    keeping the fake telemetry fresh - the shape ramp needs real elapsed time to reach cruise."""
+    for _ in range(n):
+        clock[0] += 1.0 / 15.0
+        flight._telemetry.pose_updated_monotonic = clock[0]
+        flight._telemetry.heading_updated_monotonic = clock[0]
+        executor.tick()
+
+
 def _cruise_settings(**overrides):
     values = {"cruise_speed_m_s": 2.0, "cruise_min_altitude_m": 3.0}
     values.update(overrides)
@@ -1063,28 +1077,45 @@ def _cruise_settings(**overrides):
     pytest.param(3.5, 3.5, _settings(), id="cruise-disabled"),
 ])
 def test_goto_keeps_speed_m_s_unless_start_and_target_are_above_the_cruise_gate(
-    start_up, target_up, settings
+    monkeypatch, start_up, target_up, settings
 ):
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     flight = FakeFlight(Pose(0.0, 0.0, start_up))
     executor = HorusExecutor(flight, settings, autostart=False)
     executor.submit_skill("goto", {"pose": {"north_m": 5.0, "east_m": 0.0, "up_m": target_up}}, ttl_s=5.0)
-    executor.tick()
-    executor.tick()
+    _advance_ticks(flight, executor, clock, 20)
     assert _last_velocity(flight)[:2] == (1.0, 0.0)
     executor.close()
 
 
-def test_goto_cruises_above_the_gate_and_drops_back_to_speed_m_s_when_descending_below_it():
+def test_goto_cruises_above_the_gate_and_drops_back_to_speed_m_s_when_descending_below_it(monkeypatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     flight = FakeFlight(Pose(0.0, 0.0, 3.5))
     executor = HorusExecutor(flight, _cruise_settings(), autostart=False)
     executor.submit_skill("goto", {"pose": {"north_m": 5.0, "east_m": 0.0, "up_m": 3.5}}, ttl_s=5.0)
-    executor.tick()
-    executor.tick()
+    _advance_ticks(flight, executor, clock, 20)
     assert _last_velocity(flight)[:2] == (2.0, 0.0)
     flight._telemetry.pose = Pose(1.0, 0.0, 2.5)
-    executor.tick()
+    _advance_ticks(flight, executor, clock, 10)
     # Under the obstacle band the proven max speed applies again.
     assert _last_velocity(flight)[0] == pytest.approx(1.0)
+    executor.close()
+
+
+def test_goto_velocity_is_accel_shaped_not_stepped(monkeypatch):
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(), autostart=False)
+    executor.submit_skill("goto", {"pose": {"north_m": 5.0, "east_m": 0.0, "up_m": 2.0}}, ttl_s=30.0)
+    executor.tick()
+    first = _last_velocity(flight)
+    # First shaped tick ramps by accel * one control period (1.5 m/s^2 / 15 Hz), not a step to cruise.
+    assert 0.0 < first[0] <= 0.11
+    _advance_ticks(flight, executor, clock, 20)
+    assert _last_velocity(flight)[:2] == (1.0, 0.0)
     executor.close()
 
 

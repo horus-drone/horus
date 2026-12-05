@@ -360,3 +360,39 @@ def test_manual_move_operator_release_never_triggers_take_off(tmp_path: Path) ->
     out = asyncio.run(sup.manual_move("operator_release", {}))
     assert out == {"action": "operator_release", "result": {"released": "land"}}
     assert calls == [("operator_release", {})]
+
+
+def test_manual_move_set_gimbal_lock_posts_board_settings_action(tmp_path: Path) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from horus.studio.supervisor import StudioSupervisor
+
+    posts: list[dict] = []
+
+    class _FakeResponse:
+        status_code = 200
+
+        def json(self) -> dict:
+            return {"status": "success", "gimbal_lock": True}
+
+    class _FakeHttp:
+        async def post(self, url, headers=None, json=None):  # noqa: A002 - mirrors httpx
+            posts.append({"url": url, "headers": headers, "json": json})
+            return _FakeResponse()
+
+    store = StudioSettingsStore(tmp_path)
+    sup = StudioSupervisor(settings_store=store, runs_root=tmp_path / "runs")
+    sup._state.lifecycle = "running"
+    sup._state.mcp_url = "http://127.0.0.1:8000/mcp"
+    sup._active_mcp_token = "mcp-tok"
+    sup._http_client = _FakeHttp()  # type: ignore[assignment]
+
+    out = asyncio.run(sup.manual_move("set_gimbal_lock", {"enabled": True}))
+    assert out == {
+        "action": "set_gimbal_lock",
+        "result": {"status": "success", "gimbal_lock": True},
+    }
+    assert len(posts) == 1
+    assert posts[0]["url"].endswith("/horus/settings")
+    assert posts[0]["headers"] == {"Authorization": "Bearer mcp-tok"}
+    assert posts[0]["json"] == {"_action": "set_gimbal_lock", "enabled": True}

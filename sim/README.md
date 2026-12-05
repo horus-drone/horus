@@ -113,8 +113,8 @@ fly the procedural profile: HORUS connects with
 container), and `start_sim.sh` loads `config/ardupilot/common.parm` and
 `outdoor.parm` for the `horus_<kind>_p<seed>` stem
 (`sim/scripts/world_profiles.py`). `common.parm` also carries the GUIDED response tuning
-(`WPNAV_JERK=7`, `WPNAV_ACCEL=500`, `WPNAV_ACCEL_Z=300`, `WP_YAW_BEHAVIOR=0`,
-`ATC_SLEW_YAW=10000`, `GUID_TIMEOUT=0.8`), which the Autopilot link re-applies with `PARAM_SET`
+(`WP_JERK=7`, `PSC_NE_JERK=20`, `PSC_D_JERK=20`, `WP_ACC=3.5`, `WP_ACC_Z=3.0`,
+`WP_YAW_BEHAVIOR=0`, `GUID_TIMEOUT=0.8`), which the Autopilot link re-applies with `PARAM_SET`
 on connect. Canonical `horus_forest.sdf`/`horus_urban.sdf`
 keep `config/horus_{forest,urban}.yaml` with the same `common.parm` and
 `outdoor.parm`.

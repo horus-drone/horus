@@ -102,6 +102,14 @@ class SkillTask:
     # stops closing on its target is obstructed; report ``blocked`` instead of waiting for TTL.
     _progress_best_m: float | None = None
     _progress_at: float | None = None
+    # Goto/move velocity shaping: the last velocity actually commanded and when, so each tick
+    # ramps toward the desired velocity instead of stepping it. A step velocity commands an
+    # instant tilt change; the return tilt at the target then swings the vehicle back through
+    # the target (the slow porpoising seen on short manual moves and goto arrivals).
+    _shaped_vn: float = 0.0
+    _shaped_ve: float = 0.0
+    _shaped_vu: float = 0.0
+    _shaped_at: float | None = None
 
     def terminate(self, status: str, error: str | None) -> None:
         """Enter a terminal status and freeze the caller-visible result."""
@@ -127,6 +135,17 @@ class HorusExecutor:
     ARM_RETRY_INTERVAL_S = 0.4
     TAKEOFF_RETRY_INTERVAL_S = 1.5
     HEADING_TOLERANCE_DEG = 5.0
+    # Velocity shaping for goto/move/take_off legs (mirrors the autonomy controller): commanded
+    # velocity ramps at these accelerations instead of stepping, so tilt changes are gradual
+    # and accel/brake reversals do not swing the vehicle through its target.
+    SHAPED_ACCEL_XY_M_S2 = 1.5
+    SHAPED_DECEL_XY_M_S2 = 2.5
+    SHAPED_ACCEL_Z_M_S2 = 1.0
+    SHAPED_DECEL_Z_M_S2 = 1.5
+    # Turn setpoint braking: the yaw setpoint eases out over the last degrees (like the goto
+    # braking curve) instead of sweeping to the final heading at full rate and stopping dead
+    # while the nose is still lagging behind it, which overshoots and swings back.
+    TURN_BRAKE_ACCEL_DEG_S2 = 120.0
     # A goto/move that has not closed on its target by this much for this long is obstructed.
     BLOCKED_STALL_S = 6.0
     BLOCKED_PROGRESS_M = 0.2
@@ -832,11 +851,7 @@ class HorusExecutor:
                 return True
             task._phase = "control"
         if task.skill in ("take_off", "goto", "move"):
-            arrived = self._goto_step(
-                task._target_pose,
-                task._yaw_hold_deg,
-                task if task.skill in ("goto", "move") else None,
-            )
+            arrived = self._goto_step(task._target_pose, task._yaw_hold_deg, task)
             heading = task.executed_target.get("heading_deg")
             if arrived and heading is not None:
                 current = float(self._telemetry().heading_deg or 0.0)
@@ -906,6 +921,11 @@ class HorusExecutor:
         task._turn_clock = now
         sweep = task._turn_sweep_deg
         rate = float(task.executed_target["rate_deg_s"])
+        # Ease the setpoint out over the final degrees (braking curve like _goto_step's
+        # velocity law): sweeping at full rate to the final heading and stopping dead leaves
+        # the nose lagging behind the setpoint, so it overshoots and swings back.
+        remaining = max(0.0, abs(sweep) - task._turn_progress_deg)
+        rate = min(rate, max(3.0, math.sqrt(2.0 * self.TURN_BRAKE_ACCEL_DEG_S2 * remaining)))
         task._turn_progress_deg = min(abs(sweep), task._turn_progress_deg + rate * max(0.0, min(elapsed, 0.5)))
         if task._turn_progress_deg >= abs(sweep):
             final = task._turn_from_deg + sweep
@@ -1021,12 +1041,17 @@ class HorusExecutor:
         north, east, up = target.north_m - current.north_m, target.east_m - current.east_m, target.up_m - current.up_m
         horizontal = math.hypot(north, east)
         vertical = abs(up)
-        if task is not None and (
+        if task is not None and task.skill in ("goto", "move") and (
             horizontal > self.settings.arrival_tolerance_m
             or vertical > self.settings.arrival_tolerance_m
         ):
             self._check_move_progress(task, math.hypot(horizontal, vertical))
         if horizontal <= self.settings.arrival_tolerance_m and vertical <= self.settings.arrival_tolerance_m:
+            if task is not None:
+                task._shaped_vn = 0.0
+                task._shaped_ve = 0.0
+                task._shaped_vu = 0.0
+                task._shaped_at = None
             self._command_zero_velocity(yaw_hold_deg)
             vel = getattr(telemetry, "velocity", None)
             if vel is None:
@@ -1050,10 +1075,45 @@ class HorusExecutor:
             vu = math.copysign(vu_mag, up)
         else:
             vu = 0.0
+        if task is not None:
+            vn, ve, vu = self._shape_velocity(task, vn, ve, vu)
         # SET_POSITION_TARGET_LOCAL_NED is the only translation command. A held yaw keeps the
         # nose (and the body-frame meaning of forward/right) fixed for a relative move.
         self._command(self.flight.set_velocity_ned, vn, ve, -vu, yaw_deg=yaw_hold_deg)
         return False
+
+    @staticmethod
+    def _ramp_velocity_axis(current: float, target: float, accel: float, decel: float, dt_s: float) -> float:
+        """Move ``current`` toward ``target`` by at most accel/decel * dt (accel vs braking)."""
+        delta = float(target) - float(current)
+        if abs(delta) <= 1e-9 or dt_s <= 0.0:
+            return float(current)
+        reducing = abs(target) < abs(current) or current * target < 0.0
+        limit = (decel if reducing else accel) * dt_s
+        if abs(delta) <= limit:
+            return float(target)
+        return float(current) + math.copysign(limit, delta)
+
+    def _shape_velocity(
+        self, task: SkillTask, vn: float, ve: float, vu: float
+    ) -> tuple[float, float, float]:
+        """Ramp the commanded velocity toward the desired one (see the SHAPED_* constants)."""
+        now = time.monotonic()
+        if task._shaped_at is None:
+            dt_s = 1.0 / max(0.1, float(self.settings.control_hz))
+        else:
+            dt_s = min(0.25, max(0.0, now - task._shaped_at))
+        task._shaped_at = now
+        task._shaped_vn = self._ramp_velocity_axis(
+            task._shaped_vn, vn, self.SHAPED_ACCEL_XY_M_S2, self.SHAPED_DECEL_XY_M_S2, dt_s
+        )
+        task._shaped_ve = self._ramp_velocity_axis(
+            task._shaped_ve, ve, self.SHAPED_ACCEL_XY_M_S2, self.SHAPED_DECEL_XY_M_S2, dt_s
+        )
+        task._shaped_vu = self._ramp_velocity_axis(
+            task._shaped_vu, vu, self.SHAPED_ACCEL_Z_M_S2, self.SHAPED_DECEL_Z_M_S2, dt_s
+        )
+        return task._shaped_vn, task._shaped_ve, task._shaped_vu
 
     def _check_move_progress(self, task: SkillTask, remaining_m: float) -> None:
         """Finish a goto/move as ``blocked`` once it stops closing on its target.

@@ -407,6 +407,23 @@ class ControlModeManager:
             res = {"status": "stopped", "message": "Idle."}
         return res
 
+    def set_gimbal_lock(self, enabled: bool) -> dict[str, Any]:
+        """Keep the gimbal on the locked target during manual flight, until released here."""
+        skills = self.skills
+        if skills is not None and hasattr(skills, "set_gimbal_lock"):
+            return skills.set_gimbal_lock(bool(enabled))
+        if enabled:
+            return {
+                "status": "no_lock",
+                "message": "No visible target lock for the gimbal to follow.",
+                "gimbal_lock": False,
+            }
+        return {
+            "status": "cleared",
+            "message": "Gimbal lock released.",
+            "gimbal_lock": False,
+        }
+
     def clear_target_lock(self) -> dict[str, Any]:
         """Explicitly clear any active DAM4SAM (SAM 2.1) target lock without disrupting hover."""
         skills = self.skills
@@ -719,6 +736,11 @@ class ControlModeManager:
             g_stats = self._grounding.stats() if self._grounding is not None else {}
             lock = self._skills.lock_info() if self._skills is not None else None
             active_skill = self._skills.active_skill() if self._skills is not None else None
+            gimbal_lock = (
+                bool(self._skills.gimbal_lock_enabled())
+                if self._skills is not None and hasattr(self._skills, "gimbal_lock_enabled")
+                else False
+            )
             preflight = (
                 self._controller.autopilot_preflight_check()
                 if self._controller is not None
@@ -755,6 +777,7 @@ class ControlModeManager:
                 "camera_hfov_deg": v_stats.get("camera_hfov_deg", round(self._hfov_deg, 2)),
                 "depth_scale": v_stats.get("depth_scale", 1.0),
                 "active_skill": active_skill,
+                "gimbal_lock": gimbal_lock,
                 "locked_target": lock,
                 "tracker_score": v_stats.get("tracking_score"),
                 "tracking_health": v_stats.get("tracking_health"),

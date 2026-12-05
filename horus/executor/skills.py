@@ -137,7 +137,7 @@ def _prepare_turn(skill: str, args: dict[str, Any], context: SkillContext) -> Pr
         rate = finite_argument(rate, "rate_deg_s")
         if rate <= 0.0:
             raise ValueError("rate_deg_s must be positive")
-        # ArduPilot's yaw-rate limits (ATC_RATE_Y_MAX, ATC_SLEW_YAW) bound how fast it turns.
+        # ArduPilot's yaw-rate limits (ATC_RATE_Y_MAX, ATC_ACC_Y_MAX) bound how fast it turns.
         requested["rate_deg_s"] = executed["rate_deg_s"] = rate
     return requested, executed, "; ".join(reasons) or None
 

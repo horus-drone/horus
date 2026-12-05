@@ -40,14 +40,18 @@ GIMBAL_STREAM_INTERVAL_US = 25_000
 
 # ArduCopter's defaults are tuned for slow waypoint photography. HORUS flies GUIDED velocity
 # targets directly, so apply a snappier set once the heartbeat confirms the autopilot link:
-# remove the waypoint S-curve lag, raise horizontal/vertical acceleration, stop travel-direction
-# yaw override, allow crisp yaw-rate tracking, and stop quickly when commands pause.
+# raise the 4.7 metre-unit jerk limits (WP_JERK default 1.0 m/s^3, PSC_*_JERK defaults 5 m/s^3
+# otherwise make every acceleration change a slow S-curve and the vehicle swings through
+# accel/brake reversals), cap acceleration, stop travel-direction yaw override, and stop
+# quickly when commands pause. (The pre-4.7 WPNAV_*/ATC_SLEW_YAW names do not exist in
+# Copter 4.7.1 and were silently dropped, so this tuning never actually applied.)
 GUIDED_TUNING_PARAMS: tuple[tuple[str, float], ...] = (
-    ("WPNAV_JERK", 7.0),
-    ("WPNAV_ACCEL", 500.0),
-    ("WPNAV_ACCEL_Z", 300.0),
+    ("WP_JERK", 7.0),
+    ("PSC_NE_JERK", 20.0),
+    ("PSC_D_JERK", 20.0),
+    ("WP_ACC", 3.5),
+    ("WP_ACC_Z", 3.0),
     ("WP_YAW_BEHAVIOR", 0.0),
-    ("ATC_SLEW_YAW", 10000.0),
     ("GUID_TIMEOUT", 0.8),
 )
 

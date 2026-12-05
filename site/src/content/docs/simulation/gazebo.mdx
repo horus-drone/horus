@@ -38,7 +38,7 @@ Run **HORUS** services in the same network namespace as the simulation endpoints
 | `TCP 127.0.0.1:5762` | Monitor / pose trace |
 | `UDP 5600` | Gazebo H.264 RTP camera stream |
 
-Every Gazebo world includes `horus-gz-gimbal` (`python -m horus.gimbal.gazebo`), which stabilizes the camera against airframe lean and reports measured attitude, and loads `config/ardupilot/common.parm` for ToF proximity avoidance and snappy `GUIDED` velocity tracking (`WPNAV_JERK=7`, `WPNAV_ACCEL=500`, `WPNAV_ACCEL_Z=300`, `WP_YAW_BEHAVIOR=0`, `ATC_SLEW_YAW=10000`, `GUID_TIMEOUT=0.8`). The **Autopilot link** requests pose and attitude at `40 Hz`.
+Every Gazebo world includes `horus-gz-gimbal` (`python -m horus.gimbal.gazebo`), which stabilizes the camera against airframe lean and reports measured attitude, and loads `config/ardupilot/common.parm` for ToF proximity avoidance and snappy `GUIDED` velocity tracking (`WP_JERK=7`, `PSC_NE_JERK=20`, `PSC_D_JERK=20`, `WP_ACC=3.5`, `WP_ACC_Z=3.0`, `WP_YAW_BEHAVIOR=0`, `GUID_TIMEOUT=0.8`). The **Autopilot link** requests pose and attitude at `40 Hz`.
 
 ## Outdoor & procedural worlds
 

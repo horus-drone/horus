@@ -219,10 +219,6 @@ export const horusApi = {
         ),
       },
     ),
-  stopAutonomyHover: (token: string) =>
-    apiJson<{ status: string; message: string }>("/api/studio/autonomy/stop", token, {
-      method: "POST",
-    }),
   setLinkShaper: (token: string, payload: { delay_ms?: number; jitter_ms?: number; link_cut?: boolean }) =>
     apiJson<{ delay_ms: number; jitter_ms: number; link_cut: boolean }>("/api/studio/link-shaper", token, {
       method: "POST",
