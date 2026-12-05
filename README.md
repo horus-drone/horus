@@ -70,7 +70,8 @@ git clone https://github.com/horus-drone/horus.git
 cd horus
 ```
 
-#### Windows (PowerShell)
+<details>
+<summary><strong>Windows (PowerShell)</strong></summary>
 
 **With [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended):**
 
@@ -87,7 +88,7 @@ horus
 ```
 
 <details>
-<summary><strong>With <code>pip</code> (Python 3.10–3.13)</strong></summary>
+<summary><strong>With `pip` (Python 3.10-3.13)</strong></summary>
 
 ```powershell
 python -m venv .venv
@@ -98,7 +99,10 @@ horus
 
 </details>
 
-#### Linux / macOS
+</details>
+
+<details>
+<summary><strong>Linux / macOS</strong></summary>
 
 **With [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended):**
 
@@ -115,7 +119,7 @@ horus
 ```
 
 <details>
-<summary><strong>With <code>pip</code> (Python 3.10–3.13)</strong></summary>
+<summary><strong>With `pip` (Python 3.10-3.13)</strong></summary>
 
 ```sh
 python3 -m venv .venv
@@ -123,6 +127,8 @@ source .venv/bin/activate
 pip install -e .
 horus
 ```
+
+</details>
 
 </details>
 
