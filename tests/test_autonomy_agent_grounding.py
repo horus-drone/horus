@@ -659,6 +659,12 @@ def test_zoom_frame_magnifies_and_maps_back_to_the_original_frame() -> None:
     assert isinstance(res["world_pose"], dict)
     assert "frame_id=7" in res["next"]
     assert res.get("snapshot_jpeg")
+    assert res["requested_zoom"] == 4.0 and "zoom_clamped" not in res
+
+    # The zoom is capped at 8x; say so instead of silently returning a different magnification.
+    maxed = skills.zoom_frame(point=[0.5, 0.5], zoom=20.0, include_image=False)
+    assert maxed["zoom"] == 8.0
+    assert "limited to the maximum 8" in maxed["zoom_clamped"]
 
     # At a frame edge the crop slides inward but lock_point stays the requested target.
     edge = skills.zoom_frame(point=[0.02, 0.5], zoom=4.0, include_image=False)

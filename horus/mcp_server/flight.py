@@ -53,6 +53,7 @@ def _brief_state(state: Mapping[str, Any]) -> dict[str, Any]:
             for key in (
                 "armed", "mode", "pose", "heading_deg", "battery_remaining_pct",
                 "battery_voltage_v", "prearm_ok", "heartbeat_age_s",
+                "velocity", "proximity", "ground_distance",
             )
         },
         "gimbal": state.get("gimbal"),
@@ -196,7 +197,10 @@ def _goto_pose(
     """Merge ``pose`` with the flat coordinate arguments; both spellings are accepted."""
     if up_m is not None and altitude_m is not None and float(up_m) != float(altitude_m):
         raise ValueError("give up_m or altitude_m, not both (they disagree)")
-    values: dict[str, Any] = dict(pose) if pose else {}
+    aliases = {"north": "north_m", "east": "east_m", "up": "up_m", "altitude_m": "up_m"}
+    values: dict[str, Any] = {}
+    for key, value in (pose or {}).items():
+        values[aliases.get(key, key)] = value
     for key, value in (
         ("north_m", north_m),
         ("east_m", east_m),
@@ -206,9 +210,37 @@ def _goto_pose(
             values[key] = value
     if not values:
         raise ValueError(
-            "goto needs pose={north_m, east_m, up_m} or the flat arguments north_m, east_m, up_m"
+            "goto needs pose={north_m, east_m, up_m} or at least one flat argument "
+            "(north_m, east_m, up_m); omitted coordinates keep the current position"
         )
     return values
+
+
+def _fill_current_position(
+    resolved: dict[str, float], current: Any
+) -> dict[str, float]:
+    """Fill omitted ``north_m``/``east_m``/``up_m`` from the live pose.
+
+    ``goto`` is an absolute move, so a coordinate the caller did not give must mean "stay
+    where you are", never an accidental 0. Requiring all three made agents repeat the current
+    altitude on every transit leg (and risk a climb they did not intend).
+    """
+    missing = [name for name in ("north_m", "east_m", "up_m") if resolved.get(name) is None]
+    if not missing:
+        return {name: float(value) for name, value in resolved.items()}
+    if current is None:
+        raise RuntimeError(
+            "vehicle pose is unavailable, so goto cannot fill "
+            + ", ".join(missing)
+            + "; give all three coordinates"
+        )
+    filled = dict(resolved)
+    for name in missing:
+        value = getattr(current, name, None)
+        if value is None:
+            raise RuntimeError(f"vehicle pose has no {name}; give all three goto coordinates")
+        filled[name] = float(value)
+    return {name: float(value) for name, value in filled.items()}
 
 
 async def goto(
@@ -226,13 +258,15 @@ async def goto(
 ) -> str:
     """Fly to a position in NED metres from home: ``north_m``, ``east_m``, ``up_m``.
 
-    Give a ``pose`` dict or the three flat arguments (``altitude_m`` aliases ``up_m``).
-    Optional ``heading_deg`` turns to a compass heading after arrival. Prefer ``wait=True``
-    for the final task in one call; otherwise call ``wait_for_task(task_id)`` before the
-    next capture. ``blocked`` or ``expired`` means the straight line is obstructed: reroute,
-    do not repeat it.
+    Give a ``pose`` dict or flat arguments (``altitude_m`` aliases ``up_m``). Any coordinate you
+    omit is taken from the current pose, so ``goto(north_m=…, east_m=…)`` keeps the altitude
+    and ``goto(up_m=4)`` climbs in place. Optional ``heading_deg`` turns to a compass heading
+    after arrival. Prefer ``wait=True`` for the final task in one call; otherwise call
+    ``wait_for_task(task_id)`` before the next capture. ``blocked`` or ``expired`` means the
+    straight line is obstructed: reroute, do not repeat it.
     """
     resolved = _goto_pose(pose, north_m, east_m, up_m, altitude_m)
+    resolved = _fill_current_position(resolved, getattr(ctx.flight.telemetry(), "pose", None))
     _stop_autonomy_if_active(
         ctx,
         hud_phase="exploring",
@@ -255,13 +289,20 @@ async def move(
     wait: bool = False,
     wait_timeout_s: float = 60.0,
 ) -> str:
-    """Move metres relative to the nose: forward, right and up.
+    """Move metres relative to the nose: ``forward_m``, ``right_m`` and ``up_m``.
 
-    The starting heading is held through the move, so forward stays predictable. Prefer
-    ``wait=True`` for the final task in one call; otherwise call ``wait_for_task(task_id)``
-    before the next capture. ``blocked`` means an obstacle: reroute with ``goto`` instead of
-    repeating the same move.
+    Relative to the current heading, NOT absolute NED: use ``goto(north_m, east_m)`` for a
+    position from home. At least one offset must be non-zero. The starting heading is held
+    through the move, so forward stays predictable. Prefer ``wait=True`` for the final task in
+    one call; otherwise call ``wait_for_task(task_id)`` before the next capture. ``blocked``
+    means an obstacle: reroute with ``goto`` instead of repeating the same move.
     """
+    if all(float(value) == 0.0 for value in (forward_m, right_m, up_m)):
+        raise ValueError(
+            "move needs at least one non-zero offset: forward_m, right_m or up_m (metres, "
+            "relative to the nose). For an absolute target use goto(north_m=..., east_m=..., "
+            "up_m=...)."
+        )
     _stop_autonomy_if_active(
         ctx,
         hud_phase="exploring",

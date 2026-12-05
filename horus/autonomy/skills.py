@@ -3412,6 +3412,7 @@ class AutonomySkills:
         extra: dict[str, Any] = {
             "frame_id": resolved_frame_id,
             "zoom": actual_zoom,
+            "requested_zoom": float(zoom),
             "crop_norm": [round(float(v), 4) for v in (x0, y0, x1, y1)],
             "lock_point": lock_point,
             "crop_center": [round(float(center_x), 4), round(float(center_y), 4)],
@@ -3430,6 +3431,10 @@ class AutonomySkills:
                 "goto/move toward its world_pose/bearing and zoom again, or zoom_frame once more."
             ),
         }
+        if norm_point is not None and float(zoom) > actual_zoom + 1e-6:
+            extra["zoom_clamped"] = (
+                f"requested zoom {float(zoom):g} was limited to the maximum {actual_zoom:g}"
+            )
         if capture is None and world_pose is not None:
             extra["world_pose_basis"] = (
                 "live vehicle pose; re-measure with measure_distance(frame_id=...) if the drone "

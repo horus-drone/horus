@@ -80,11 +80,31 @@ def require_above_home(pose: Pose, skill: str) -> None:
         raise ValueError(f"{skill} target altitude must be above home (up_m > 0, got {pose.up_m:g})")
 
 
+def require_within_envelope(pose: Pose, skill: str, settings: ExecutorSettings) -> None:
+    """Reject a target above the configured altitude ceiling.
+
+    A code-level backstop for a bad agent input (a decimal-place mistake like ``up_m=500``): the
+    task fails at submission/start and nothing arms or flies. It does not replace the autopilot
+    fence; both are expected. ``None`` disables the ceiling, and the default is generous.
+    There is deliberately no horizontal radius check: ``pose`` is the autopilot's local EKF
+    frame, whose origin is not a reliably known home distance in GPS-denied flight (it drifts
+    and jumps on EKF resets), so HORUS cannot honestly guard on it — horizontal geofencing is
+    the autopilot fence's job (GPS position vs the home point).
+    """
+    ceiling = getattr(settings, "max_altitude_m", None)
+    if ceiling is not None and pose.up_m > float(ceiling):
+        raise ValueError(
+            f"{skill} target altitude {pose.up_m:g} m is above max_altitude_m {float(ceiling):g} m "
+            "(configured safety envelope)"
+        )
+
+
 def _prepare_goto(skill: str, args: dict[str, Any], context: SkillContext) -> Prepared:
     if "pose" not in args:
         raise ValueError("goto requires pose")
     requested = parse_pose(args["pose"])
     require_above_home(requested, skill)
+    require_within_envelope(requested, skill, context.settings)
     requested_target, executed_target = requested.as_dict(), requested.as_dict()
     _heading(args, requested_target, executed_target)
     return requested_target, executed_target, None
@@ -94,6 +114,7 @@ def _prepare_take_off(skill: str, args: dict[str, Any], context: SkillContext) -
     altitude = finite_argument(args.get("altitude_m", 2.0), "altitude_m")
     if altitude <= 0.0:
         raise ValueError("altitude_m must be above 0")
+    require_within_envelope(Pose(0.0, 0.0, altitude), skill, context.settings)
     requested: dict[str, Any] = {"altitude_m": altitude}
     executed: dict[str, Any] = {"altitude_m": altitude}
     _heading(args, requested, executed)
@@ -147,6 +168,15 @@ def _prepare_move(skill: str, args: dict[str, Any], context: SkillContext) -> Pr
     offsets = {
         name: finite_argument(args.get(name, 0.0), name) for name in ("forward_m", "right_m", "up_m")
     }
+    # A zero-offset move is not a movement. Report it instead of completing instantly as
+    # ``succeeded``: that silent no-op hid a call that passed ``north_m``/``east_m`` (absolute
+    # coordinates), which are not move arguments.
+    if not any(abs(value) > 1e-9 for value in offsets.values()):
+        raise ValueError(
+            "move needs at least one non-zero offset: forward_m, right_m or up_m (metres, "
+            "relative to the nose). For an absolute target use goto(north_m=..., east_m=..., "
+            "up_m=...)."
+        )
     return dict(offsets), dict(offsets), None
 
 

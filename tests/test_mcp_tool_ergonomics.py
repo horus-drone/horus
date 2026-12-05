@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from horus.config import HorusConfig
 from horus.mcp_server.server import create_mcp
 
@@ -113,6 +115,36 @@ def test_goto_accepts_flat_north_east_up_arguments_as_well_as_pose():
     assert executor.submissions[-1][1]["pose"] == {"north_m": 1.0, "east_m": 2.0, "up_m": 3.0}
 
 
+def test_goto_fills_omitted_coordinates_from_the_current_pose():
+    executor, mcp = _board()  # FakeFlight hovers at north 0, east 0, up 2
+
+    json.loads(call_tool(mcp, "goto", {"north_m": 3.0, "east_m": -2.0}))
+    assert executor.submissions[-1][1]["pose"] == {
+        "north_m": 3.0, "east_m": -2.0, "up_m": 2.0,
+    }
+
+    json.loads(call_tool(mcp, "goto", {"up_m": 5.0}))
+    assert executor.submissions[-1][1]["pose"] == {
+        "north_m": 0.0, "east_m": 0.0, "up_m": 5.0,
+    }
+
+    json.loads(call_tool(mcp, "goto", {"pose": {"north": 1.0, "east": 2.0}}))
+    assert executor.submissions[-1][1]["pose"] == {
+        "north_m": 1.0, "east_m": 2.0, "up_m": 2.0,
+    }
+
+
+def test_move_rejects_an_all_zero_offset_instead_of_reporting_success():
+    executor, mcp = _board()
+
+    with pytest.raises(Exception) as error:
+        call_tool(mcp, "move", {"north_m": 2.0, "east_m": 0.0})
+
+    assert "non-zero" in str(error.value)
+    assert "goto" in str(error.value)
+    assert executor.submissions == []
+
+
 def test_wait_true_returns_the_final_task_in_the_same_call():
     executor, mcp = _board()
 
@@ -135,6 +167,7 @@ def test_get_state_brief_keeps_mission_fields_and_drops_engine_noise():
     assert "untrusted_statustext" not in brief["vehicle"]
     assert "processing" not in brief["vehicle"]
     assert brief["vehicle"]["mode"] == "STABILIZE"
+    assert {"velocity", "proximity", "ground_distance"} <= set(brief["vehicle"])
     assert brief["autonomy"]["hud_phase"] == "locked"
     assert brief["autonomy"]["locked_target"] == {"track_id": 1}
     assert "local_vlm" not in brief["autonomy"]

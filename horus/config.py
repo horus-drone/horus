@@ -113,6 +113,17 @@ class ExecutorSettings:
     # commander gives none; ArduPilot's yaw-rate limits bound any rate.
     turn_rate_deg_s: float = 30.0
     arrival_tolerance_m: float = 0.25
+    # Hard input guard on base moves: a ``goto``/``move``/``take_off`` target above
+    # ``max_altitude_m`` is rejected when the task is submitted, before anything arms or flies.
+    # Altitude above home is a quantity a real autopilot maintains (baro/GPS height above the
+    # takeoff point), so a generous ceiling is meaningful there; ``None`` disables it and a
+    # world can tighten it in its YAML. ``move``/``goto`` targets at or below home are already
+    # rejected separately. There is deliberately no horizontal ``max_radius_m``: HORUS pose is
+    # the autopilot's local EKF frame (origin at EKF init), not a measured distance from the
+    # home point — outdoors with GPS it approximates home, but GPS-denied it drifts and jumps
+    # on EKF resets, so a code-level radius guard would be false security. Horizontal
+    # geofencing stays with the autopilot's GPS fence (FENCE_RADIUS vs the home point).
+    max_altitude_m: float | None = 120.0
     camera_horizontal_fov_deg: float = 114.59155902616465
     default_gimbal_pitch_deg: float = 0.0
     link_loss_rth_delay_s: float = 30.0
@@ -146,6 +157,8 @@ class ExecutorSettings:
         _number(self, "camera_horizontal_fov_deg", 1.0, 179.0)
         _number(self, "default_gimbal_pitch_deg", -90.0, 45.0)
         _number(self, "turn_rate_deg_s", 0.0, low_open=True)
+        # Optional altitude ceiling; a set value must be positive (0 would refuse every flight).
+        _number(self, "max_altitude_m", 0.0, optional=True, low_open=True)
 
         # 0 or None disables the altitude-gated cruise speed.
         if not _number(self, "cruise_speed_m_s", 0.0, optional=True):

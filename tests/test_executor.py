@@ -10,7 +10,7 @@ import pytest
 
 from horus.events import EventBus
 from horus.executor import ExecutorState, HorusExecutor
-from horus.flight import Pose
+from horus.flight import DistanceSensor, Pose
 
 from tests.fakes import FakeFlight, FakeGimbal, executor_settings as _settings
 
@@ -59,7 +59,157 @@ def test_goto_reports_blocked_when_it_stops_closing_on_the_target(monkeypatch):
     assert final["reason"] == "blocked"
     assert final["result"]["success"] is False
     assert "obstructed" in final["error"]
+    # The agent can choose a detour from the error alone: it names where the vehicle is now.
+    assert "at north 0.0 m, east 0.0 m, up 2.0 m" in final["error"]
     assert any(command[:4] == ("velocity", 0.0, 0.0, 0.0) for command in flight.commands)
+    executor.close()
+
+
+def test_move_with_no_offset_is_rejected_instead_of_completing_as_a_no_op():
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(), autostart=False)
+
+    # The live mistake: absolute north_m/east_m are not move arguments. They used to be dropped,
+    # the task flew zero metres and still reported success; now it is a clear input error.
+    with pytest.raises(ValueError, match="non-zero"):
+        executor.submit_skill("move", {"north_m": 3.0, "east_m": 0.0})
+
+    assert flight.commands == []
+    executor.close()
+
+
+def _stall(executor, flight, clock, seconds=HorusExecutor.BLOCKED_STALL_S + 0.1):
+    """Advance the fake clock and tick once, keeping telemetry fresh."""
+    clock[0] += seconds
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    flight._telemetry.heading_updated_monotonic = clock[0]
+    executor.tick()
+
+
+def test_goto_detours_around_the_nearest_obstacle_and_resumes(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    flight._telemetry.heading_deg = 0.0  # nose north, goal straight ahead
+    flight._telemetry.proximity = (
+        DistanceSensor(
+            orientation=0, distance_m=0.8, min_range_m=0.05, max_range_m=4.0,
+            updated_at="", updated_monotonic=clock[0],
+        ),
+        DistanceSensor(
+            orientation=2, distance_m=1.4, min_range_m=0.05, max_range_m=4.0,
+            updated_at="", updated_monotonic=clock[0],
+        ),
+    )
+    executor = HorusExecutor(flight, _settings(command_ttl_s=60.0), autostart=False)
+    task_id = executor.submit_skill("goto", {"pose": {"north_m": 20.0, "east_m": 0.0, "up_m": 2.0}})[
+        "task_id"
+    ]
+
+    executor.tick()
+    _stall(executor, flight, clock)
+    status = executor.get_task_status(task_id)
+    # First stall: a bounded sidestep west (the right beam sees a nearer neighbour), not blocked.
+    assert status["status"] == "running" and status["error"] is None
+    assert status["executed_target"]["detours"] == 1
+    assert flight.commands[-1][2] < 0.0  # velocity east component: westward
+
+    # Reach the sidestep pose: the leg resumes the original goal instead of finishing.
+    flight._telemetry.pose = Pose(0.0, -2.5, 2.0)
+    flight._telemetry.pose_updated_monotonic = clock[0]
+    executor.tick()
+    assert executor.get_task_status(task_id)["status"] == "running"
+    executor.tick()  # first progress sample toward the resumed goal
+    _stall(executor, flight, clock)
+    assert executor.get_task_status(task_id)["executed_target"]["detours"] == 2
+
+    # Detours exhausted: now it reports blocked, naming the obstacle and the manual sidestep.
+    executor.tick()
+    _stall(executor, flight, clock)
+    final = executor.get_task_status(task_id)
+    assert final["status"] == "blocked"
+    assert "nearest obstacle 0.8 m ahead" in final["error"]
+    assert "compass 0 deg" in final["error"]
+    assert "detours used: 2" in final["error"]
+    assert "Sidestep left" in final["error"] and "move(right_m=-2.5)" in final["error"]
+    executor.close()
+
+
+def test_goto_climbs_when_no_beam_sees_the_obstruction(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    flight._telemetry.proximity = (
+        DistanceSensor(
+            orientation=0, distance_m=4.0, min_range_m=0.05, max_range_m=4.0,
+            updated_at="", updated_monotonic=clock[0],
+        ),
+    )
+    executor = HorusExecutor(flight, _settings(command_ttl_s=60.0), autostart=False)
+    task_id = executor.submit_skill("goto", {"pose": {"north_m": 20.0, "east_m": 0.0, "up_m": 2.0}})[
+        "task_id"
+    ]
+
+    executor.tick()
+    _stall(executor, flight, clock)
+
+    status = executor.get_task_status(task_id)
+    assert status["status"] == "running"
+    assert status["executed_target"]["detours"] == 1
+    assert flight.commands[-1][3] < 0.0  # velocity down component: climbing
+    executor.close()
+
+
+def test_goto_rejects_a_target_above_the_altitude_ceiling():
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(max_altitude_m=20.0), autostart=False)
+
+    with pytest.raises(ValueError, match="max_altitude_m 20"):
+        executor.submit_skill("goto", {"pose": {"north_m": 0.0, "east_m": 0.0, "up_m": 60.0}})
+
+    assert flight.commands == []
+    executor.close()
+
+
+def test_take_off_rejects_an_altitude_above_the_ceiling():
+    flight = FakeFlight(Pose(0.0, 0.0, 0.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(max_altitude_m=20.0), autostart=False)
+
+    with pytest.raises(ValueError, match="max_altitude_m 20"):
+        executor.submit_skill("take_off", {"altitude_m": 50.0})
+
+    assert flight.commands == []
+    executor.close()
+
+
+def test_move_rejects_a_target_outside_the_envelope_when_it_starts():
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(max_altitude_m=20.0), autostart=False)
+    task_id = executor.submit_skill("move", {"up_m": 50.0})["task_id"]
+
+    executor.tick()
+
+    status = executor.get_task_status(task_id)
+    assert status["status"] == "failed"
+    assert "max_altitude_m 20" in status["error"]
+    assert [command for command in flight.commands if command[0] == "velocity"] == [
+        ("velocity", 0.0, 0.0, 0.0)
+    ]
+    executor.close()
+
+
+def test_a_disabled_envelope_allows_any_finite_target():
+    # No horizontal radius guard exists by design: HORUS pose is the local EKF frame, whose
+    # origin is not a reliably known home distance in GPS-denied flight, so a far goto is the
+    # caller's/autopilot-fence's concern, not this guard's. With the ceiling disabled, even a
+    # 5 km / 200 m target queues.
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    executor = HorusExecutor(flight, _settings(max_altitude_m=None), autostart=False)
+
+    task = executor.submit_skill(
+        "goto", {"pose": {"north_m": 5000.0, "east_m": 0.0, "up_m": 200.0}}
+    )
+    assert task["status"] == "queued"
     executor.close()
 
 
@@ -1085,7 +1235,7 @@ def test_goto_keeps_speed_m_s_unless_start_and_target_are_above_the_cruise_gate(
     executor = HorusExecutor(flight, settings, autostart=False)
     executor.submit_skill("goto", {"pose": {"north_m": 5.0, "east_m": 0.0, "up_m": target_up}}, ttl_s=5.0)
     _advance_ticks(flight, executor, clock, 20)
-    assert _last_velocity(flight)[:2] == (1.0, 0.0)
+    assert _last_velocity(flight)[:2] == pytest.approx((1.0, 0.0))
     executor.close()
 
 
@@ -1096,7 +1246,7 @@ def test_goto_cruises_above_the_gate_and_drops_back_to_speed_m_s_when_descending
     executor = HorusExecutor(flight, _cruise_settings(), autostart=False)
     executor.submit_skill("goto", {"pose": {"north_m": 5.0, "east_m": 0.0, "up_m": 3.5}}, ttl_s=5.0)
     _advance_ticks(flight, executor, clock, 20)
-    assert _last_velocity(flight)[:2] == (2.0, 0.0)
+    assert _last_velocity(flight)[:2] == pytest.approx((2.0, 0.0))
     flight._telemetry.pose = Pose(1.0, 0.0, 2.5)
     _advance_ticks(flight, executor, clock, 10)
     # Under the obstacle band the proven max speed applies again.
@@ -1115,7 +1265,7 @@ def test_goto_velocity_is_accel_shaped_not_stepped(monkeypatch):
     # First shaped tick ramps by accel * one control period (1.5 m/s^2 / 15 Hz), not a step to cruise.
     assert 0.0 < first[0] <= 0.11
     _advance_ticks(flight, executor, clock, 20)
-    assert _last_velocity(flight)[:2] == (1.0, 0.0)
+    assert _last_velocity(flight)[:2] == pytest.approx((1.0, 0.0))
     executor.close()
 
 

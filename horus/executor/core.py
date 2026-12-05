@@ -24,6 +24,7 @@ from horus.executor.skills import (
     parse_pose,
     prepare,
     require_above_home,
+    require_within_envelope,
 )
 from horus.events import TERMINAL_TASK_STATUSES, EventBus
 from horus.flight import FlightLink, Pose, Telemetry
@@ -50,6 +51,33 @@ _MODE_SENDERS: dict[str, Callable[[FlightLink], None]] = {
     "LAND": lambda flight: flight.land(),
 }
 _ACTION_MODES = {"rth": "RTL", "land": "LAND"}
+
+# MAV_SENSOR_ORIENTATION -> a face of the vehicle and a bearing relative to the nose, for the
+# nearest-obstacle sentence in a ``blocked`` error. Only the faces a level ToF ring uses; an
+# unknown orientation is still reported by number.
+_SENSOR_DIRECTIONS: dict[int, str] = {
+    0: "ahead",
+    1: "ahead-right",
+    2: "to the right",
+    3: "behind-right",
+    4: "behind",
+    5: "behind-left",
+    6: "to the left",
+    7: "ahead-left",
+    24: "above",
+    25: "below",
+    26: "behind",
+}
+_SENSOR_BEARINGS: dict[int, float] = {
+    0: 0.0,
+    1: 45.0,
+    2: 90.0,
+    3: 135.0,
+    4: 180.0,
+    5: 225.0,
+    6: 270.0,
+    7: 315.0,
+}
 
 
 class _Preempted(BaseException):
@@ -99,9 +127,15 @@ class SkillTask:
     # not yaw the nose into the travel direction (ArduCopter otherwise follows the velocity).
     _yaw_hold_deg: float | None = None
     # Goto/move progress: the best remaining distance seen and when it last improved. A leg that
-    # stops closing on its target is obstructed; report ``blocked`` instead of waiting for TTL.
+    # stops closing on its target is obstructed; try a bounded sidestep, then report ``blocked``.
     _progress_best_m: float | None = None
     _progress_at: float | None = None
+    # Goto/move detour: the caller's goal (``_target_pose`` is temporarily a sidestep/altitude
+    # pose while a detour runs), the detour pose being flown to, and how many detours this leg
+    # has used. Bounded so a leg cannot sidestep forever through a forest.
+    _goal_pose: Pose | None = None
+    _detour_target: Pose | None = None
+    _detours_used: int = 0
     # Goto/move velocity shaping: the last velocity actually commanded and when, so each tick
     # ramps toward the desired velocity instead of stepping it. A step velocity commands an
     # instant tilt change; the return tilt at the target then swings the vehicle back through
@@ -149,6 +183,13 @@ class HorusExecutor:
     # A goto/move that has not closed on its target by this much for this long is obstructed.
     BLOCKED_STALL_S = 6.0
     BLOCKED_PROGRESS_M = 0.2
+    # Bounded automatic detour for an obstructed leg: sidestep toward the side with the most
+    # measured beam room (or change altitude when no level beam sees the obstruction), then
+    # resume the goal. At most this many per leg; afterwards the leg reports ``blocked``.
+    MAX_DETOURS_PER_LEG = 2
+    DETOUR_MIN_STEP_M = 2.5
+    DETOUR_MAX_STEP_M = 5.0
+    DETOUR_ALT_STEP_M = 2.0
     # Default goto/move TTLs follow the leg's flight time and the measured wall-per-sim second
     # ratio: a SITL at RTF 0.18 needs ~5.5 s of wall time per second of flight. The margin covers
     # acceleration, braking and an imprecise speed estimate; the no-progress check still ends a
@@ -769,6 +810,8 @@ class HorusExecutor:
                 self._start_move(task)
             elif task.skill == "turn":
                 self._start_turn(task)
+            if task.skill in ("goto", "move"):
+                task._goal_pose = task._target_pose
             task._phase = "control"
         if task.skill == "take_off" and task._phase == "guiding":
             telemetry = self._telemetry()
@@ -852,6 +895,13 @@ class HorusExecutor:
             task._phase = "control"
         if task.skill in ("take_off", "goto", "move"):
             arrived = self._goto_step(task._target_pose, task._yaw_hold_deg, task)
+            if arrived and task._detour_target is not None and task.skill in ("goto", "move"):
+                # Reached the sidestep/altitude detour pose: resume the caller's goal.
+                task._target_pose = task._goal_pose
+                task._detour_target = None
+                task._progress_at = None
+                task._progress_best_m = None
+                return False
             heading = task.executed_target.get("heading_deg")
             if arrived and heading is not None:
                 current = float(self._telemetry().heading_deg or 0.0)
@@ -880,6 +930,7 @@ class HorusExecutor:
         offsets = dict(task.requested_target)
         target = move_target(current, heading, offsets)
         require_above_home(target, "move")
+        require_within_envelope(target, "move", self.settings)
         task._target_pose = target
         # Hold this heading for the whole transit. The MCP contract promises that a relative
         # move does not change the heading, and a stable nose keeps body-frame moves and the
@@ -1041,11 +1092,20 @@ class HorusExecutor:
         north, east, up = target.north_m - current.north_m, target.east_m - current.east_m, target.up_m - current.up_m
         horizontal = math.hypot(north, east)
         vertical = abs(up)
+        detoured = False
         if task is not None and task.skill in ("goto", "move") and (
             horizontal > self.settings.arrival_tolerance_m
             or vertical > self.settings.arrival_tolerance_m
         ):
-            self._check_move_progress(task, math.hypot(horizontal, vertical))
+            detoured = self._check_move_progress(task, math.hypot(horizontal, vertical))
+        if detoured and task._target_pose is not None:
+            # A detour just replaced the target: recompute this tick's deltas against it (the
+            # old deltas would command one more tick into the obstacle).
+            north = task._target_pose.north_m - current.north_m
+            east = task._target_pose.east_m - current.east_m
+            up = task._target_pose.up_m - current.up_m
+            horizontal = math.hypot(north, east)
+            vertical = abs(up)
         if horizontal <= self.settings.arrival_tolerance_m and vertical <= self.settings.arrival_tolerance_m:
             if task is not None:
                 task._shaped_vn = 0.0
@@ -1115,33 +1175,234 @@ class HorusExecutor:
         )
         return task._shaped_vn, task._shaped_ve, task._shaped_vu
 
-    def _check_move_progress(self, task: SkillTask, remaining_m: float) -> None:
-        """Finish a goto/move as ``blocked`` once it stops closing on its target.
+    def _check_move_progress(self, task: SkillTask, remaining_m: float) -> bool:
+        """Handle a goto/move that stops closing on its target; True if a detour just started.
 
         A tree, boulder or wall in the straight line leaves the autopilot hovering while the
         executor keeps commanding velocity, so the old behavior only surfaced at the command TTL
-        (30-60 s). A short no-progress window tells the agent to reroute immediately.
+        (30-60 s). On a short no-progress window the executor first tries a bounded detour
+        (sidestep toward the clear side, or an altitude change when no level beam sees the
+        obstruction) and resumes the goal; only when detours are exhausted (or none is
+        computable) does it finish as ``blocked`` with the pose and nearest obstacle, so the
+        agent can choose manually without spending a capture first.
         """
         # A mode change can take ~5.5 s of wall time to confirm on a slow SITL; do not count that
         # (or any interval when GUIDED is not in control) as a failure to make progress.
         if not self._mode_confirmed("GUIDED") or self._telemetry().mode.strip().upper() != "GUIDED":
             task._progress_at = None
-            return
+            return False
         now = time.monotonic()
         if task._progress_at is None or task._progress_best_m is None:
             task._progress_at = now
             task._progress_best_m = remaining_m
-            return
+            return False
         if remaining_m < task._progress_best_m - self.BLOCKED_PROGRESS_M:
             task._progress_at = now
             task._progress_best_m = remaining_m
-            return
+            return False
         if now - task._progress_at >= self.BLOCKED_STALL_S:
+            if self._try_start_detour(task):
+                return True
             raise _TaskBlocked(
                 f"no progress toward the target for {self.BLOCKED_STALL_S:.0f}s "
-                f"({remaining_m:.1f} m remaining); the straight line is likely obstructed. "
-                "Reroute with goto around the obstacle instead of retrying the same move."
+                f"({remaining_m:.1f} m remaining). The straight line is obstructed"
+                f"{self._blocked_context(task)} Never repeat the same line."
             )
+        return False
+
+    def _nearest_proximity(self) -> Any:
+        """The closest proximity beam that actually sees something, or None (all at max range)."""
+        nearest = None
+        for sensor in self._telemetry().proximity:
+            if float(sensor.distance_m) >= float(sensor.max_range_m) - 0.05:
+                continue  # at max range means nothing was detected
+            if nearest is None or float(sensor.distance_m) < float(nearest.distance_m):
+                nearest = sensor
+        return nearest
+
+    def _blocked_context(self, task: SkillTask) -> str:
+        """Pose and nearest obstacle for a ``blocked`` error; empty if telemetry is unavailable."""
+        telemetry = self._telemetry()
+        current = self._current_pose()
+        target = task._goal_pose or task._target_pose
+        parts: list[str] = []
+        if current is not None:
+            horizontal = 0.0 if target is None else math.hypot(
+                target.north_m - current.north_m, target.east_m - current.east_m
+            )
+            vertical = 0.0 if target is None else abs(target.up_m - current.up_m)
+            suffix = f"; detours used: {task._detours_used}" if task._detours_used else ""
+            parts.append(
+                f"; at north {current.north_m:.1f} m, east {current.east_m:.1f} m, "
+                f"up {current.up_m:.1f} m, heading {float(telemetry.heading_deg or 0.0):.0f} deg "
+                f"({horizontal:.1f} m horizontal + {vertical:.1f} m vertical left{suffix})"
+            )
+        nearest = self._nearest_proximity()
+        if nearest is not None:
+            direction = _SENSOR_DIRECTIONS.get(int(nearest.orientation), f"orientation {nearest.orientation}")
+            parts.append(f"; nearest obstacle {float(nearest.distance_m):.1f} m {direction}")
+            if int(nearest.orientation) in _SENSOR_BEARINGS:
+                bearing = float(telemetry.heading_deg or 0.0) + _SENSOR_BEARINGS[int(nearest.orientation)]
+                parts.append(f" (compass {bearing % 360.0:.0f} deg)")
+        elif telemetry.proximity:
+            parts.append(
+                "; no proximity beam sees an obstacle (all at max range): the obstruction may be "
+                "above or below the beams, e.g. a canopy"
+            )
+        ground = telemetry.ground_distance
+        if ground is not None:
+            parts.append(f"; {float(ground.distance_m):.1f} m above the ground")
+        parts.append(". " + self._detour_advice(task, nearest))
+        return "".join(parts)
+
+    def _beam_m(self, orientation: int) -> float | None:
+        """Distance of a level proximity beam that actually sees something, else None."""
+        for sensor in self._telemetry().proximity:
+            if int(sensor.orientation) == orientation and float(sensor.distance_m) < float(
+                sensor.max_range_m
+            ) - 0.05:
+                return float(sensor.distance_m)
+        return None
+
+    def _detour_side_step(self, nearest: Any) -> tuple[int, float] | None:
+        """(side, metres) for a sidestep away from ``nearest``; side +1 = right, -1 = left.
+
+        Dead ahead, the side with the most measured beam room wins (a beam at max range counts
+        as clear); an obstacle off to one side is avoided by stepping the other way. The step
+        clears the detected obstacle by 1 m, bounded to [DETOUR_MIN_STEP_M, DETOUR_MAX_STEP_M].
+        """
+        relative = _SENSOR_BEARINGS.get(int(nearest.orientation))
+        if relative is None:
+            return None
+        if abs(relative) <= 30.0:
+            left, right = self._beam_m(6), self._beam_m(2)
+            left_room = left if left is not None else math.inf
+            right_room = right if right is not None else math.inf
+            side = 1 if right_room > left_room else -1
+        else:
+            side = -1 if relative > 0 else 1  # obstacle on the right -> go left
+        step = round(
+            min(self.DETOUR_MAX_STEP_M, max(self.DETOUR_MIN_STEP_M, float(nearest.distance_m) + 1.0)),
+            1,
+        )
+        return side, step
+
+    def _altitude_detour_pose(self, current: Pose, direction: int = 1) -> Pose | None:
+        """A pose 2 m higher/lower (sign of ``direction``) at the same NED point.
+
+        Climbing is the default (a canopy over the level ring); if the altitude ceiling forbids
+        it, descend instead. Returns None if neither fits above home.
+        """
+        up = current.up_m + direction * self.DETOUR_ALT_STEP_M
+        ceiling = getattr(self.settings, "max_altitude_m", None)
+        if direction > 0 and ceiling is not None and up > float(ceiling):
+            up = current.up_m - self.DETOUR_ALT_STEP_M
+        if up <= 0.25:
+            return None
+        return Pose(current.north_m, current.east_m, up)
+
+    def _detour_pose(self, task: SkillTask) -> Pose | None:
+        """Where to sidestep/climb to get around the obstruction, or None if none is computable."""
+        current = self._current_pose()
+        if current is None:
+            return None
+        nearest = self._nearest_proximity()
+        if nearest is None:
+            # No beam sees it (a canopy above/below the level ring, or no ring at all): only an
+            # altitude change is computable, and only when a ring is fitted to tell us that.
+            if not self._telemetry().proximity:
+                return None
+            return self._altitude_detour_pose(current)
+        side_step = self._detour_side_step(nearest)
+        if side_step is None:  # an up/down beam: step away from it vertically
+            direction = -1 if int(nearest.orientation) == 24 else 1
+            return self._altitude_detour_pose(current, direction)
+        side, step = side_step
+        heading_rad = math.radians(float(self._telemetry().heading_deg or 0.0))
+        # Body-right in NED for a compass heading: (north, east) = (-sin h, cos h).
+        right_north, right_east = -math.sin(heading_rad), math.cos(heading_rad)
+        return Pose(
+            current.north_m + right_north * side * step,
+            current.east_m + right_east * side * step,
+            current.up_m,
+        )
+
+    def _try_start_detour(self, task: SkillTask) -> bool:
+        """Point a stalled goto/move at a bounded detour pose; True if one started."""
+        if task._detours_used >= self.MAX_DETOURS_PER_LEG:
+            return False
+        pose = self._detour_pose(task)
+        if pose is None:
+            return False
+        try:
+            require_within_envelope(pose, task.skill, self.settings)
+        except ValueError:
+            return False  # the detour itself would leave the envelope: report blocked instead
+        current = self._current_pose()
+        task._detours_used += 1
+        task._detour_target = pose
+        task._target_pose = pose
+        task._progress_at = None
+        task._progress_best_m = None
+        task._shaped_vn = 0.0
+        task._shaped_ve = 0.0
+        task._shaped_vu = 0.0
+        task._shaped_at = None
+        if current is not None:
+            horizontal = math.hypot(pose.north_m - current.north_m, pose.east_m - current.east_m)
+            vertical = abs(pose.up_m - current.up_m)
+            flight_s = horizontal / max(0.1, self._horizontal_speed(pose.up_m)) + vertical / max(
+                0.1, self.settings.vertical_speed_m_s
+            )
+            task.expires_monotonic += (
+                flight_s * (self._sim_wall_factor or 1.0) * self.LEG_TTL_MARGIN + self.LEG_TTL_GRACE_S
+            )
+        if isinstance(task.executed_target, dict):
+            task.executed_target = {**task.executed_target, "detours": task._detours_used}
+        return True
+
+    def _detour_advice(self, task: SkillTask, nearest: Any) -> str:
+        """A concrete manual move away from the obstruction, for after the detours are used up.
+
+        Used only in the ``blocked`` error: the executor already tried its bounded detours, so
+        this names the clear side (or an altitude change) for the agent to issue itself and
+        re-plan from there.
+        """
+        goal = task._goal_pose or task._target_pose
+        goal_text = (
+            f"goto(north_m={goal.north_m:.1f}, east_m={goal.east_m:.1f}, up_m={goal.up_m:.1f})"
+            if goal is not None
+            else "the leg"
+        )
+        current = self._current_pose()
+        if nearest is None:
+            if self._telemetry().proximity:
+                climb = "" if current is None else f"up_m={current.up_m + self.DETOUR_ALT_STEP_M:.1f}"
+                return (
+                    "No level beam sees the obstruction (it may be a canopy above or below): "
+                    f"change altitude {self.DETOUR_ALT_STEP_M:g} m first with goto({climb}) and "
+                    f"then re-issue {goal_text}."
+                )
+            return f"Re-issue {goal_text} from a different point; never repeat the same line."
+        side_step = self._detour_side_step(nearest)
+        if side_step is None:  # an up/down beam: step away from it vertically
+            direction = -1 if int(nearest.orientation) == 24 else 1
+            target_up = (
+                self.DETOUR_ALT_STEP_M
+                if current is None
+                else max(0.5, current.up_m + direction * self.DETOUR_ALT_STEP_M)
+            )
+            verb = "descend" if direction < 0 else "climb"
+            return (
+                f"Change altitude by {verb} {self.DETOUR_ALT_STEP_M:g} m with "
+                f"goto(up_m={target_up:.1f}), then re-issue {goal_text}."
+            )
+        side, step = side_step
+        side_name = "right" if side > 0 else "left"
+        return (
+            f"Sidestep {side_name} {step:g} m with move(right_m={side * step:+.1f}) (the nose "
+            f"stays fixed), then re-issue {goal_text} from there."
+        )
 
     def _require_fresh(self, updated_monotonic: float | None, label: str) -> None:
         if not self._fresh(updated_monotonic):
