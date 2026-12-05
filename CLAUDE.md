@@ -66,11 +66,11 @@
   `omp-session-*.html`, `models/`, `data/`, `runs/`, `.venv-host/`.
 - Team rule (2026-11-30, amended): a change you are sure of, have tested yourself, and that passes
   all tests (the unit suite file by file as above, plus `npm run build` in `ui/` when the UI
-  changed) goes straight to `main` with no PR, but only after verification: commit locally, show
-  the user what changed and how it was verified, and ask the user to confirm. Never push commits
-  to any remote branch (including `main`) before the user has verified and approved. Open a PR
-  only when you want a review or are unsure, and merge your own PR yourself once it is tested and
-  verified. Never force-push `main` or rewrite its history.
+  changed) goes straight to `main` with no PR, but only after verification: show the user the
+  uncommitted changes and how they were verified, and ask the user to confirm before committing.
+  Never commit or push to any branch (including `main`) before the user has verified and
+  approved. Open a PR only when you want a review or are unsure, and merge your own PR yourself
+  once it is tested and verified. Never force-push `main` or rewrite its history.
 - Never use an em dash (the long dash character) in docs, commit messages, PR comments or replies.
   Use a hyphen, a colon, commas or parentheses instead.
 - Before posting PR or issue comments on the user's behalf, show the draft comment(s) and wait
