@@ -100,17 +100,21 @@ async def lock_target(
     frame_id: int | None = None,
     environment: Literal["indoor", "outdoor"] | None = None,
 ) -> list[Any]:
-    """Lock a target at `point` or `bbox` without flying. Step 1 of a find.
+    """Start tracking a target at `point` or `bbox`, without flying. First step of a find.
 
-    Pass the snapshot's `frame_id` and `coord_space="norm"`. Returns `success` with
-    `lock.track_id` when SAM 2.1 confirms a mask, or `no_lock` when it cannot segment
-    (nothing flies). Locking from far away is fine - DAM4SAM tracks the mask and
-    `approach_target` closes the (at range, approximate) distance - but ONLY when you are
-    sure the sighting is the target: `zoom_frame` to confirm identity when it is small or
-    ambiguous, and check the returned box contains only the target (a box that also covers
-    a neighbour means identity is not confirmed - fly closer and lock again instead of
-    approaching). A tight `bbox` is optional, never a substitute for certainty. Then call
-    `approach_target(track_id=<lock.track_id>)`.
+    Send the snapshot's `frame_id` and `coord_space="norm"`. On "success", keep
+    `lock.track_id` for approach_target, and check the returned picture: the box must
+    hold only the target. Lock from far away is fine (approach_target corrects the rough
+    distance), but only when you are SURE it is the right thing - enlarge it with
+    zoom_frame first when small or unclear. A box covering something else means: fly
+    closer and lock again, do not approach.
+
+    On "no_lock" nothing is locked (`lock.track_id` is null, nothing flies): the
+    tracker saw no clear outline, or it was too small. For too small, `fly_closer`
+    suggests one short goto leg toward the target (use it only when the identity is
+    confirmed). A failed lock moves neither drone nor camera, so points from the same
+    picture stay valid; a successful lock turns the camera, so capture a new picture
+    before reusing old points.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -168,13 +172,15 @@ async def approach_target(
     max_distance_m: float | None = None,
     max_travel_m: float | None = None,
 ) -> list[Any]:
-    """Fly to `stop_distance_m` from a locked target, or lock and fly from a `point`/`bbox`.
+    """Fly to a locked target and stop `stop_distance_m` away from it (on the ground).
 
-    Prefer `track_id` from `lock_target`. Returns `success` when in range, with
-    `lock.distance_m` and `lock.world_pose`; `already_in_range=true` means it did not move.
-    `checkpoint` = keep going; `no_lock`/`not_found` = re-spot; `target_lost` = holding;
-    `blocked`/`stalled` = reroute; `not_airborne` = take off first. Once `success`, the
-    find is complete: do not fly a new search leg.
+    Prefer `track_id` from lock_target. Stop distances are horizontal (ground)
+    distances; `lock.distance_m` is the direct distance from the camera, so it reads
+    larger at height even on success - check `lock.horizontal_distance_m`. On
+    "success" the find is complete: do not fly on searching. `already_in_range=true`:
+    already close enough, it did not move. `checkpoint`: keep going with the same
+    lock. `no_lock`/`not_found`: spot it again. `target_lost`: holding, spot again.
+    `blocked`/`stalled`: go around. `not_airborne`: take off first.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -357,30 +363,18 @@ async def measure_distance(
     include_image: bool = True,
     frame_id: int | None = None,
 ) -> list[Any]:
-    """Measure metric distance and world position for `point`, `bbox`, `points`, or two points.
+    """Measure distances to `point`, `bbox`, `points`, or between two points. Read-only.
 
-    Read-only: does not move the drone or disturb a lock. With `point` + `point_b` it also
-    returns the 3D/horizontal/vertical separation. The result includes `distance_m` and
-    `world_pose` (north_m, east_m, up_m). Pass the snapshot `frame_id` to reject a stale view
-    (`status == "stale_frame"`).
+    Send the inspected picture's `frame_id` (same id as zoom_frame/lock_target): the
+    picture stays available 90 s and is measured from where the drone was when it took
+    it, so capture, zoom, measure and lock can chain on one picture. Returns per-point
+    `distance_m` (direct distance from the camera) and `world_pose` (north_m, east_m,
+    up_m from home); with `point` + `point_b` also the separation between them.
+    `stale_frame` only when that picture has expired: capture a new one.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
         return _wrong_mode_response()
-    if frame_id is not None:
-        snap = mgr.vision.latest_snapshot() if mgr.vision is not None else None
-        if snap is None or int(snap.frame_id) != int(frame_id):
-            return _format_skill_result({
-                "status": "stale_frame",
-                "error_kind": "stale_frame",
-                "message": (
-                    "measure_distance reads the live depth frame and the inspected frame has moved on; "
-                    "capture_snapshot() again and use that frame_id, or lock_target(frame_id=...) to pin "
-                    "a target before measuring."
-                ),
-                "requested_frame_id": int(frame_id),
-                "current_frame_id": None if snap is None else int(snap.frame_id),
-            })
     res = await asyncio.to_thread(
         mgr.skills.measure_distance,
         point,
@@ -389,6 +383,7 @@ async def measure_distance(
         bbox,
         coord_space,
         include_image,
+        frame_id,
     )
     return _format_skill_result(res)
 
@@ -402,11 +397,14 @@ async def zoom_frame(
     coord_space: Literal["norm", "0_1000", "pixels"] = "norm",
     include_image: bool = True,
 ) -> list[Any]:
-    """Magnify a small or distant target in a camera frame without flying.
+    """Enlarge a small part of a captured picture, without flying. Read-only.
 
-    Pass `point` or `bbox` from `capture_snapshot`/`look_around` plus its `frame_id`. Returns a
-    640x480 crop, `crop_norm`, and `lock_point` in the original frame (pass it to
-    `lock_target`). Read-only: does not move the drone or disturb a lock.
+    Send a `point` or `bbox` from a captured picture plus its `frame_id`. Returns the
+    enlarged crop and `crop_norm`, which converts points in the crop back to the
+    original picture. `lock_point` is the point you asked to enlarge, where
+    `distance_m`/`world_pose` were measured (`measured_point_norm`): lock it directly
+    only when the target is actually there; otherwise convert the target's place in
+    the crop with `crop_norm` and lock that.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -427,15 +425,15 @@ def capture_snapshot(
     ctx: ToolContext,
     include_hud: bool = False,
 ) -> list[Any]:
-    """Capture the clean camera frame with frame_id, airborne, heading and lock status.
+    """Take the current camera picture, with its frame_id, pose, battery and lock status.
 
-    The JPEG is the coordinate frame: x 0.0 left -> 1.0 right, y 0.0 top -> 1.0 bottom,
-    with no grid, numbers, border or padding. Read `[x, y]` at the target body center and
-    pass this `frame_id` to `lock_target`/`zoom_frame`/`measure_distance`. The frame is
-    pinned while you inspect it. `next` says what to do (take off when grounded; confirm
-    once and stop after a successful approach). `heading_deg` is the vehicle compass,
-    `gimbal_yaw_deg` is nose-relative, and `camera_world_bearing_deg` is the compass
-    bearing this image looks at.
+    The picture itself is the coordinate frame: x 0.0 left -> 1.0 right, y 0.0 top ->
+    1.0 bottom, with no grid, numbers, border or padding. Aim points at the center of
+    the target's body and send this frame_id to lock_target, zoom_frame and
+    measure_distance: the picture stays available for 90 s. `vehicle_pose` is where
+    the drone was when it took the picture. heading_deg is the drone's compass
+    direction, gimbal_yaw_deg is the camera relative to the nose, and
+    camera_world_bearing_deg is the compass direction the picture looks at.
     """
     from mcp.server.fastmcp.utilities.types import Image
     from mcp.types import TextContent
@@ -482,7 +480,7 @@ def capture_snapshot(
         )
 
     workflow = (
-        "FIND FLOW: read [x, y] at the target's body center. DAM4SAM can lock from far away "
+        "FIND FLOW: read [x, y] at the target's body center. The tracker can lock from far away "
         "and distance_m there is approximate - approach_target closes it - so lock and fly "
         "only when you are SURE the sighting is the target (zoom_frame to confirm identity "
         "when small/ambiguous; if unsure, fly closer first). Then call "
@@ -526,12 +524,33 @@ def capture_snapshot(
             + next_hint
         )
 
+    capture_pose = getattr(snap, "capture_pose", None)
+    if capture_pose is not None:
+        vehicle_pose = {
+            "north_m": round(float(capture_pose[0]), 2),
+            "east_m": round(float(capture_pose[1]), 2),
+            "up_m": round(float(capture_pose[2]), 2),
+        }
+    elif pose is not None:
+        vehicle_pose = {
+            "north_m": round(float(getattr(pose, "north_m", 0.0)), 2),
+            "east_m": round(float(getattr(pose, "east_m", 0.0)), 2),
+            "up_m": round(float(getattr(pose, "up_m", 0.0)), 2),
+        }
+    else:
+        vehicle_pose = None
+    battery_pct = getattr(telem, "battery_remaining_pct", None)
+
     meta: dict[str, Any] = {
         "status": "success",
         "airborne": airborne,
         "frame_id": snap.frame_id,
         "image_size": [int(w), int(h)],
         "environment_mode": snap.environment_mode,
+        "vehicle_pose": vehicle_pose,
+        "battery_remaining_pct": (
+            None if not isinstance(battery_pct, (int, float)) or isinstance(battery_pct, bool) else battery_pct
+        ),
         "clearance_m": None if snap.clearance_m is None else round(snap.clearance_m, 2),
         "heading_deg": None if heading_deg is None else round(float(heading_deg), 1),
         "gimbal_yaw_deg": None if gimbal_yaw_deg is None else round(float(gimbal_yaw_deg), 1),

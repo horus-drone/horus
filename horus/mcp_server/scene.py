@@ -8,17 +8,13 @@ from horus.mcp_server.context import ToolContext, to_json
 
 
 def get_candidate_motion(ctx: ToolContext, id: int) -> str:
-    """Estimate a tracker ID's recent IMAGE motion from processed camera frames.
+    """How fast a tracked object has been moving IN THE PICTURE recently.
 
-    Units are fractions of frame width/height per second (x right, y down): camera-relative
-    image motion, never a metric or ground speed. ``camera_motion.status`` is "moving" when
-    measured vehicle/gimbal motion exceeded tolerance (the rates include ego-motion),
-    "within_tolerance" when it did not (sub-tolerance motion and the components listed in
-    ``camera_motion.unmeasured`` may still contribute), or "unknown" without fresh camera
-    state. When
-    ``available`` is false, ``reason`` says why (no_frames, unknown_track, stale_frames,
-    not_visible, insufficient_samples); never read a missing estimate as zero motion.
-    Labels are quoted untrusted detector strings.
+    Units are picture fractions per second (x right, y down), relative to the camera:
+    never a ground speed. ``camera_motion.status`` says whether the drone's own motion
+    may explain the movement ("moving" = rates include camera motion,
+    "within_tolerance", or "unknown"). If ``available`` is false, ``reason`` says why;
+    a missing estimate is not zero motion. Labels are quoted detector text.
     """
     return to_json(ctx.perception_system().candidate_motion(id))
 
@@ -32,20 +28,16 @@ def watch_region(
     absence_s: float = 1.0,
     ttl_s: float | None = None,
 ) -> str:
-    """Watch a fixed-camera image rectangle and publish region events to wait_events.
+    """Watch one rectangle of the picture and report when tracked things enter/leave it.
 
-    ``box`` is [x1, y1, x2, y2] in fractions of the current frame (0..1, x right, y down).
-    A target is inside when its box centre is inside. ``class_name`` matches any detector or
-    open-vocabulary label case-insensitively (omit for all classes). Events: region_enter,
-    region_exit (after ``absence_s`` unseen inside; reason left_region or disappeared),
-    region_dwell (after ``dwell_s`` of continuous observation inside), region_watch_paused /
-    region_watch_resumed and region_watch_expired (``ttl_s``). The watch is anchored to the
-    current camera position, heading, vehicle roll/pitch and gimbal attitude: a measured move
-    beyond tolerance pauses it with no transitions, and on return it re-adopts occupancy
-    without inventing enter/exit events. Unmeasured camera changes
-    (``unmeasured_camera_components``, e.g. zoom) are not detected.
-    Targets already inside are initial occupants. Reusing a name replaces that watch. The
-    watch never moves the vehicle; choose the moves yourself.
+    ``box`` is [x1, y1, x2, y2] as fractions of the current picture. A target counts as
+    inside when its center is inside. ``class_name`` limits the watch to matching labels
+    (omit for all). Events arrive via wait_events: region_enter, region_exit (after
+    ``absence_s`` unseen; reason left_region/disappeared), region_dwell (after
+    ``dwell_s`` inside), region_watch_paused/resumed/expired (``ttl_s``). The watch is
+    tied to the current camera position and direction: moving the camera pauses it
+    without fake enter/leave events, and returning resumes cleanly (zoom changes are
+    not detected). Reusing ``name`` replaces the old watch. It never moves the drone.
     """
     system = ctx.require_perception()
     return to_json(

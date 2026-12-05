@@ -38,8 +38,38 @@
   slope); a world restart puts the quad back at home. ArduPilot moves home to where it arms, so
   after a take-off away from home `rth` lands there; fly home with `goto` instead.
 - Unit tests run fine locally in docker; `pytest-timeout` is not installed, so always wrap them in a
-  shell `timeout` and run the suite file by file:
+  shell `timeout` and run test files one by one. Run only the targeted files for the change (see
+  "Testing: targeted by default" below):
   `timeout 900 docker run --rm -v "$PWD":/horus -w /horus --entrypoint /opt/horus-venv/bin/python horus-sim:local-s1s2-gui -m pytest -q <files>`
+
+## Agent instructions: communication vision
+
+HORUS is flown by AI agents, so how HORUS speaks to agents is part of the product. The vision:
+any agent, with no memory of earlier sessions and no knowledge of this codebase, should be able
+to pick up the drone board tools and fly safely and confidently, in any setting (a real drone
+outdoors, a test world, indoors), from the instructions and tool descriptions alone.
+
+Rules for every agent-facing text (MCP server instructions, commander and crew prompts, the
+flight guide, tool descriptions, and guidance carried inside tool results):
+
+- Plain and short: everyday words over jargon, one idea per sentence or bullet, only as long
+  as the job needs. Define a term the first time it is needed, or use a plainer word instead
+  (say "the tracker", not an internal model name; "direct distance from the camera", not
+  unexplained "slant"; "metres from home", not an unexplained frame acronym).
+- General, never mission-specific: describe the drone, the camera, coordinates and the tool
+  contract. Never write instructions for one particular target, place, scene or past flight,
+  and never name a past mission or its date in agent-facing text. Lessons from a flight belong
+  here in CLAUDE.md (generalized), in `PLAN.md` status history, or in tests, not in prompts.
+- Self-contained: assume the reader sees only the tool list, these texts and tool results.
+  State units, coordinate frames, angles and what each result field means, every time it
+  matters. Generic call shapes (tool name plus arguments) are fine; worked stories are not.
+- Safety first and consistent: the same safety rules (for example never land or fly home
+  unless asked, one move at a time, be sure before flying to a lock, stop after success) must
+  read the same everywhere they appear. When a contract changes, update every surface in the
+  same change: `horus/mcp_server/guidance.py`, tool docstrings in `horus/mcp_server/`, result
+  texts in `horus/autonomy/skills.py`, and the tests that pin the wording.
+- Say what to do next: errors and unusual statuses should tell the agent the concrete next
+  action (what to call, with what), not just what went wrong.
 
 ## Architecture and plan
 
@@ -65,8 +95,8 @@
 - Never touch the lecture deliverables `docs/course/` and `docs/paf/`, or `annotated.jpg`,
   `omp-session-*.html`, `models/`, `data/`, `runs/`, `.venv-host/`.
 - Team rule (2026-11-30, amended): a change you are sure of, have tested yourself, and that passes
-  all tests (the unit suite file by file as above, plus `npm run build` in `ui/` when the UI
-  changed) goes straight to `main` with no PR, but only after verification: show the user the
+  the targeted tests for the areas it touches (see "Testing: targeted by default" below; plus
+  `npm run build` in `ui/` when the UI changed) goes straight to `main` with no PR, but only after verification: show the user the
   uncommitted changes and how they were verified, and ask the user to confirm before committing.
   Never commit or push to any branch (including `main`) before the user has verified and
   approved. Open a PR only when you want a review or are unsure, and merge your own PR yourself
@@ -77,3 +107,41 @@
   for the user's approval. Do not comment first and report afterwards.
 - Work with many atomic items runs as a seref_loop ledger `LOOP_<SLUG>.md` (see `PLAN.md`,
   "How to run a phase as a loop"); `LOOP_DIAGRAM_ALIGN.md` is the worked example.
+
+## Testing: targeted by default
+
+- Run only the tests that cover the code you changed. Before running anything, map each
+  changed file to its test file(s) (for example `horus/autonomy/skills.py` and
+  `horus/mcp_server/autonomy.py` to `tests/test_autonomy_agent_grounding.py`) and run those,
+  file by file with a shell `timeout` as above.
+- Do not run the full test suite by default. It is slow, and a green full run mostly re-proves
+  code the change never touched. Run the full suite only when the change is cross-cutting
+  (shared contracts, tool schemas or roles, safety guards, executor or flight-core behaviour),
+  when targeted runs leave a real doubt about wider breakage, when preparing a release, or
+  when the user explicitly asks for it. Say which files you ran and why the rest were skipped.
+- New or changed behaviour needs a targeted test in the file that already covers that area;
+  if the failing part of a mission or bug was tooling or instructions, test that layer (the
+  MCP tools and prompts), not only the internals below it.
+
+## Flight lessons for agents
+
+General lessons for flying with the tools, independent of any one mission:
+
+- Chain read-only geometry on ONE inspected frame: `capture_snapshot` pins its frame for
+  90 s, so `zoom_frame` -> `measure_distance(point, frame_id)` -> `lock_target(point,
+  frame_id)` on that same id needs no re-capture. `stale_frame` means the frame truly
+  expired, not merely that the live camera advanced.
+- A zoom's `distance_m`/`world_pose` describe the depth sampled at `measured_point_norm`
+  (the inspected point), and a zoom `lock_point` is only that inspected point. Map the
+  target's own crop center through `crop_norm` before locking; never lock a point that
+  sits on a neighbouring object instead of the target.
+- `no_lock` is never a lock: `lock.track_id` is null there. For a too-small mask, fly the
+  result's `fly_closer` suggested goto (bounded, about half the estimated horizontal
+  distance) only after a zoom confirmed the identity, then re-capture and re-lock.
+- Distances named `distance_m` in lock/approach results are line-of-sight slant; approach
+  stop bands are horizontal. Report `horizontal_distance_m` and expect slant to read
+  larger at altitude even on a correct stop.
+- A failed lock moves neither drone nor gimbal (same-frame points stay valid); an accepted
+  lock aims the gimbal at the target, so re-capture before reusing points read earlier.
+- `capture_snapshot` now reports `vehicle_pose` (the frame's capture pose) and battery;
+  use them instead of a separate `get_state` round trip when sizing a leg from a frame.

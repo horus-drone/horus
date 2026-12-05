@@ -49,6 +49,7 @@ class _FakeVision:
         self._clearance_m = clearance_m
         self.lock_calls: list[dict] = []
         self.frame_lookups: list[int] = []
+        self._pinned: dict[int, VisionSnapshot] = {}
         self._snap = VisionSnapshot(
             frame_id=7,
             timestamp=time.monotonic(),
@@ -145,6 +146,14 @@ class _FakeVision:
             return None
         return self._snap.bgr_frame, self._snap.depth_map_m
 
+    def get_snapshot_by_id(self, frame_id: int):
+        fid = int(frame_id)
+        if fid in self._pinned:
+            return self._pinned[fid]
+        if fid == int(self._snap.frame_id):
+            return self._snap
+        return None
+
     def clear_lock(self) -> None:
         self._locked = None
         self._snap.locked_target = None
@@ -164,7 +173,12 @@ class _FakeVision:
         return self._snap
 
     def pin_frame(self, frame_id: int) -> bool:
-        return True
+        fid = int(frame_id)
+        if fid == int(self._snap.frame_id) and fid not in self._pinned:
+            import dataclasses
+
+            self._pinned[fid] = dataclasses.replace(self._snap)
+        return fid in self._pinned or fid == int(self._snap.frame_id)
 
     def stats(self) -> dict:
         return {
@@ -360,7 +374,8 @@ def test_lock_target_rejects_a_few_pixel_seed_and_flies_nothing() -> None:
     vision = _TinySeedVision()
     flight = FakeFlight(Pose(0.0, 0.0, 2.0))
     ctrl = AutonomyFlightController(flight, environment_mode="outdoor")
-    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl)  # type: ignore[arg-type]
+    gimbal = FakeGimbal(0.0)
+    skills = AutonomySkills(vision, AgentGroundingProvider(), ctrl, gimbal=gimbal)  # type: ignore[arg-type]
     try:
         res = skills.lock_target(point=[0.5, 0.5], description="distant person")
         assert res["status"] == "no_lock"
@@ -368,6 +383,19 @@ def test_lock_target_rejects_a_few_pixel_seed_and_flies_nothing() -> None:
         assert res["lock"]["seed_box_px"] == [3.0, 4.0]
         assert "too small" in res["message"]
         assert vision.locked_target() is None
+        # A rejected seed carries no usable identity and does not aim the gimbal: the
+        # inspected frame's points stay valid for a retry on the same frame.
+        assert res["lock"]["track_id"] is None
+        assert res["lock"]["tracker_state"] == "no_lock"
+        assert res["lock"]["active"] is False
+        assert gimbal.points == []
+        # The seed is 30 m out at frame center on a north-facing hover, so the suggested
+        # leg is capped at the 8 m bounded-leg limit, holding altitude.
+        hint = res["fly_closer"]
+        assert hint["estimated_horizontal_distance_m"] == 30.0
+        assert hint["suggested_travel_m"] == 8.0
+        assert hint["suggested_goto"] == {"north_m": 8.0, "east_m": 0.0, "up_m": 2.0}
+        assert "goto(north_m=8.0" in res["message"]
 
         # The one-call approach must refuse the same seed instead of flying to pavement.
         res2 = skills.approach_target(
@@ -721,7 +749,7 @@ def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path) -> None:
         meta_no_img = json.loads(blocks_no_img[0].text)
         assert meta_no_img["status"] == "success"
 
-        # A stale inspected frame is refused instead of measuring the live frame silently.
+        # A never-retained frame is refused instead of measuring the live frame silently.
         stale = await autonomy_tools.measure_distance(ctx, point=[0.5, 0.5], frame_id=6)
         stale_meta = json.loads(stale[0].text)
         assert stale_meta["status"] == "stale_frame"
@@ -730,6 +758,20 @@ def test_measure_distance_mcp_tool_and_fallbacks(tmp_path: Path) -> None:
             ctx, point=[0.5, 0.5], frame_id=7, include_image=False
         )
         assert json.loads(fresh[0].text)["status"] == "success"
+
+        # The streaming case from the 2026-12-05 flight: the camera has advanced past the
+        # inspected frame (frame 7 pinned by the calls above, live frame now 8), and
+        # measure_distance must still measure the pinned inspected frame, not refuse it
+        # for not being the live frame.
+        cmm.vision.pin_frame(7)
+        cmm.vision._snap.frame_id = 8
+        pinned = await autonomy_tools.measure_distance(
+            ctx, point=[0.5, 0.5], frame_id=7, include_image=False
+        )
+        pinned_meta = json.loads(pinned[0].text)
+        assert pinned_meta["status"] == "success"
+        assert pinned_meta["frame_id"] == 7
+        assert pinned_meta["measurements"][0]["distance_m"] == 4.0
 
         # zoom_frame returns the same frame magnified and maps the crop back to the original.
         assert "zoom_frame" in tools
@@ -780,6 +822,8 @@ def test_approach_target_returns_immediately_when_the_lock_is_already_in_the_sto
         assert res["lock"]["distance_m"] == 2.0
         assert "Do NOT fly a new search leg" in res["next"]
         assert res["lock"]["world_pose"] is not None
+        # Confirmation geometry is structured data, not only numbers inside the next text.
+        assert res["lock"]["bbox_norm"] == lock["lock"]["bbox_norm"]
     finally:
         ctrl.close()
 

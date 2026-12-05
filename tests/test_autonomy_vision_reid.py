@@ -59,6 +59,13 @@ def test_pinned_agent_frame_survives_live_ring_eviction() -> None:
     assert np.array_equal(got[0], frame)
     assert got[1] is depth
     assert engine.get_frame_by_id(8) is None
+    # Snapshot lookup serves the same retained frame (ring-only pin: rebuilt metadata),
+    # and refuses ids that were never retained.
+    snap = engine.get_snapshot_by_id(7)
+    assert snap is not None and snap.frame_id == 7
+    assert np.array_equal(snap.bgr_frame, frame)
+    assert snap.depth_map_m is depth
+    assert engine.get_snapshot_by_id(8) is None
 
 
 def _template_scene(bg: int, x: int, y: int, w: int, h: int) -> np.ndarray:

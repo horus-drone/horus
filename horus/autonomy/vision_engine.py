@@ -134,6 +134,10 @@ class VisionSnapshot:
     capture_gimbal_pitch_deg: float | None = None
     capture_gimbal_yaw_deg: float | None = None
     depth_scale: float = 1.0
+    # NED vehicle pose at the instant this frame was captured (north_m, east_m, up_m).
+    # Pinned snapshots retain it so measure_distance/zoom_frame project the inspected
+    # frame's rays from where the drone WAS, not from wherever it has since moved to.
+    capture_pose: tuple[float, float, float] | None = None
 
     @property
     def objects(self) -> tuple[TrackedTarget, ...]:
@@ -1259,7 +1263,11 @@ class VisionEngine:
         self._recent_frames: deque[tuple[int, float, np.ndarray, np.ndarray | None]] = deque(maxlen=12)
         # Frames actually returned to an agent. The live ring holds <1 s at 30 fps, while an
         # agent needs the exact inspected frame seconds later when it calls lock_target.
-        self._pinned_frames: deque[tuple[int, float, np.ndarray, np.ndarray | None]] = deque(maxlen=8)
+        # Each entry also retains the full snapshot when the frame was pinned while it was
+        # the latest snapshot, so its capture attitude/pose survive alongside the pixels.
+        self._pinned_frames: deque[
+            tuple[int, float, np.ndarray, np.ndarray | None, VisionSnapshot | None]
+        ] = deque(maxlen=8)
         self._frame_counter = 0
 
         self._vision_times: deque[float] = deque(maxlen=30)
@@ -1524,14 +1532,14 @@ class VisionEngine:
         with self._lock:
             if any(p[0] == fid for p in self._pinned_frames):
                 return True
-            for recent_id, _ts, bgr, depth in reversed(self._recent_frames):
-                if recent_id == fid:
-                    self._pinned_frames.append((fid, now, bgr, depth))
-                    return True
             snap = self._latest_snapshot
             if snap is not None and int(snap.frame_id) == fid:
-                self._pinned_frames.append((fid, now, snap.bgr_frame, snap.depth_map_m))
+                self._pinned_frames.append((fid, now, snap.bgr_frame, snap.depth_map_m, snap))
                 return True
+            for recent_id, _ts, bgr, depth in reversed(self._recent_frames):
+                if recent_id == fid:
+                    self._pinned_frames.append((fid, now, bgr, depth, None))
+                    return True
         return False
 
     def get_frame_by_id(
@@ -1541,12 +1549,60 @@ class VisionEngine:
         fid = int(frame_id)
         now = time.monotonic()
         with self._lock:
-            for recent_id, ts, bgr, depth in reversed(self._pinned_frames):
+            for recent_id, ts, bgr, depth, _snap in reversed(self._pinned_frames):
                 if recent_id == fid and (now - ts) <= pinned_max_age_s:
                     return bgr, depth
             for recent_id, ts, bgr, depth in reversed(self._recent_frames):
                 if recent_id == fid and (now - ts) <= max_age_s:
                     return bgr, depth
+        return None
+
+    def get_snapshot_by_id(
+        self, frame_id: int, max_age_s: float = 8.0, *, pinned_max_age_s: float = 90.0
+    ) -> VisionSnapshot | None:
+        """Return the retained snapshot metadata for `frame_id`, or None when it has expired.
+
+        Pinned frames keep the capture attitude and pose sampled for that exact frame, so
+        geometry tools (measure_distance, zoom_frame) project the inspected frame's rays
+        with its own heading/gimbal/pose instead of the live ones. A frame retained only by
+        the short live ring has no snapshot metadata; it is rebuilt with unknown capture
+        angles (callers fall back to live values, as before) but still carries the exact
+        pixels and depth the agent inspected.
+        """
+        fid = int(frame_id)
+        now = time.monotonic()
+        with self._lock:
+            snap = self._latest_snapshot
+            if snap is not None and int(snap.frame_id) == fid:
+                return snap
+            rebuilt: VisionSnapshot | None = None
+
+            def _rebuild(ts: float, bgr: Any, depth: Any) -> VisionSnapshot:
+                return VisionSnapshot(
+                    frame_id=fid,
+                    timestamp=float(ts),
+                    bgr_frame=bgr,
+                    locked_target=self._locked_target,
+                    advisory_obstacle_m=None,
+                    clearance_m=None,
+                    depth_map_m=depth,
+                    perception_latency_ms=0.0,
+                    vision_fps=0.0,
+                    depth_fps=0.0,
+                    environment_mode=self._environment,
+                )
+
+            for recent_id, ts, bgr, depth, pinned_snap in reversed(self._pinned_frames):
+                if recent_id == fid and (now - ts) <= pinned_max_age_s:
+                    if pinned_snap is not None:
+                        return pinned_snap
+                    rebuilt = _rebuild(ts, bgr, depth)
+                    break
+            if rebuilt is not None:
+                return rebuilt
+            for recent_id, ts, bgr, depth in reversed(self._recent_frames):
+                if recent_id == fid and (now - ts) <= max_age_s:
+                    return _rebuild(ts, bgr, depth)
         return None
 
     def calibrate_depth_from_rangefinder(
@@ -2388,6 +2444,7 @@ class VisionEngine:
             capture_gimbal_pitch_deg=cap_att[1],
             capture_gimbal_yaw_deg=cap_att[2],
             depth_scale=cur_scale,
+            capture_pose=cap_pose,
         )
         with self._lock:
             if snap.locked_target is None and self._locked_target is not None:
