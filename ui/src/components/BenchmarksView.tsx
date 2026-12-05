@@ -471,8 +471,6 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
                         studioStatus={studioStatus}
                         frame={null}
                         events={[]}
-                        controlsDisabled
-                        onManualMove={() => {}}
                         bench
                         emptyLabel="Waiting for the built-in 3D spectator stream…"
                       />

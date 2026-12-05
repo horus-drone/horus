@@ -22,6 +22,8 @@ export interface Pose {
 
 export interface DroneState {
   state?: string;
+  camera_pitch_deg?: number;
+  camera_yaw_deg?: number;
   operator_lock?: boolean;
   vehicle?: {
     pose?: Pose | null;
