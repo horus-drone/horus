@@ -8,13 +8,14 @@ on:
         required: false
         default: assets-copter-4.7.1
       scope:
-        description: What to build and upload (reid-only/models-only preserve existing SITL binaries)
+        description: What to build and upload (reid-only/models-only preserve existing SITL binaries; windows-sitl rebuilds only the Windows SITL zip)
         required: false
         type: choice
         default: reid-only
         options:
           - reid-only
           - models-only
+          - windows-sitl
           - all
   push:
     tags:
@@ -74,13 +75,14 @@ jobs:
           path: out/arducopter-4.7.1-linux-aarch64.tar.gz
 
   build-windows-x86_64:
-    if: ${{ github.event_name == 'push' || inputs.scope == 'all' }}
+    if: ${{ github.event_name == 'push' || inputs.scope == 'all' || inputs.scope == 'windows-sitl' }}
     runs-on: windows-latest
     steps:
       - name: Install Cygwin toolchain for ArduPilot SITL
         uses: cygwin/cygwin-install-action@v4
         with:
-          packages: gcc-g++,make,python3,python3-pip,git,pkg-config,zlib-devel,libxml2-devel
+          # libiconv2 and libintl8 hold cygiconv-2.dll and cygintl-8.dll, which cygstdc++-6.dll imports (#48).
+          packages: gcc-g++,make,python3,python3-pip,git,pkg-config,zlib-devel,libxml2-devel,libiconv2,libintl8
       - name: Build ArduCopter.exe (Copter-4.7.1) via Cygwin
         shell: C:\cygwin\bin\bash.exe --login -eo pipefail '{0}'
         run: |
@@ -94,20 +96,30 @@ jobs:
           mkdir -p /tmp/win-pkg
           cp build/sitl/bin/arducopter.exe /tmp/win-pkg/ArduCopter.exe
           cp Tools/autotest/default_params/copter.parm /tmp/win-pkg/copter-default.parm
-          cp /usr/bin/cygwin1.dll /usr/bin/cyggcc_s-seh-1.dll /usr/bin/cygstdc++-6.dll /tmp/win-pkg/
+          cp /usr/bin/cygwin1.dll /usr/bin/cyggcc_s-seh-1.dll /usr/bin/cygstdc++-6.dll \
+            /usr/bin/cygiconv-2.dll /usr/bin/cygintl-8.dll /tmp/win-pkg/
       - name: Smoke-test standalone ArduCopter.exe and create zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          $help = & C:\cygwin\tmp\win-pkg\ArduCopter.exe --help 2>&1
-          if ($LASTEXITCODE -ne 0) { throw "ArduCopter.exe --help failed" }
           Compress-Archive -Path C:\cygwin\tmp\win-pkg\* -DestinationPath out\arducopter-4.7.1-windows-x86_64.zip -Force
+          # Test what users download: the unpacked zip, with no Cygwin directory on PATH (#48).
+          $check = Join-Path $env:RUNNER_TEMP "sitl-zip-check"
+          Expand-Archive -Path out\arducopter-4.7.1-windows-x86_64.zip -DestinationPath $check -Force
+          foreach ($name in "ArduCopter.exe", "copter-default.parm", "cygwin1.dll", "cyggcc_s-seh-1.dll",
+                            "cygstdc++-6.dll", "cygiconv-2.dll", "cygintl-8.dll") {
+            if (-not (Test-Path (Join-Path $check $name))) { throw "zip is missing $name" }
+          }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $help = & (Join-Path $check "ArduCopter.exe") --help 2>&1
+          if ($LASTEXITCODE -ne 0) { throw "ArduCopter.exe --help failed with exit code $LASTEXITCODE (-1073741515 = 0xC0000135, a DLL is missing)" }
       - uses: actions/upload-artifact@v4
         with:
           name: asset-windows-x86_64
           path: out/arducopter-4.7.1-windows-x86_64.zip
 
   bundle-onnx-models:
+    if: ${{ github.event_name == 'push' || inputs.scope != 'windows-sitl' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -152,7 +164,7 @@ jobs:
       - build-linux-aarch64
       - build-windows-x86_64
       - bundle-onnx-models
-    if: ${{ always() && needs.build-linux-x86_64.result != 'failure' && needs.build-linux-x86_64.result != 'cancelled' && needs.build-linux-aarch64.result != 'failure' && needs.build-linux-aarch64.result != 'cancelled' && needs.build-windows-x86_64.result != 'failure' && needs.build-windows-x86_64.result != 'cancelled' && needs.bundle-onnx-models.result == 'success' }}
+    if: ${{ always() && needs.build-linux-x86_64.result != 'failure' && needs.build-linux-x86_64.result != 'cancelled' && needs.build-linux-aarch64.result != 'failure' && needs.build-linux-aarch64.result != 'cancelled' && needs.build-windows-x86_64.result != 'failure' && needs.build-windows-x86_64.result != 'cancelled' && needs.bundle-onnx-models.result != 'failure' && needs.bundle-onnx-models.result != 'cancelled' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -172,7 +184,16 @@ jobs:
           if gh release view "$TAG" -R "$GH_REPO" >/dev/null 2>&1; then
             release_exists=true
             if [ "$SCOPE" != "all" ]; then
-              gh release download "$TAG" -R "$GH_REPO" -p SHA256SUMS.txt -O /tmp/existing-sums.txt || true
+              # A partial scope keeps the other assets' lines; without them the merged file would
+              # drop them, and HORUS would download those assets unverified. Stop instead.
+              if ! gh release download "$TAG" -R "$GH_REPO" -p SHA256SUMS.txt -O /tmp/existing-sums.txt; then
+                echo "::error::could not download SHA256SUMS.txt from $TAG; nothing was published"
+                exit 1
+              fi
+              if ! grep -Eq '^[0-9a-fA-F]{64}[[:space:]]' /tmp/existing-sums.txt; then
+                echo "::error::SHA256SUMS.txt in $TAG has no hash lines; nothing was published"
+                exit 1
+              fi
             fi
           fi
           python3 - <<'PY'

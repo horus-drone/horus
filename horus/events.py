@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 # Final skill-task statuses (get_task_status, task_finished events); a task never leaves them.
-TERMINAL_TASK_STATUSES = frozenset({"succeeded", "failed", "cancelled", "expired"})
+TERMINAL_TASK_STATUSES = frozenset({"succeeded", "failed", "cancelled", "expired", "blocked"})
 
 # EventBus kinds by publisher. The commander mirrors every EVENT_KINDS event to its log and the
 # GUI; other kinds (vocabulary_changed) stay on the MCP wait_events stream only.

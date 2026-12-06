@@ -53,6 +53,23 @@ class DisplayReader:
                 self._aborted_calls.add(task)
                 task.cancel()
 
+    async def _drain_inflight(self, timeout_s: float = 0.75) -> None:
+        """Let in-flight passive reads finish before the MCP transport closes.
+
+        Cancelling a tool call after the transport has started reading its response
+        can close the session's read stream first, which the MCP client reports as a
+        benign ``ClosedResourceError``. Waiting for the read to complete avoids it.
+        """
+        tasks = tuple(task for task in self._inflight if not task.done())
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=timeout_s)
+        for task in pending:
+            self._aborted_calls.add(task)
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     async def rebind(self, url: str, token: str) -> None:
         """Switch this passive display reader to a new Drone board endpoint."""
         self._url = url
@@ -68,12 +85,12 @@ class DisplayReader:
         self._token = None
         self._session = None
         self._last_error = "no active drone session"
-        self._abort_inflight()
+        # Let the run loop drain in-flight reads before it closes the transport.
         self._reconnect.set()
         try:
             await asyncio.wait_for(self._session_closed.wait(), timeout=3.0)
         except asyncio.TimeoutError:
-            pass
+            self._abort_inflight()
 
     async def run(self) -> None:
         """Hold the session open, reopening it after a failure, until cancelled."""
@@ -91,6 +108,7 @@ class DisplayReader:
                         continue
                     self._session = session
                     await self._reconnect.wait()
+                    await self._drain_inflight()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -153,6 +171,24 @@ class DisplayReader:
             raise DisplayUnavailable("list_candidates returned no image")
         try:
             metadata = tool_json(result, "list_candidates")
+        except ValueError as exc:
+            raise DisplayUnavailable(str(exc)) from exc
+        return {**metadata, "image_base64": image.data, "mime_type": image.mimeType}
+
+    async def depth_frame(self) -> dict[str, Any]:
+        """The latest colorized Depth Anything map: base64 JPEG plus its depth metadata.
+
+        Only Autonomous Vision Mode produces a depth map. The board renders it on demand, so
+        this call does no work while no depth view is connected.
+        """
+        result = await self._call("get_depth_frame", {})
+        image = next(
+            (block for block in result.content if getattr(block, "type", None) == "image"), None
+        )
+        if image is None:
+            raise DisplayUnavailable("get_depth_frame returned no image")
+        try:
+            metadata = tool_json(result, "get_depth_frame")
         except ValueError as exc:
             raise DisplayUnavailable(str(exc)) from exc
         return {**metadata, "image_base64": image.data, "mime_type": image.mimeType}

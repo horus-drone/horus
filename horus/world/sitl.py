@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import time
 from typing import Sequence
@@ -96,6 +97,55 @@ def probe_tcp_port(host: str, port: int, timeout_s: float = 0.5) -> tuple[bool, 
             except OSError as conn_exc:
                 return False, f"{type(conn_exc).__name__}: {conn_exc}"
         return False, f"{type(exc).__name__}: {exc}"
+
+
+def _windows_tcp_listeners() -> set[tuple[int, int]]:
+    """``(port, pid)`` of every listening IPv4/IPv6 TCP socket, from the Windows listener table."""
+    import ctypes
+    from ctypes import wintypes
+
+    get_table = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    listener_table = 3  # TCP_TABLE_OWNER_PID_LISTENER
+    insufficient_buffer = 122
+    # (address family, row size, offset of the port, offset of the owning pid) of
+    # MIB_TCPROW_OWNER_PID and MIB_TCP6ROW_OWNER_PID.
+    layouts = ((socket.AF_INET, 24, 8, 20), (socket.AF_INET6, 56, 20, 52))
+    listeners: set[tuple[int, int]] = set()
+    for family, row_size, port_at, pid_at in layouts:
+        size = wintypes.DWORD(0)
+        buffer = ctypes.create_string_buffer(0)
+        for _ in range(4):
+            result = get_table(buffer, ctypes.byref(size), False, int(family), listener_table, 0)
+            if result != insufficient_buffer:
+                break
+            buffer = ctypes.create_string_buffer(size.value)
+        if result != 0:
+            raise OSError(f"GetExtendedTcpTable failed with {result}")
+        (count,) = struct.unpack_from("<I", buffer, 0)
+        for row in range(count):
+            base = 4 + row * row_size
+            (port_word,) = struct.unpack_from("<I", buffer, base + port_at)
+            (pid,) = struct.unpack_from("<I", buffer, base + pid_at)
+            listeners.add((socket.ntohs(port_word & 0xFFFF), pid))
+    return listeners
+
+
+def sitl_serial_ready(host: str, port: int, pid: int | None, timeout_s: float = 0.25) -> tuple[bool, str | None]:
+    """Whether SITL process ``pid`` accepts connections on its ``--serialN tcp:<port>:wait`` port.
+
+    Cygwin ArduCopter SITL (Windows) exits as soon as its first SERIAL0 client disconnects (#48),
+    so on Windows this reads the TCP listener table and never connects. Elsewhere it is one
+    connect probe.
+    """
+    if os.name != "nt":
+        return probe_tcp_port(host, port, timeout_s=timeout_s)
+    if pid is None:
+        return False, "SITL has no process id yet"
+    try:
+        listening = (int(port), int(pid)) in _windows_tcp_listeners()
+    except OSError as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    return (True, None) if listening else (False, f"pid {pid} is not listening on tcp:{port}")
 
 
 def wait_for_tcp_port(host: str, port: int, timeout_s: float = 30.0) -> bool:
@@ -201,12 +251,25 @@ class SitlProcess:
             **popen_kwargs,  # type: ignore[arg-type]
         )
         if wait_ready:
-            if not wait_for_tcp_port("127.0.0.1", self.mavlink_port, timeout_s=timeout_s):
+            self._wait_for_serial0(self._process, timeout_s)
+        return self._process
+
+    def _wait_for_serial0(self, process: subprocess.Popen[bytes], timeout_s: float) -> None:
+        """Wait until SITL listens on SERIAL0 (without connecting on Windows); fail fast if it exits."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            code = process.poll()
+            if code is not None:
+                self.stop()
+                raise RuntimeError(f"SITL exited early with code {code}; see {self.sitl_dir / 'sitl.log'}")
+            if sitl_serial_ready("127.0.0.1", self.mavlink_port, process.pid)[0]:
+                return
+            if time.monotonic() >= deadline:
                 self.stop()
                 raise RuntimeError(
                     f"SITL did not open MAVLink tcp:127.0.0.1:{self.mavlink_port} within {timeout_s:g}s"
                 )
-        return self._process
+            time.sleep(0.1)
 
     def poll(self) -> int | None:
         return None if self._process is None else self._process.poll()

@@ -159,6 +159,22 @@ def test_person_standoff_clamp_and_readonly_autopilot_preflight(monkeypatch) -> 
     assert flight.param_set_called is False
 
 
+def test_obstacle_brake_sends_an_explicit_zero_velocity_packet() -> None:
+    now = time.monotonic()
+    flight = _MockFlightLink(alt_m=2.0)
+    flight.proximity = (DistanceSensor(0, 1.0, 0.05, 4.0, "", now),)
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    ctrl.begin_streaming(require_perception=True)
+    ctrl.set_command(0.8, 0.0, 0.0, 0.0, perception_ts=now, advisory_depth_m=5.0)
+
+    res = ctrl.tick_once(now=now + 0.05)
+
+    assert res["obstacle_braking"] is True
+    # Inside the brake envelope the forward command is explicitly zero, so ArduPilot does not
+    # coast until GUID_TIMEOUT.
+    assert flight.body_cmds[-1] == (0.0, 0.0, 0.0, 0.0)
+
+
 def test_controller_coordinates_executor_external_control() -> None:
     class _StubExecutor:
         def __init__(self) -> None:
@@ -175,6 +191,8 @@ def test_controller_coordinates_executor_external_control() -> None:
 
     ctrl.stop_and_hover()
     assert ex.calls[-1] is False
+    # The stop is an explicit zero-velocity packet, not a silent end of streaming.
+    assert flight.body_cmds[-1] == (0.0, 0.0, 0.0, 0.0)
 
     ctrl.begin_streaming(require_perception=False)
     flight.mode = "LOITER"

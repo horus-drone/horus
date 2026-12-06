@@ -82,6 +82,7 @@ class RealDroneAdapter(WorldAdapter):
                     "arrival_tolerance_m": st.arrival_tolerance_m,
                     "command_ttl_s": st.command_ttl_s,
                     "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
+                    "camera_horizontal_fov_deg": st.camera_hfov_deg,
                     "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
                     "telemetry_max_age_s": st.telemetry_max_age_s,
                     "precision_landing_stall_s": st.precision_landing_stall_s,

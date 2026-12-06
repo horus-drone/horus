@@ -266,6 +266,14 @@ class _DisplaySession:
                 _block(type="image", data="/9j/AAAA", mimeType="image/jpeg"),
                 _block(type="text", text=json.dumps({"frame_id": 4, "candidate_table": [{"id": 7}]})),
             ])
+        if name == "get_depth_frame":
+            return SimpleNamespace(isError=False, content=[
+                _block(type="image", data="/9j/AAAA", mimeType="image/jpeg"),
+                _block(type="text", text=json.dumps({
+                    "frame_id": 4, "depth_seq": 2, "depth_fps": 9.5, "max_range_m": 40.0,
+                    "environment_mode": "outdoor",
+                })),
+            ])
         if name in {"get_map_index", "get_map_tile"}:
             if arguments.get("known_version") == "v1":
                 return _text_result({"version": "v1", "unchanged": True})
@@ -1319,6 +1327,8 @@ def test_mjpeg_frame_and_spectator_streams_require_auth_and_stream_jpegs():
         # Unauthenticated rejected with 401
         unauth = await _get(app, "/api/frame/stream", {})
         assert unauth.status_code == 401
+        unauth_depth = await _get(app, "/api/depth/stream", {})
+        assert unauth_depth.status_code == 401
         unauth_spec = await _get(app, "/api/studio/spectator-stream", {})
         assert unauth_spec.status_code == 401
 
@@ -1350,14 +1360,19 @@ def test_mjpeg_frame_and_spectator_streams_require_auth_and_stream_jpegs():
 
         frame_msgs = await collect_stream("/api/frame/stream")
         app.event_hub._closed = False
+        depth_msgs = await collect_stream("/api/depth/stream")
+        app.event_hub._closed = False
         spec_msgs = await collect_stream("/api/studio/spectator-stream")
         reader.cancel()
         await asyncio.gather(reader, return_exceptions=True)
-        return frame_msgs, spec_msgs
+        return frame_msgs, depth_msgs, spec_msgs
 
-    frame_msgs, spec_msgs = asyncio.run(exercise())
+    frame_msgs, depth_msgs, spec_msgs = asyncio.run(exercise())
     assert frame_msgs[0]["status"] == 200
     assert any(b"X-Horus-Meta:" in m.get("body", b"") for m in frame_msgs[1:])
+    assert depth_msgs[0]["status"] == 200
+    assert any(b'"depth_fps":9.5' in m.get("body", b"") for m in depth_msgs[1:])
+    assert any(b'"depth_seq":2' in m.get("body", b"") for m in depth_msgs[1:])
     assert spec_msgs[0]["status"] == 200
     assert any(b"--horusframe" in m.get("body", b"") for m in spec_msgs[1:])
 

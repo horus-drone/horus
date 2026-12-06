@@ -8,6 +8,7 @@ import time
 
 import httpx
 import numpy as np
+import pytest
 
 from horus.commander.server import create_app
 from horus.config import HorusConfig
@@ -142,6 +143,9 @@ class _FakeVision:
         self._snap.locked_target = self._locked
         return self._snap
 
+    def pin_frame(self, frame_id: int) -> bool:
+        return True
+
     def stats(self) -> dict:
         return {
             "vision_fps": 42.0,
@@ -172,7 +176,11 @@ class _DummyExecutor:
 
 
 def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Path, monkeypatch) -> None:
+    from horus.autonomy.skills import AutonomySkills
+
     monkeypatch.setattr(ControlModeManager, "readiness", lambda self: {"ready": True})
+    # The fake airframe does not move, so skip the real 90-degree turn waits between panorama views.
+    monkeypatch.setattr(AutonomySkills, "_yaw_step", lambda self, cancel, step: None)
     store = StudioSettingsStore(tmp_path)
     flight = FakeFlight(mode="GUIDED", armed=True)
     bus = EventBus()
@@ -217,6 +225,7 @@ def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Pat
             assert la["status"] == "success"
             assert la["cloud_calls"] == 0
             assert len(la["views"]) == 4
+            assert all("frame_id" in view for view in la["views"])
             assert grounding.calls_mission == calls_before
 
             # Switch back to Classic Mode
@@ -231,7 +240,13 @@ def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Pat
     mgr.close()
 
 
-def test_locate_not_found_panorama_wall_skip_stall_and_reanchor(tmp_path: Path) -> None:
+def test_locate_not_found_panorama_wall_skip_stall_and_reanchor(tmp_path: Path, monkeypatch) -> None:
+    from horus.autonomy import skills as skills_module
+    from horus.autonomy.skills import AutonomySkills
+
+    # The fake airframe does not move: skip panorama turn waits and shorten the stall window.
+    monkeypatch.setattr(AutonomySkills, "_yaw_step", lambda self, cancel, step: None)
+    monkeypatch.setattr(skills_module, "APPROACH_STALL_WINDOW_S", 0.25)
     flight = FakeFlight(mode="GUIDED", armed=True)
     vision = _FakeVision()
     ctrl = AutonomyFlightController(flight, environment_mode="outdoor")
@@ -297,7 +312,7 @@ def test_locate_not_found_panorama_wall_skip_stall_and_reanchor(tmp_path: Path) 
         assert res_stall["status"] == "stalled"
         assert res_stall.get("snapshot_jpeg", b"").startswith(b"\xff\xd8\xff")
 
-        # 4. Mid-flight verify mismatch triggers immediate locate_target re-anchor
+        # 4. Three consecutive mid-flight verify mismatches trigger one locate_target re-anchor
         vision.clear_lock()
         verify_count = 0
         locate_calls = 0
@@ -315,7 +330,7 @@ def test_locate_not_found_panorama_wall_skip_stall_and_reanchor(tmp_path: Path) 
             return VerifyTargetResult(match=False, confidence=0.9, reason="drifted", provider="moondream")
 
         g_re = MockGroundingProvider(locate_fn=_locate_ok, verify_fn=_verify_reject)
-        skills_re = AutonomySkills(vision, g_re, ctrl, verify_interval_s=0.15, reanchor_cooldown_s=0.15)  # type: ignore[arg-type]
+        skills_re = AutonomySkills(vision, g_re, ctrl, verify_interval_s=0.08, reanchor_cooldown_s=0.08)  # type: ignore[arg-type]
         vision._locked = TrackedTarget(
             track_id=1,
             description="person in red shirt",
@@ -371,7 +386,7 @@ def test_robotics_dual_loop_gimbal_lock_and_coupled_body_yaw(tmp_path: Path) -> 
 
         t = threading.Thread(target=_bg, daemon=True)
         t.start()
-        time.sleep(0.25)
+        time.sleep(0.9)
         skills.stop_and_hover()
         t.join(timeout=2.0)
 
@@ -420,7 +435,8 @@ def test_studio_system_prompt_endpoint_and_immediate_live_update(tmp_path: Path)
             assert g1.status_code == 200
             d1 = g1.json()
             assert d1["custom_autonomy"] is None
-            assert "DAM4SAM" in d1["default_autonomy"]
+            assert "HORUS drone" in d1["default_autonomy"]
+            assert "capture_snapshot" in d1["default_autonomy"]
 
             custom = "Custom autonomy prompt: search high before descending."
             p1 = await client.put(
@@ -571,7 +587,7 @@ class _OutOfViewVision(_FakeVision):
         return t
 
 
-def test_approach_holds_still_while_out_of_view_and_times_out_cleanly(
+def test_approach_refuses_an_out_of_view_seed_instead_of_flying(
     tmp_path: Path, monkeypatch
 ) -> None:
     from horus.autonomy import skills as skills_module
@@ -584,7 +600,6 @@ def test_approach_holds_still_while_out_of_view_and_times_out_cleanly(
     body_cmds: list[tuple[float, float, float, float]] = []
     flight.set_velocity_body = lambda vx, vy, vz, yr=0.0: body_cmds.append((vx, vy, vz, yr))  # type: ignore[attr-defined]
 
-    # When OUT_OF_VIEW_TIMEOUT_S expires, not_found re-anchor falls through to target_lost
     missed = LocateTargetResult(found=False, reason="not in view", provider="moondream")
     grounding = MockGroundingProvider(locate_fn=lambda _j, _d: missed)
 
@@ -592,7 +607,6 @@ def test_approach_holds_still_while_out_of_view_and_times_out_cleanly(
     ctrl.start()
     try:
         skills = AutonomySkills(vision, grounding, ctrl, hfov_deg=100.0, verify_interval_s=0.0)  # type: ignore[arg-type]
-        started = time.monotonic()
         res = skills.approach_target(
             point=[0.5, 0.5],
             description="person in blue",
@@ -600,13 +614,12 @@ def test_approach_holds_still_while_out_of_view_and_times_out_cleanly(
             timeout_s=5.0,
             environment="outdoor",
         )
-        elapsed = time.monotonic() - started
 
-        assert res["status"] == "target_lost"
-        assert elapsed >= 0.55
-        # Zero VLM calls until timeout; every streamed setpoint while out_of_view is zero hold.
-        assert res["cloud_calls"] <= 1
-        assert body_cmds, "the controller streamed while out_of_view"
+        # A seed SAM 2.1 cannot confirm must fail loudly and fly nothing.
+        assert res["status"] == "no_lock"
+        assert res["cloud_calls"] == 0
+        assert "Nothing is flying" in res["message"]
+        # The controller may stream zero holds, but it must never command motion.
         assert all(cmd == (0.0, 0.0, 0.0, 0.0) for cmd in body_cmds)
         assert vision.locked_target() is None
     finally:
@@ -643,7 +656,7 @@ def test_approach_gimbal_uses_full_travel_not_a_45_degree_clamp(tmp_path: Path) 
 
         t = threading.Thread(target=_bg, daemon=True)
         t.start()
-        time.sleep(0.2)
+        time.sleep(1.6)
         skills.stop_and_hover()
         t.join(timeout=2.0)
 
@@ -751,22 +764,25 @@ def test_world_frame_gimbal_stabilizes_under_stale_frames_and_body_yaw() -> None
 
         th = threading.Thread(target=_bg, daemon=True)
         th.start()
-        time.sleep(0.12)
-        first_yaw = gimbal.points[0][1]
-        # Body yaws +15 deg toward the target and gimbal has already moved +10 deg, while frame_id is still stale!
-        flight._telemetry.heading_deg = 15.0  # type: ignore[attr-defined]
-        gimbal.report(-15.0, 0.0, 10.0)
-        time.sleep(0.18)
+        time.sleep(0.30)
+        # Body yaws +15 deg toward the target at a realistic 30 deg/s while
+        # frame_id is still stale: the gimbal must counter-rotate smoothly
+        # by the same amount, never double-integrating the stale pixel error.
+        for step in range(1, 11):
+            flight._telemetry.heading_deg = float(step * 15 // 10)  # type: ignore[attr-defined]
+            time.sleep(0.05)
+        time.sleep(0.60)
         skills.stop_and_hover()
         th.join(timeout=2.0)
 
-        # Gimbal must track world ray cleanly: initial ~ +20 deg, then counter-rotate down to ~ +5 deg
-        # (never jumping up to 10 + 20 = 30+ deg from double integration!)
-        max_cmd_yaw = max(y for _p, y in gimbal.points)
-        min_cmd_yaw = min(y for _p, y in gimbal.points)
-        assert 15.0 <= first_yaw <= 25.0
-        assert max_cmd_yaw <= first_yaw + 1.5
-        assert min_cmd_yaw < first_yaw - 10.0
+        yaws = [y for _p, y in gimbal.points]
+        assert len(yaws) >= 5
+        steps = [abs(yaws[i] - yaws[i - 1]) for i in range(1, len(yaws))]
+        assert max(steps) <= 3.5, f"gimbal yaw stepped instantly: {yaws}"
+        # No double integration: never jumps to stale-error + body-yaw sums.
+        assert max(yaws) <= 25.0
+        # Counter-rotation happened: final yaw settles near world 20 deg minus body 15 deg.
+        assert 2.0 < yaws[-1] < 12.0
     finally:
         ctrl.close()
 
@@ -955,6 +971,22 @@ def test_critically_damped_gimbal_eliminates_shake_under_quantized_heading_and_j
         ctrl.close()
 
 
+def test_servo_axis_ramps_without_instant_jumps_or_overshoot() -> None:
+    from horus.autonomy.skills import _servo_axis_deg
+
+    cmd = 0.0
+    vel = 0.0
+    positions: list[float] = []
+    for _ in range(400):
+        cmd, vel = _servo_axis_deg(cmd, vel, 30.0, 0.05, max_vel_deg_s=45.0, max_acc_deg_s2=120.0)
+        positions.append(cmd)
+    steps = [abs(b - a) for a, b in zip(positions, positions[1:])]
+    assert max(steps) <= 45.0 * 0.05 + 1e-9
+    assert max(positions) <= 30.001
+    assert all(b >= a - 1e-9 for a, b in zip(positions, positions[1:]))
+    assert positions[-1] == pytest.approx(30.0, abs=0.05)
+
+
 def test_high_altitude_approach_uses_horizontal_distance_without_overflying() -> None:
     """At 5.0 m altitude looking -58 deg down, slant=4.8 m > 3.0 m but horiz=2.54 m: must descend, not fly past."""
     from horus.flight import Pose
@@ -1061,3 +1093,19 @@ def test_approach_target_max_travel_checkpoint_preserves_lock() -> None:
     finally:
         stop.set()
         ctrl.close()
+
+
+def test_world_pose_from_ray_projects_the_fused_target_ray():
+    from horus.autonomy.skills import _world_pose_from_ray
+    from horus.flight import Pose
+
+    pose = Pose(10.0, 20.0, 3.0)
+    # Level, 5 m due north: the target chest is 5 m north at the drone's altitude.
+    assert _world_pose_from_ray(pose, 5.0, 0.0, 0.0) == {
+        "north_m": 15.0, "east_m": 20.0, "up_m": 3.0,
+    }
+    # A 10 m ray due east, 45 deg down: 7.07 m east and 7.07 m below the drone.
+    assert _world_pose_from_ray(pose, 10.0, 90.0, -45.0) == {
+        "north_m": 10.0, "east_m": 27.07, "up_m": -4.07,
+    }
+    assert _world_pose_from_ray(None, 5.0, 0.0, 0.0) is None

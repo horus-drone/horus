@@ -14,6 +14,21 @@ from horus.world.textures import generate_scene_textures, write_png
 
 SCENE_NAMES = ("indoor_sar", "forest_sar", "urban_plaza", "procedural")
 
+# Built-in 3D drone camera: MuJoCo renders 640x480 with an 85 degree vertical FOV.
+# HORUS uses the matching horizontal FOV (101.4006 degrees) for depth scale,
+# bearings, and world projection, so this is its single source.
+DRONE_CAMERA_FOVY_DEG = 85.0
+DRONE_CAMERA_WIDTH = 640
+DRONE_CAMERA_HEIGHT = 480
+DRONE_CAMERA_HFOV_DEG = math.degrees(
+    2.0
+    * math.atan(
+        math.tan(math.radians(DRONE_CAMERA_FOVY_DEG) / 2.0)
+        * DRONE_CAMERA_WIDTH
+        / DRONE_CAMERA_HEIGHT
+    )
+)
+
 # Canonical Tag36h11 ID 0 fallback bitmap (10x10 with 1px white border -> 8x8 tag, 6x6 data)
 # Used only if cv2.aruco is unavailable; otherwise cv2.aruco generates the exact marker.
 _TAG36H11_ID0_FALLBACK = np.array(
@@ -340,7 +355,7 @@ def _quad_body_mjcf(home_pose: tuple[float, float, float]) -> str:
       <site name="tof_back_left" pos="-0.035 -0.035 0" zaxis="-0.707107 -0.707107 0"/>
       <site name="tof_front_left" pos="-0.035 0.035 0" zaxis="-0.707107 0.707107 0"/>
       <site name="tof_down" pos="0 0 -0.05" zaxis="0 0 -1"/>
-      <camera name="drone_cam" pos="0 0.155 -0.052" fovy="85" euler="90 0 0"/>
+      <camera name="drone_cam" pos="0 0.155 -0.052" fovy="{DRONE_CAMERA_FOVY_DEG:g}" euler="90 0 0"/>
     </body>
     <camera name="spectator_cam" pos="-2.6 -3.2 2.2" xyaxes="0.78 -0.62 0 0.28 0.35 0.89" fovy="65"/>"""
 
@@ -636,8 +651,7 @@ def _forest_sar_scene() -> tuple[str, str, str, MapData]:
     <global offwidth="640" offheight="480"/>
     <quality shadowsize="4096" offsamples="4"/>
     <headlight ambient="0.20 0.22 0.25" diffuse="0.30 0.30 0.30" specular="0.06 0.06 0.06"/>
-    <rgba haze="0.72 0.82 0.90 1"/>
-    <map fogstart="0.45" fogend="1.8" znear="0.0004" zfar="5.0"/>
+    <map znear="0.0004" zfar="5.0"/>
     """
     conifers = [
         (5.5, 6.0, 5.4), (-6.0, 5.0, 6.0), (8.5, -3.5, 5.2), (-7.5, -5.0, 5.8),
@@ -761,8 +775,7 @@ def _urban_plaza_scene() -> tuple[str, str, str, MapData]:
     <global offwidth="640" offheight="480"/>
     <quality shadowsize="4096" offsamples="4"/>
     <headlight ambient="0.22 0.23 0.25" diffuse="0.32 0.32 0.32" specular="0.08 0.08 0.08"/>
-    <rgba haze="0.78 0.82 0.86 1"/>
-    <map fogstart="0.45" fogend="1.8" znear="0.0004" zfar="5.0"/>
+    <map znear="0.0004" zfar="5.0"/>
     """
     buildings = [
         ("bldg_nw", -12.0, 15.0, 4.5, 4.5, 9.5, "glass_mat", "0.14 0.42 0.62 1"),
@@ -911,8 +924,7 @@ def _procedural_scene(seed: int) -> tuple[str, str, str, MapData]:
     <global offwidth="640" offheight="480"/>
     <quality shadowsize="4096" offsamples="4"/>
     <headlight ambient="0.20 0.22 0.25" diffuse="0.30 0.30 0.30" specular="0.06 0.06 0.06"/>
-    <rgba haze="0.74 0.83 0.92 1"/>
-    <map fogstart="0.45" fogend="1.8" znear="0.0004" zfar="5.0"/>
+    <map znear="0.0004" zfar="5.0"/>
     """
     geoms = [
         '<light name="sun" pos="-16 14 26" dir="0.46 -0.35 -0.81" directional="true" diffuse="0.98 0.92 0.80" specular="0.25 0.25 0.20" castshadow="true"/>',

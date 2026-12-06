@@ -197,16 +197,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     configure_logging(component="grounder")
     install_unhandled_exception_hooks("horus.grounder")
     backend = create_backend(args.model, args.threads)
-    _LOG.info("Loading %s on CPU with %d Torch threads", backend.model_id, args.threads)
+    _LOG.info("Loading %s with automatic accelerator selection", backend.model_id)
     backend.load(warmup=True)
     server = make_server(args.host, args.port, backend)
-    _LOG.info("Grounder ready at http://%s:%d using %s", args.host, args.port, backend.model_id)
+    _LOG.info(
+        "Grounder ready at http://%s:%d using %s on %s",
+        args.host,
+        args.port,
+        backend.model_id,
+        getattr(backend, "_device", "cpu"),
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         _LOG.info("Stopping grounder")
     finally:
         server.server_close()
+        unload = getattr(backend, "unload", None)
+        if callable(unload):
+            unload()
     return 0
 
 

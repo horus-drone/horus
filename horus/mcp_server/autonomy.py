@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from horus.mcp_server.context import ToolContext, to_json
 from horus.autonomy.skills import COORD_GUIDE_TEXT
-from horus.autonomy.vision_engine import render_target_snapshot_jpeg
+from horus.autonomy.vision_engine import render_target_snapshot_jpeg, wrap_angle_deg
 
 
 def _wrong_mode_response() -> list[Any]:
@@ -35,9 +35,16 @@ def _format_skill_result(result: dict[str, Any]) -> list[Any]:
 
     payload = dict(result)
     jpeg = payload.pop("snapshot_jpeg", None)
+    # Per-tile panorama pictures (look_around include_tiles): each tile is its own
+    # image block in views[] order, after the panorama, before the JSON text.
+    tile_jpegs = payload.pop("tile_jpegs", None)
     blocks: list[Any] = []
     if isinstance(jpeg, (bytes, bytearray)) and len(jpeg) > 0:
         blocks.append(Image(data=bytes(jpeg), format="jpeg"))
+    if isinstance(tile_jpegs, (list, tuple)):
+        for tile in tile_jpegs:
+            if isinstance(tile, (bytes, bytearray)) and len(tile) > 0:
+                blocks.append(Image(data=bytes(tile), format="jpeg"))
     blocks.append(TextContent(type="text", text=to_json(payload)))
     return blocks
 
@@ -50,7 +57,7 @@ def _require_autonomy(ctx: ToolContext):
 
 
 async def set_environment_mode(ctx: ToolContext, mode: Literal["indoor", "outdoor"]) -> str:
-    """Switch between Indoor and Outdoor depth & safety profiles (0.9 m/s indoor, 2.2 m/s outdoor)."""
+    """Switch the depth and safety profile: indoor (slow, tight) or outdoor (faster, wider)."""
     mgr = _require_autonomy(ctx)
     if mgr is None:
         return to_json({
@@ -71,8 +78,21 @@ async def look_around(
     num_views: int = 4,
     pitch_deg: float = -15.0,
     environment: Literal["indoor", "outdoor"] | None = None,
+    include_tiles: bool = True,
 ) -> list[Any]:
-    """Capture a labeled 2x2 360-degree 4-photo compass panorama (0 cloud spotter calls) with Depth Anything V2 clearances."""
+    """Capture a labeled 4-view (2x2) compass panorama in one call.
+
+    Each `views[]` entry reports its own `frame_id`, compass heading and
+    `tile_origin_px`/`tile_size_px`; pass that frame_id to `zoom_frame` to inspect a tile
+    without turning back. The stitched panorama itself has no frame_id. The result also
+    reports the start/end heading and drift: a target in one tile is not in the live
+    picture after the panorama turns back, so the easiest next step is
+    `look(pitch_deg=-25, heading_deg=<that view's heading_deg>)`, then
+    `capture_snapshot()` and lock in that normal picture. By default each tile is also
+    returned as its own picture (after the panorama, in `views[]` order), so points can
+    be read directly in a tile picture instead of converting stitched-panorama
+    coordinates; pass `include_tiles=False` to save the extra pictures.
+    """
     mgr = _require_autonomy(ctx)
     if mgr is None:
         return _wrong_mode_response()
@@ -81,6 +101,7 @@ async def look_around(
         num_views,
         pitch_deg,
         environment,
+        include_tiles,
     )
     return _format_skill_result(res)
 
@@ -91,21 +112,34 @@ async def lock_target(
     bbox: list[float] | None = None,
     description: str = "target",
     box_size: float | None = None,
-    coord_space: Literal["auto", "norm", "0_1000", "pixels"] = "auto",
+    coord_space: Literal["norm", "0_1000", "pixels"] = "norm",
     frame_id: int | None = None,
     environment: Literal["indoor", "outdoor"] | None = None,
     candidate_id: int | None = None,
 ) -> list[Any]:
-    """Hold a target lock without flying.
+    """Start tracking a target at `point`, `bbox`, or `candidate_id`, without flying. First step of a find.
 
-    Pass normalized `[0.0..1.0]` coordinates read from `capture_snapshot` (x: 0=left..1=right,
-    y: 0=top..1=bottom), or choose `coord_space="0_1000"` / `"pixels"`. In GTA, you can pass
-    `candidate_id` from the snapshot or `scan_candidates` instead. Include that image's `frame_id`
-    when using coordinates or an id from an earlier image.
+    Send the snapshot's `frame_id` and `coord_space="norm"` (or `candidate_id` from the
+    snapshot/scan_candidates when game-truth candidates are available). On "success", keep
+    `lock.track_id` for approach_target, and check the returned picture: the box must
+    hold only the target. `lock.slant_distance_m` is the direct camera-to-target
+    distance (`lock.distance_m` is its alias) and `lock.horizontal_distance_m` the
+    ground estimate for stop bands. Lock from far away is fine (approach_target corrects the rough
+    distance), but only when you are SURE it is the right thing - enlarge it with
+    zoom_frame first when small or unclear. A box covering something else means: fly
+    closer and lock again, do not approach.
 
-    Usually you do not need this call: to fly to a target, pass the same `point` (or `bbox`) straight
-    to `approach_target`, `follow_target` or `orbit_target` and the skill locks, flies and re-acquires
-    in one call. Use `lock_target` only when you want a lock to survive until a later move.
+    On "no_lock" nothing is locked (`lock.track_id` is null, nothing flies): the
+    tracker saw no clear outline, or it was too small, or the mask changed size by
+    4x or more between your inspected frame and the live frame (`seed_suspect_forward`
+    - the camera had turned away from the inspected picture, so the live mask is a
+    different object; point the camera back, capture, and lock there). For too small, `fly_closer`
+    suggests one short goto leg toward the target (use it only when the identity is
+    confirmed). A failed lock moves neither drone nor camera, so points from the same
+    picture stay valid; a successful lock turns the camera, so capture a new picture
+    before reusing old points. When your frame is not the live frame, the returned
+    picture is the live one (`returned_image_is_seed_frame` is false): verify the box
+    in that live picture holds only the target before approaching.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -131,13 +165,10 @@ async def locate_and_lock(
     scan_360: bool = True,
     environment: Literal["indoor", "outdoor"] | None = None,
 ) -> list[Any]:
-    """Find a target matching `description` with the active Visual Spotter and hold a lock.
+    """Ask the visual spotter to find `description` and lock it.
 
-    Pass the full natural-language target description in `description` (e.g. "person in red shirt").
-    On miss during 360 search, returns `status == "not_found"` with a 2x2 compass panorama JPEG and
-    per-heading Depth Anything V2 clearances so you can explore via `move`, `goto`, `turn`, or `look`.
-    This needs an external Visual Spotter (Moondream/Gemini/Local). In Agent Vision mode it does not
-    search: it returns `status == "needs_agent_point"` with a coordinate-grid frame for you to spot.
+    Returns `success` with a lock, `not_found` with a panorama for manual search, or
+    `needs_agent_point` in agent-vision mode (spot and lock the returned image yourself).
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -162,27 +193,23 @@ async def approach_target(
     environment: Literal["indoor", "outdoor"] | None = None,
     point: list[float] | None = None,
     bbox: list[float] | None = None,
-    coord_space: Literal["auto", "norm", "0_1000", "pixels"] = "auto",
+    coord_space: Literal["norm", "0_1000", "pixels"] = "norm",
+    frame_id: int | None = None,
     max_distance_m: float | None = None,
     max_travel_m: float | None = None,
 ) -> list[Any]:
-    """Fly carefully to `stop_distance_m` (minimum 1.0 m) toward a target or visible landmark to travel to.
+    """Fly to a locked target and stop `stop_distance_m` away from it (on the ground).
 
-    You can use this one-shot lock-and-fly skill both to approach targets and for click-to-fly
-    travelling toward visible landmarks/areas in the frame (corners, doorways, trees, vehicles,
-    benches; avoid blank sky or featureless ground where visual tracking can drift).
-    Configure `stop_distance_m` (minimum 1.0 m), optional `max_distance_m` (>= `stop_distance_m`,
-    allowing safe arrival anywhere inside `[stop_distance_m, max_distance_m]`), and optional
-    `max_travel_m` (meters per leg) or a bounded `timeout_s` so HORUS pauses cleanly in hover at
-    `status == "checkpoint"`, keeps the DAM4SAM lock alive, and returns an annotated snapshot with
-    `traveled_m` and remaining distance so you can verify progress and continue, re-aim, or stop.
-    Read normalized `point=[x, y]` (or `bbox=[x1, y1, x2, y2]`) from `capture_snapshot`, pass it
-    here with `description`, and HORUS seeds DAM4SAM (SAM 2.1) + calibrated Depth Anything V2 fused
-    with forward ToF rangefinding, flies smoothly with ArduCopter GUIDED, keeps the gimbal stabilized
-    in world frame without shaking, and stops cleanly in range without riding past the target.
-    Act on `status` (`success`, `checkpoint`, `no_lock`, `needs_agent_point`, `not_found`,
-    `target_lost`, `blocked`, `stalled`, `pilot_override`, `grounding_unavailable`, `not_airborne`,
-    `timeout`, `stopped`).
+    Prefer `track_id` from lock_target. Stop distances are horizontal (ground)
+    distances; `lock.distance_m` is the direct distance from the camera, so it reads
+    larger at height even on success - check `lock.horizontal_distance_m`. On
+    "success" the find is complete: do not fly on searching. `already_in_range=true`:
+    already close enough, it did not move. If you locked while already closer than
+    the stop distance on the ground (for example almost overhead), it backs away
+    into the stop band instead - that retreat is expected, not a failure.
+    `checkpoint`: keep going with the same
+    lock. `no_lock`/`not_found`: spot it again. `target_lost`: holding, spot again.
+    `blocked`/`stalled`: go around. `not_airborne`: take off first.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -198,8 +225,9 @@ async def approach_target(
         point,
         bbox,
         coord_space,
-        max_distance_m,
-        max_travel_m,
+        frame_id=frame_id,
+        max_distance_m=max_distance_m,
+        max_travel_m=max_travel_m,
     )
     return _format_skill_result(res)
 
@@ -214,14 +242,14 @@ async def follow_target(
     environment: Literal["indoor", "outdoor"] | None = None,
     point: list[float] | None = None,
     bbox: list[float] | None = None,
-    coord_space: Literal["auto", "norm", "0_1000", "pixels"] = "auto",
+    coord_space: Literal["norm", "0_1000", "pixels"] = "norm",
     candidate_id: int | None = None,
     frame_id: int | None = None,
 ) -> list[Any]:
-    """Follow a moving target at `follow_distance_m` (minimum 1.0 m; people enforce 1.8 m indoor / 2.5 m outdoor), keeping it centered in view.
+    """Follow a moving target at `follow_distance_m`, keeping it centered in view.
 
-    Pass a spotted `point=[x, y]`, `bbox=[x1, y1, x2, y2]`, or GTA `candidate_id` to lock and follow
-    in one call. Use the associated `frame_id` to select from an earlier camera image.
+    Pass `track_id` from `lock_target` (preferred), or `point`/`bbox`/`candidate_id` with
+    `frame_id` and `coord_space="norm"` to lock and follow in one call.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -237,8 +265,8 @@ async def follow_target(
         point,
         bbox,
         coord_space,
-        candidate_id,
-        frame_id,
+        candidate_id=candidate_id,
+        frame_id=frame_id,
     )
     return _format_skill_result(res)
 
@@ -254,12 +282,13 @@ async def orbit_target(
     environment: Literal["indoor", "outdoor"] | None = None,
     point: list[float] | None = None,
     bbox: list[float] | None = None,
-    coord_space: Literal["auto", "norm", "0_1000", "pixels"] = "auto",
+    coord_space: Literal["norm", "0_1000", "pixels"] = "norm",
+    frame_id: int | None = None,
 ) -> list[Any]:
-    """Orbit a target at `orbit_radius_m` (minimum 1.0 m; people enforce 1.8 m indoor / 2.5 m outdoor) while keeping it centered in view.
+    """Orbit a target at `orbit_radius_m` while keeping it centered in view.
 
-    Pass the spotted `point=[x, y]` or `bbox=[x1, y1, x2, y2]` to lock and orbit in one call, keeping the
-    gimbal stabilized in world frame without shaking.
+    Pass `track_id` from `lock_target` (preferred), or `point`/`bbox` with `frame_id` and
+    `coord_space="norm"` to lock and orbit in one call.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -276,6 +305,7 @@ async def orbit_target(
         point,
         bbox,
         coord_space,
+        frame_id=frame_id,
     )
     return _format_skill_result(res)
 
@@ -287,7 +317,7 @@ async def scan_candidates(
     ignore_track_ids: list[int] | None = None,
     environment: Literal["indoor", "outdoor"] | None = None,
 ) -> list[Any]:
-    """Capture the current image, visible candidates, and any measured clearance."""
+    """Capture the current frame with visible candidates, depth clearances, and any active target lock."""
     mgr = _require_autonomy(ctx)
     if mgr is None:
         return _wrong_mode_response()
@@ -307,9 +337,10 @@ async def yaw_and_scan(
     delta_yaw_deg: float = 45.0,
     environment: Literal["indoor", "outdoor"] | None = None,
 ) -> list[Any]:
-    """Rotate FIRST by `delta_yaw_deg`, wait for the physical turn to settle, and then capture a fresh frame with Depth Anything V2 clearance.
+    """Turn by `delta_yaw_deg`, wait for the turn to settle, then capture a fresh frame.
 
-    Call `capture_snapshot()` before starting a `yaw_and_scan` sweep so you inspect the initial 0 deg view first.
+    Inspect the initial view with `capture_snapshot()` before sweeping. For a 360 search
+    prefer one `look_around(num_views=4, pitch_deg=-25)` over chained 45-degree turns.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -334,7 +365,7 @@ async def stop_and_hover(ctx: ToolContext) -> str:
 
 
 async def clear_target_lock(ctx: ToolContext) -> str:
-    """Clear the active DAM4SAM (SAM 2.1) visual target lock and return the camera HUD to idle."""
+    """Clear the active visual target lock and return the camera overlay to idle."""
     mgr = getattr(ctx, "control_mode_manager", None)
     if mgr is None:
         return to_json({"status": "cleared", "message": "Idle."})
@@ -343,7 +374,7 @@ async def clear_target_lock(ctx: ToolContext) -> str:
 
 
 def get_drone_state(ctx: ToolContext) -> str:
-    """Return full vehicle telemetry, safety profile, VisionEngine stats, and grounding call budget."""
+    """Return full vehicle telemetry and autonomy status (diagnostics; get_state is the mission view)."""
     telem = ctx.flight.telemetry().as_dict()
     mgr = getattr(ctx, "control_mode_manager", None)
     autonomy_status = mgr.status() if mgr is not None else {"control_system": "classic"}
@@ -359,18 +390,20 @@ async def measure_distance(
     point_b: list[float] | None = None,
     points: list[list[float]] | None = None,
     bbox: list[float] | None = None,
-    coord_space: Literal["auto", "norm", "0_1000", "pixels"] = "auto",
+    coord_space: Literal["norm", "0_1000", "pixels"] = "norm",
     include_image: bool = True,
+    frame_id: int | None = None,
 ) -> list[Any]:
-    """Measure calibrated Depth Anything V2 metric distance to any `point`, `bbox`, `points`, or 3D gap between `point` and `point_b`.
+    """Measure distances to `point`, `bbox`, `points`, or between two points. Read-only.
 
-    Purely read-only: does not move the drone or disturb any active target lock.
-    Pass `point=[x, y]` (from `capture_snapshot` grid) for a single target/surface distance, `bbox=[x1, y1, x2, y2]`
-    for the median/min/max depth inside a region, `points=[[x1, y1], ...]` for up to 16 probes, or `point` +
-    `point_b` to measure the 3D/horizontal/vertical separation between two points (e.g. doorway width, object height,
-    or spacing between two objects). Omit coordinates to measure the center of the current frame. Returns
-    line-of-sight `distance_m`, `horizontal_distance_m`, `vertical_delta_m`, `bearing_deg`, `elevation_deg`,
-    estimated `world_pose` (`north_m`, `east_m`, `up_m`), and `between_points` when two points are given.
+    Send the inspected picture's `frame_id` (same id as zoom_frame/lock_target): the
+    picture stays available 90 s and is measured from where the drone was when it took
+    it, so capture, zoom, measure and lock can chain on one picture. Returns per-point
+    `slant_distance_m` (direct camera-to-that-point distance; `distance_m` is kept as
+    its alias), `optical_depth_m`, `horizontal_distance_m` when a world pose is
+    available, and `world_pose` (north_m, east_m, up_m from home); with `point` +
+    `point_b` also the separation between them.
+    `stale_frame` only when that picture has expired: capture a new one.
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
@@ -383,6 +416,44 @@ async def measure_distance(
         bbox,
         coord_space,
         include_image,
+        frame_id,
+    )
+    return _format_skill_result(res)
+
+
+async def zoom_frame(
+    ctx: ToolContext,
+    point: list[float] | None = None,
+    bbox: list[float] | None = None,
+    frame_id: int | None = None,
+    zoom: float = 4.0,
+    coord_space: Literal["norm", "0_1000", "pixels"] = "norm",
+    include_image: bool = True,
+) -> list[Any]:
+    """Enlarge a small part of a captured picture, without flying. Read-only.
+
+    Send a `point` or `bbox` from a captured picture plus its `frame_id`. Returns the
+    enlarged crop and `crop_norm`, which converts points in the crop back to the
+    original picture. `lock_point` is the point you asked to enlarge, where
+    `depth_at_inspected_point_m`/`world_pose` were measured (`measured_point_norm`;
+    `distance_m` is kept as an alias of the depth): lock it directly
+    only when the target is actually there; otherwise convert the target's place in
+    the crop with `crop_norm` and lock that. Never goto this `world_pose` itself: it
+    is the inspected point's estimate (it can be ground behind the target), and flying
+    there can put you over the target; lock and let `approach_target` fly, or stop well
+    short of the estimate.
+    """
+    mgr = _require_autonomy(ctx)
+    if mgr is None:
+        return _wrong_mode_response()
+    res = await asyncio.to_thread(
+        mgr.skills.zoom_frame,
+        point,
+        bbox,
+        frame_id,
+        zoom,
+        coord_space,
+        include_image,
     )
     return _format_skill_result(res)
 
@@ -390,12 +461,21 @@ async def measure_distance(
 def capture_snapshot(
     ctx: ToolContext,
     include_hud: bool = False,
-    coord_grid: bool | None = None,
+    include_coord_guide: bool = False,
 ) -> list[Any]:
-    """Capture a camera JPEG with optional coordinate grid, visible candidates, and lock status.
+    """Take the current camera picture, with its frame_id, pose, battery, candidates and lock status.
 
-    Inspects the current camera view and reports `airborne` plus `next` guidance (prompting you
-    to call `take_off` + `wait_for_task` first if the drone is still disarmed on the ground).
+    The picture itself is the coordinate frame: x 0.0 left -> 1.0 right, y 0.0 top ->
+    1.0 bottom, with no grid, numbers, border or padding. Aim points at the center of
+    the target's body and send this frame_id to lock_target, zoom_frame and
+    measure_distance: the picture stays available for 90 s. `vehicle_pose` is where
+    the drone was when it took the picture. heading_deg is the drone's compass
+    direction, gimbal_yaw_deg is the camera relative to the nose, and
+    camera_world_bearing_deg is the compass direction the picture looks at.
+    The full coordinate guide text is sent once per board session (first picture
+    result), then replaced by a short omitted-note; pass
+    `include_coord_guide=True` to resend it (for example when you joined a session
+    already in progress).
     """
     from mcp.server.fastmcp.utilities.types import Image
     from mcp.types import TextContent
@@ -406,36 +486,107 @@ def capture_snapshot(
     snap = mgr.vision.latest_snapshot()
     if snap is None:
         return [TextContent(type="text", text=to_json({"status": "error", "message": "Waiting for camera frame."}))]
+    # Keep the exact frame the agent is about to inspect so a later lock_target(frame_id=...)
+    # does not find it expired from the short live ring.
+    mgr.vision.pin_frame(snap.frame_id)
     h, w = snap.bgr_frame.shape[:2]
     target = snap.locked_target
-    use_grid = (
-        getattr(mgr, "grounding_provider_name", "agent") == "agent"
-        if coord_grid is None
-        else bool(coord_grid)
-    )
+    # Agent snapshots are clean: no grid, numbers, border or padding.
     if include_hud:
-        rendered = mgr.render_latest_frame(hud=True, snapshot=snap)
-        jpeg = rendered[0] if rendered else render_target_snapshot_jpeg(snap.bgr_frame, target, coord_grid=use_grid)
+        rendered = mgr.render_latest_frame(hud=True, coord_grid=False, snapshot=snap)
+        jpeg = rendered[0] if rendered else render_target_snapshot_jpeg(snap.bgr_frame, target)
     elif target is not None:
-        jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase="locked", coord_grid=use_grid)
+        jpeg = render_target_snapshot_jpeg(snap.bgr_frame, target, phase="locked")
     else:
-        jpeg = render_target_snapshot_jpeg(snap.bgr_frame, None, phase="idle", coord_grid=use_grid)
+        jpeg = render_target_snapshot_jpeg(snap.bgr_frame, None, phase="idle")
 
     telem = ctx.flight.telemetry()
     pose = getattr(telem, "pose", None)
     up_m = float(getattr(pose, "up_m", 0.0)) if pose is not None else 0.0
     airborne = bool(getattr(telem, "armed", False) or (pose is not None and up_m >= 0.35))
-    next_hint = (
-        "Vehicle is currently DISARMED ON THE GROUND. For any find, search, inspect, or approach task, "
-        "call take_off(altitude_m=3.0) and wait_for_task(task_id) until status == 'succeeded' FIRST, "
-        "then call capture_snapshot() and approach_target(point=[x, y], description=...) to fly closer."
-        if not airborne
-        else (
-            "If the target is visible, bracket it between the 0.1 dashed / 0.2 solid grid lines to read "
-            "[x, y] on its body center and pass it straight to approach_target(point=[x, y], description=...) "
-            "(or follow_target/orbit_target): one call locks, flies and tracks automatically."
+
+    heading_deg = getattr(snap, "capture_heading_deg", None)
+    if heading_deg is None:
+        heading_deg = getattr(telem, "heading_deg", None)
+    gimbal_yaw_deg = getattr(snap, "capture_gimbal_yaw_deg", None)
+    gimbal_pitch_deg = getattr(snap, "capture_gimbal_pitch_deg", None)
+    camera_world_bearing_deg = None
+    if (
+        isinstance(heading_deg, (int, float))
+        and not isinstance(heading_deg, bool)
+        and isinstance(gimbal_yaw_deg, (int, float))
+        and not isinstance(gimbal_yaw_deg, bool)
+    ):
+        camera_world_bearing_deg = round(
+            wrap_angle_deg(float(heading_deg) + float(gimbal_yaw_deg)), 1
         )
+
+    workflow = (
+        "FIND FLOW: read [x, y] at the target's body center. The tracker can lock from far away "
+        "and distance_m there is approximate - approach_target closes it - so lock and fly "
+        "only when you are SURE the sighting is the target (zoom_frame to confirm identity "
+        "when small/ambiguous; if unsure, fly closer first). Then call "
+        f"lock_target(point=[x, y], frame_id={snap.frame_id}, coord_space='norm'), check the "
+        "returned box contains only the target, and call "
+        "approach_target(track_id=<lock.track_id>, stop_distance_m=3.0, max_distance_m=4.5). "
+        "A find is only complete after approach_target returns status='success'."
     )
+    if target is not None:
+        dist = getattr(target, "distance_m", None)
+        _verify_lock = (
+            "First check this picture: the box must hold ONLY that target. If the box is on a "
+            "different object, call clear_target_lock() and re-spot it - do not approach on the "
+            "tracker ID alone. "
+        )
+        if isinstance(dist, (int, float)) and not isinstance(dist, bool) and dist <= 4.5:
+            next_hint = (
+                f"LOCK ACTIVE #{target.track_id} at {float(dist):.2f}m. {_verify_lock}If it is correct, call "
+                f"approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
+                "max_distance_m=4.5); if it returns success without flying, the find is complete. "
+                "Do NOT fly a new search leg. If the box looks small or partly hidden, call "
+                f"zoom_frame(bbox={[round(float(v), 4) for v in target.bbox_norm]}, "
+                f"frame_id={snap.frame_id}, zoom=4) once to confirm identity, then report. "
+                "Only re-search if the zoom clearly shows a different object or the tracker is lost."
+            )
+        elif isinstance(dist, (int, float)) and not isinstance(dist, bool):
+            next_hint = (
+                f"LOCK ACTIVE #{target.track_id} at {float(dist):.2f}m. {_verify_lock}If the box contains only "
+                "the target, call "
+                f"approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
+                "max_distance_m=4.5) and require status='success'. If the box also covers a "
+                "neighbouring object, fly closer and re-lock instead of approaching on it."
+            )
+        else:
+            next_hint = (
+                f"LOCK ACTIVE #{target.track_id}. Call "
+                f"approach_target(track_id={target.track_id}, stop_distance_m=3.0, "
+                "max_distance_m=4.5) and require status='success'."
+            )
+    else:
+        next_hint = workflow
+    if not airborne:
+        next_hint = (
+            "Vehicle is DISARMED ON THE GROUND. For any find/search/inspect/approach task call "
+            "take_off(altitude_m=3.0) and wait_for_task(task_id) until status=='succeeded' FIRST. "
+            + next_hint
+        )
+
+    capture_pose = getattr(snap, "capture_pose", None)
+    if capture_pose is not None:
+        vehicle_pose = {
+            "north_m": round(float(capture_pose[0]), 2),
+            "east_m": round(float(capture_pose[1]), 2),
+            "up_m": round(float(capture_pose[2]), 2),
+        }
+    elif pose is not None:
+        vehicle_pose = {
+            "north_m": round(float(getattr(pose, "north_m", 0.0)), 2),
+            "east_m": round(float(getattr(pose, "east_m", 0.0)), 2),
+            "up_m": round(float(getattr(pose, "up_m", 0.0)), 2),
+        }
+    else:
+        vehicle_pose = None
+    battery_pct = getattr(telem, "battery_remaining_pct", None)
 
     meta: dict[str, Any] = {
         "status": "success",
@@ -443,14 +594,57 @@ def capture_snapshot(
         "frame_id": snap.frame_id,
         "image_size": [int(w), int(h)],
         "environment_mode": snap.environment_mode,
+        "vehicle_pose": vehicle_pose,
+        "battery_remaining_pct": (
+            None if not isinstance(battery_pct, (int, float)) or isinstance(battery_pct, bool) else battery_pct
+        ),
         "clearance_m": None if snap.clearance_m is None else round(snap.clearance_m, 2),
+        "heading_deg": None if heading_deg is None else round(float(heading_deg), 1),
+        "gimbal_yaw_deg": None if gimbal_yaw_deg is None else round(float(gimbal_yaw_deg), 1),
+        "gimbal_pitch_deg": (
+            None if gimbal_pitch_deg is None else round(float(gimbal_pitch_deg), 1)
+        ),
+        "camera_world_bearing_deg": camera_world_bearing_deg,
+        "camera_note": (
+            "heading_deg is the vehicle compass heading; gimbal_yaw_deg is relative to the nose; "
+            "camera_world_bearing_deg is the compass direction this image looks at. Never pass "
+            "gimbal_yaw_deg as a compass heading."
+        ),
         "locked_target": target.to_dict() if target is not None else None,
         "candidates": snap.candidate_dicts(),
         **({"game_frame": snap.game_frame} if snap.oracle_candidates is not None else {}),
+        "coordinate_space": {
+            "name": "norm",
+            "origin": "top-left",
+            "frame": "the returned JPEG itself; no border and no padding",
+            "x": "0.0 = left edge, 1.0 = right edge",
+            "y": "0.0 = top edge, 1.0 = bottom edge",
+            "clean": "no grid, numbers, border, or padding by default",
+            "pixel_note": "pixel coordinates are relative to this image, whose size is image_size",
+            "pass": (
+                "point=[x, y] or bbox=[x1, y1, x2, y2] with coord_space='norm' (default); "
+                "use '0_1000' or 'pixels' explicitly when that is what your model emits"
+            ),
+        },
         "next": next_hint,
     }
-    if use_grid:
-        meta["coord_guide"] = COORD_GUIDE_TEXT
+    if getattr(mgr, "grounding_provider_name", "agent") == "agent":
+        _guide = None
+        _once = getattr(mgr.skills, "coord_guide_once", None)
+        if callable(_once):
+            _guide = _once("coord", COORD_GUIDE_TEXT, force=bool(include_coord_guide))
+        else:  # skills doubles without the once-helper keep the old always-send behaviour
+            _guide = COORD_GUIDE_TEXT
+        if _guide is not None:
+            meta["coord_guide"] = _guide
+        else:
+            meta["coord_guide_omitted"] = True
+            meta["coord_guide_note"] = (
+                "Full coordinate guide already sent this session (see the first "
+                "capture_snapshot result); points are norm fractions in the returned "
+                "picture - send that picture's frame_id with coord_space='norm'. "
+                "capture_snapshot(include_coord_guide=True) resends the full guide."
+            )
     return [
         Image(data=jpeg, format="jpeg"),
         TextContent(type="text", text=to_json(meta)),
@@ -472,6 +666,7 @@ def register(mcp: Any, ctx: ToolContext) -> None:
         scan_candidates,
         yaw_and_scan,
         measure_distance,
+        zoom_frame,
         capture_snapshot,
     ):
         ctx.tool(fn, structured_output=False)

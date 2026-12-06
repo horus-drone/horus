@@ -117,16 +117,12 @@ def _require_frame(ctx: ToolContext, frame_id: int | None = None) -> Any:
 
 
 def get_frame(ctx: ToolContext, frame_id: int | None = None, passive: bool = False) -> list[Any]:
-    """Return a ≤640px set-of-mark JPEG and its current tracker candidate table.
+    """Get a numbered-mark picture (at most 640 px wide) and the current tracker table.
 
-    ``frame_id`` selects a retained camera frame; an expired ID is stale and raises
-    an error rather than silently returning an older frame. Tracker IDs are the only
-    target identities; any object can be targeted through set_vocabulary or by
-    point(frame_id, description|box), which seeds a new tracker ID when needed.
-    Candidate source identifies detector, open-vocabulary, or point-created tracks.
-    ``passive=True`` is for read-only displays: such a call is not logged, does not
-    count as supervisory-link contact and does not emit an AI-view event. Commanders
-    leave it false.
+    ``frame_id`` picks a retained picture; an expired id is an error, never an older
+    picture. Tracker IDs are the only identities. Start tracking something new with
+    set_vocabulary or point(frame_id, description|box). ``passive=True`` is for
+    read-only displays only (not logged, no AI-view event); agents leave it false.
     """
     return _frame_tool_content(
         ctx, _require_frame(ctx, frame_id), publish=not passive, tool_name="get_frame"
@@ -171,18 +167,36 @@ def get_raw_frame(ctx: ToolContext, frame_id: int | None = None, passive: bool =
 
 
 def list_candidates(ctx: ToolContext, passive: bool = False) -> list[Any]:
-    """Return a ≤640px set-of-mark JPEG and the latest tracker candidate table.
+    """Get a numbered-mark picture and the latest tracker table.
 
-    Use current tracker IDs as the only target identities. Any object can become a
-    target through set_vocabulary or point(frame_id, description|box), which seeds
-    a new tracker ID when no current track matches. Candidate source identifies
-    detector, open-vocabulary, or point-created tracks. ``passive=True`` is for read-only
-    displays: such a call is not logged, does not count as supervisory-link contact and
-    does not replace the model's last set-of-mark view. Commanders leave it false.
+    Use current tracker IDs as the only identities. Start tracking something new with
+    set_vocabulary or point(frame_id, description|box). ``passive=True`` is for
+    read-only displays only (not logged, does not replace your last marked picture);
+    agents leave it false.
     """
     return _frame_tool_content(
         ctx, _require_frame(ctx), publish=not passive, tool_name="list_candidates"
     )
+
+
+def get_depth_frame(ctx: ToolContext, passive: bool = False) -> list[Any]:
+    """Return the latest Depth Anything V2 map as a colorized JPEG for the depth view.
+
+    This is a display read: it never counts as AI contact and never changes the tracker.
+    Only Autonomous Vision Mode produces a depth map, so classic mode raises a tool error.
+    """
+    from mcp.server.fastmcp.utilities.types import Image
+    from mcp.types import TextContent
+
+    mgr = getattr(ctx, "control_mode_manager", None)
+    rendered = mgr.render_latest_depth() if mgr is not None else None
+    if rendered is None:
+        raise RuntimeError("depth view unavailable: Autonomous Vision Mode is not running")
+    jpeg, meta = rendered
+    return [
+        Image(data=jpeg, format="jpeg"),
+        TextContent(type="text", text=to_json(meta)),
+    ]
 
 
 def point(
@@ -191,13 +205,12 @@ def point(
     description: str | None = None,
     box: list[float] | None = None,
 ) -> str:
-    """Resolve a description or old-frame pixel box to a current tracker ID.
+    """Find the current tracker ID for a description or a box from an older picture.
 
-    If no current track matches, a grounded/compensated box seeds a new tracker ID.
-    ``frame_id`` identifies the observation containing the query. ``box`` is
-    source-image [x1,y1,x2,y2] geometry, never an identity. Stale frames raise an
-    error. The Drone board configures how older observations are resolved.
-    Tracker IDs remain the only identity handles.
+    ``frame_id`` is the picture your description/box came from; ``box`` is
+    [x1, y1, x2, y2] in that picture's pixels (a place, never an identity). If nothing
+    currently tracked matches, a new tracker ID is started. Expired pictures are an
+    error. Tracker IDs are the only identities.
     """
     system = ctx.require_perception()
     mode = ctx.config.perception.point_compensation
@@ -221,11 +234,11 @@ def point(
 
 
 def set_vocabulary(ctx: ToolContext, terms: list[str]) -> str:
-    """Continuously detect up to sixteen free-text object terms in incoming frames.
+    """Look for up to sixteen named kinds of thing in every new picture.
 
-    In Classic Mode, matches become ``open_vocab`` candidates in ``horus/perception``.
-    In Autonomous Vision Mode, runs the active Visual Spotter once on the current frame and
-    locks ``DAM4SAM (SAM 2.1)`` onto the matched object (or clears the lock when ``terms`` is empty).
+    Classic mode: matches join the tracker table as candidates. Autonomous mode: the
+    spotter looks once in the current picture and starts tracking the match (an empty
+    list clears the lock instead).
     """
     cmm = getattr(ctx, "control_mode_manager", None)
     if cmm is not None and cmm.control_system == "autonomy":
@@ -258,5 +271,6 @@ def register(mcp: Any, ctx: ToolContext) -> None:
     ctx.tool(get_frame, structured_output=False)
     ctx.tool(get_raw_frame, structured_output=False)
     ctx.tool(list_candidates, structured_output=False)
+    ctx.tool(get_depth_frame, structured_output=False)
     for function in (point, set_vocabulary, set_mode):
         ctx.tool(function)

@@ -221,10 +221,6 @@ export const horusApi = {
         ),
       },
     ),
-  stopAutonomyHover: (token: string) =>
-    apiJson<{ status: string; message: string }>("/api/studio/autonomy/stop", token, {
-      method: "POST",
-    }),
   getOracleStatus: (token: string) =>
     apiJson<OracleRayTraceStatus>("/api/studio/oracle", token),
   updateOracle: (token: string, payload: OracleRayTraceUpdate) =>

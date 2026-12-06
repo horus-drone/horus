@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import inspect
@@ -19,7 +20,7 @@ from typing import Any, Mapping
 
 from horus.config import HorusConfig, MapSettings
 from horus.event_log import JsonlEventLog
-from horus.events import EventBus
+from horus.events import EventBus, TERMINAL_TASK_STATUSES
 from horus.executor import HorusExecutor
 from horus.flight import FlightLink
 from horus.maps import create_map_provider
@@ -37,6 +38,8 @@ from horus.own_map import Marks
 _LOG = logging.getLogger(__name__)
 CLIENT_SCOPE_KEY = "horus.client_info"
 _SILENT_MCP_TOOLS = frozenset({"wait_events", "wait_for_event", "get_state", "get_drone_state"})
+# A blocking wait never ties up a tool call longer than this (tasks.wait_for_task shares the cap).
+_TASK_WAIT_MAX_S = 60.0
 
 
 def _summarize_tool_result(name: str, result: Any, error: Exception | None) -> str:
@@ -375,10 +378,16 @@ class ToolContext:
     def tool(self, function: Callable[..., Any], **options: Any) -> None:
         """Register ``function(ctx, **arguments)`` as an event-logged MCP tool.
 
-        ``options`` go to ``mcp.tool()``. A call with ``passive=True`` (read-only GUI telemetry)
-        is neither logged nor counted as supervisory-link contact, so a display polling state can
-        never keep link-loss RTH from firing; every other call counts at its start and end. A
-        crew member's call (``horus.mcp_server.roles``) is logged with its ``role``.
+        ``options`` go to ``mcp.tool()``. Results are unstructured content by default
+        (``structured_output=False``): a JSON-returning tool then delivers exactly one text
+        block with its JSON payload, instead of FastMCP additionally wrapping a ``str`` return
+        as ``{"result": "<json>"}`` structured content, which made every agent unwrap the payload
+        twice. Image tools pass content blocks and keep working the same way.
+
+        A call with ``passive=True`` (read-only GUI telemetry) is neither logged nor counted as
+        supervisory-link contact, so a display polling state can never keep link-loss RTH from
+        firing; every other call counts at its start and end. A crew member's call
+        (``horus.mcp_server.roles``) is logged with its ``role``.
         """
         if inspect.iscoroutinefunction(function):
             async def call(*args: Any, **kwargs: Any) -> Any:
@@ -410,6 +419,7 @@ class ToolContext:
         call.__annotations__ = {
             key: value for key, value in function.__annotations__.items() if key != context_parameter
         }
+        options.setdefault("structured_output", False)
         self.mcp.tool(**options)(call)
 
     @contextmanager
@@ -598,3 +608,59 @@ class ToolContext:
     def submit(self, skill: str, arguments: dict[str, Any], ttl_s: float | None) -> str:
         """Queue a direct skill; the executor runs queued skills one at a time."""
         return to_json(self.executor.submit_skill(skill, arguments, ttl_s))
+
+    async def wait_task(self, task_id: str, timeout_s: float = _TASK_WAIT_MAX_S) -> dict[str, Any]:
+        """Poll one task until it is terminal or ``timeout_s`` (1-60 s) elapses.
+
+        Returns the task status plus ``waited_s`` and ``timed_out`` exactly like
+        ``wait_for_task``. The sleep yields the event loop, so Studio telemetry and other MCP
+        calls stay responsive while a flight move is being awaited.
+        """
+        timeout = min(_TASK_WAIT_MAX_S, max(1.0, float(timeout_s)))
+        started = time.monotonic()
+        while True:
+            # An active wait is supervisory contact: a long `wait=True` must not look like an
+            # idle link and trigger the automatic RTH while the agent is still watching.
+            self.executor.note_supervisor_contact()
+            status = self.executor.get_task_status(task_id)
+            waited = time.monotonic() - started
+            terminal = status.get("status") in TERMINAL_TASK_STATUSES
+            if terminal or waited >= timeout:
+                return {**status, "waited_s": round(waited, 2), "timed_out": not terminal}
+            await asyncio.sleep(min(0.1, max(0.0, timeout - waited)))
+
+    async def submit_and_wait(
+        self,
+        skill: str,
+        arguments: dict[str, Any],
+        ttl_s: float | None,
+        *,
+        wait: bool = False,
+        wait_timeout_s: float = _TASK_WAIT_MAX_S,
+    ) -> str:
+        """Queue a skill and, with ``wait=True``, block until it reaches a terminal status.
+
+        Without ``wait`` the queued-task JSON is returned immediately and the caller (or agent)
+        uses ``wait_for_task``. With ``wait`` the final task JSON includes ``waited_s`` and
+        ``timed_out``; a long move that outlives the 1-60 s wait keeps its task ID for another
+        ``wait_for_task`` call.
+        """
+        queued = self.submit(skill, arguments, ttl_s)
+        task = json.loads(queued)
+        task_id = task.get("task_id")
+        if not task_id:  # emergency/instant result, nothing to wait for
+            return queued
+        if not wait:
+            # Make the follow-up explicit: a queued task is not a finished move. Do NOT tell the
+            # caller to re-invoke the flight tool with wait=True; that would queue a second move.
+            task["next"] = (
+                f"wait_for_task(task_id='{task_id}') until status=='succeeded' before capturing "
+                "or locking from the new view. Do not capture or lock from the pre-move view."
+            )
+            return to_json(task)
+        waited = await self.wait_task(str(task_id), wait_timeout_s)
+        if waited.get("timed_out"):
+            waited["next"] = (
+                f"still running; call wait_for_task(task_id='{task_id}') until status=='succeeded'."
+            )
+        return to_json(waited)

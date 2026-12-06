@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-import gc
 import logging
 from pathlib import Path
 import threading
@@ -25,6 +24,14 @@ from typing import Any, Literal, Sequence
 import cv2
 import numpy as np
 
+from horus.accelerator import (
+    autocast_context,
+    configure_accelerator,
+    is_oom_error,
+    release_accelerator_memory,
+    select_device,
+    select_dtype,
+)
 from horus.autonomy.models import DEFAULT_SAM2_SIZE, resolve_sam2_model_path
 
 logger = logging.getLogger(__name__)
@@ -212,13 +219,13 @@ class Dam4SamTracker:
         *,
         models_dir: Path | str | None = None,
         sam2_size: str = DEFAULT_SAM2_SIZE,
-        device: str = "cuda:0",
+        device: str | None = None,
         out_of_view_logit_threshold: float = 0.0,
         min_mask_area_px: int = 9,
     ) -> None:
         self._models_dir = models_dir
         self._sam2_size = sam2_size
-        self._device = device
+        self._device = str(select_device(device))
         self._oov_logit_thresh = float(out_of_view_logit_threshold)
         self._min_mask_area_px = max(1, int(min_mask_area_px))
 
@@ -241,7 +248,6 @@ class Dam4SamTracker:
         with self._lock:
             if self._model is not None and self._processor is not None:
                 return
-            import torch
             from transformers import Sam2VideoModel, Sam2VideoProcessor
 
             model_path = resolve_sam2_model_path(self._sam2_size, self._models_dir)
@@ -250,16 +256,24 @@ class Dam4SamTracker:
                     f"SAM 2.1 model `{self._sam2_size}` missing at {model_path}. Run `horus setup`."
                 )
 
-            use_cuda = str(self._device).startswith("cuda") and torch.cuda.is_available()
-            target_device = self._device if use_cuda else "cpu"
-            dtype = torch.float16 if use_cuda else torch.float32
+            configure_accelerator()
+            device = select_device(self._device)
+            dtype = select_dtype(device)
+            try:
+                processor = Sam2VideoProcessor.from_pretrained(str(model_path), local_files_only=True)
+                model = Sam2VideoModel.from_pretrained(str(model_path), local_files_only=True)
+                model.eval()
+                model = model.to(device=device, dtype=dtype)
+            except Exception as exc:
+                if is_oom_error(exc):
+                    logger.error(
+                        "SAM 2.1 could not fit on %s; releasing the accelerator cache.",
+                        device,
+                    )
+                    release_accelerator_memory(device)
+                raise
 
-            processor = Sam2VideoProcessor.from_pretrained(str(model_path), local_files_only=True)
-            model = Sam2VideoModel.from_pretrained(str(model_path), local_files_only=True)
-            model.eval()
-            model = model.to(device=target_device, dtype=dtype)
-
-            self._device = target_device
+            self._device = str(device)
             self._dtype = dtype
             self._processor = processor
             self._model = model
@@ -296,9 +310,54 @@ class Dam4SamTracker:
         # Expected shapes: multimasks (1, 1, M, H, W), ious (1, 1, M)
         if mm.ndim < 4 or mm.shape[-3] < 2:
             return 0.0
+        if hasattr(mm, "detach") and hasattr(mm, "device"):
+            try:
+                return self._compute_divergence_torch(mm, ious)
+            except Exception:
+                logger.debug("Torch multimask divergence failed; falling back to NumPy", exc_info=True)
         mm_np = mm[0, 0].float().cpu().numpy() if mm.ndim == 5 else mm[0].float().cpu().numpy()
         ious_np = ious[0, 0].float().cpu().numpy() if ious.ndim == 3 else ious.reshape(-1).float().cpu().numpy()
         return compute_multimask_divergence(mm_np, ious_np)
+
+    @staticmethod
+    def _compute_divergence_torch(multimasks: Any, ious: Any) -> float:
+        """Compute mask divergence on the accelerator and return one scalar.
+
+        The previous path copied the full multimask logits to the CPU every frame. Only the
+        per-candidate areas and intersections are needed, so those stay on the device.
+        """
+        import torch
+
+        mm = multimasks[0, 0] if multimasks.ndim == 5 else multimasks[0]
+        if mm.ndim != 3 or mm.shape[0] < 2:
+            return 0.0
+        flat_ious = ious.reshape(-1)
+        count = int(mm.shape[0])
+        if int(flat_ious.numel()) == count:
+            best_idx = int(torch.argmax(flat_ious).item())
+        else:
+            best_idx = 0
+        chosen = mm[best_idx] > 0.0
+        chosen_area = int(chosen.sum().item())
+        if chosen_area == 0:
+            return 0.0
+        best_div = 0.0
+        min_alt_area = max(4, int(0.10 * chosen_area))
+        for idx in range(count):
+            if idx == best_idx:
+                continue
+            alt = mm[idx] > 0.0
+            alt_area = int(alt.sum().item())
+            if alt_area < min_alt_area:
+                continue
+            if int(flat_ious.numel()) == count and float(flat_ious[idx].item()) < 0.25:
+                continue
+            intersection = int((chosen & alt).sum().item())
+            union = chosen_area + alt_area - intersection
+            divergence = 1.0 - (float(intersection) / float(union)) if union > 0 else 0.0
+            if divergence > best_div:
+                best_div = divergence
+        return float(max(0.0, min(1.0, best_div)))
 
     def _prune_session(
         self,
@@ -373,7 +432,7 @@ class Dam4SamTracker:
         h, w = bgr_frame.shape[:2]
         rgb = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
         inputs = self._processor(images=rgb, return_tensors="pt")
-        pixel_frame = inputs.pixel_values[0]
+        pixel_frame = inputs.pixel_values[0].to(device=self._device, dtype=self._dtype)
 
         if is_init:
             prompt_kwargs: dict[str, Any] = {
@@ -399,22 +458,31 @@ class Dam4SamTracker:
             self._processor.add_inputs_to_inference_session(**prompt_kwargs)
 
         self._last_decoder_capture = {}
-        with torch.inference_mode():
-            out = self._model(
-                inference_session=self._session,
-                frame=pixel_frame,
-                frame_idx=frame_idx,
-            )
+        try:
+            with torch.inference_mode(), autocast_context(self._device, self._dtype):
+                out = self._model(
+                    inference_session=self._session,
+                    frame=pixel_frame,
+                    frame_idx=frame_idx,
+                )
+                mask_tensor = F.interpolate(
+                    out.pred_masks.float(),
+                    size=(int(h), int(w)),
+                    mode="bilinear",
+                    align_corners=False,
+                )[0, 0] > 0.0
+        except Exception as exc:
+            if is_oom_error(exc):
+                logger.error(
+                    "SAM 2.1 ran out of memory on %s; releasing the accelerator cache.",
+                    self._device,
+                )
+                release_accelerator_memory(self._device)
+            raise
 
         obj_logit = float(out.object_score_logits.reshape(-1)[0].item()) if out.object_score_logits is not None else 0.0
         divergence = self._extract_divergence()
 
-        mask_tensor = F.interpolate(
-            out.pred_masks.float(),
-            size=(int(h), int(w)),
-            mode="bilinear",
-            align_corners=False,
-        )[0, 0] > 0.0
         mask_np = mask_tensor.detach().cpu().numpy().astype(bool)
         area_px = int(np.count_nonzero(mask_np))
         visible = (obj_logit > self._oov_logit_thresh) and (area_px >= self._min_mask_area_px)
@@ -510,11 +578,5 @@ class Dam4SamTracker:
                 self._hook_handle = None
             self._model = None
             self._processor = None
-            gc.collect()
-            try:
-                import torch
-
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-            except Exception:
-                pass
+            self._dtype = None
+            release_accelerator_memory(self._device)

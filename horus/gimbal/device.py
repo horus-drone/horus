@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import math
+import platform
+import socket
 import threading
 import time
 from typing import Any
@@ -20,6 +22,22 @@ from horus.mavlink import load_mavutil
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_INTERVAL_S = 1.0
+
+
+def _rebind_to_ephemeral_port(connection: Any) -> None:
+    """Move a pymavlink ``udpout`` link off its destination's port (Windows only, #48).
+
+    On Windows pymavlink binds a ``udpout`` socket to ``0.0.0.0:<destination port>``, the port the
+    Drone board's ``udpin`` listens on. The board then records the device's address as its own
+    port and every setpoint it sends comes back to the board. A socket on an ephemeral port keeps
+    the two apart; it is bound before use because Windows refuses ``recvfrom`` on an unbound socket.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", 0))
+    sock.setblocking(False)
+    connection.port.close()
+    connection.port = sock
+    connection.fd = sock.fileno()
 
 
 class GimbalDeviceEndpoint:
@@ -51,6 +69,8 @@ class GimbalDeviceEndpoint:
             self._connection = mavutil.mavlink_connection(
                 self._address, source_system=self._system, source_component=self._component
             )
+            if self._address.startswith("udpout:") and platform.system() == "Windows":
+                _rebind_to_ephemeral_port(self._connection)
         self._thread = threading.Thread(target=self._run, name="gimbal-device", daemon=True)
         self._thread.start()
 

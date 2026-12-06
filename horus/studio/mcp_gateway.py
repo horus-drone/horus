@@ -68,6 +68,9 @@ async def _build_idle_tools(
         ctx_param, *params = sig.parameters
         _stub.__signature__ = sig.replace(parameters=[sig.parameters[p] for p in params])  # type: ignore[attr-defined]
         _stub.__annotations__ = {k: v for k, v in fn.__annotations__.items() if k != ctx_param}
+        # Match the live board (horus.mcp_server.context.ToolContext.tool): JSON tools deliver
+        # one text envelope instead of FastMCP's {"result": "<json>"} structured wrapping.
+        opts.setdefault("structured_output", False)
         mcp.tool(**opts)(_stub)
 
     for fn in (
@@ -126,7 +129,7 @@ async def _build_idle_tools(
         autonomy_tools.yaw_and_scan,
         autonomy_tools.capture_snapshot,
     ):
-        _register_fn(fn, structured_output=False)
+        _register_fn(fn)
 
     policy = RolePolicy()
     cs = "autonomy" if control_system == "autonomy" else "classic"
@@ -562,20 +565,33 @@ class StudioMcpGateway:
                     "result": {
                         "prompts": [
                             {
+                                "name": "horus_flight_guide",
+                                "description": "One-page control contract: find recipe, coordinates, tool map and status handling.",
+                                "arguments": [],
+                            },
+                            {
                                 "name": "horus_commander",
                                 "description": "Safety and observation-handling instructions for an external HORUS commander.",
                                 "arguments": [{"name": "crew", "required": False}],
-                            }
+                            },
                         ]
                     },
                 },
             )
 
         if method == "prompts/get":
-            from horus.mcp_server.guidance import autonomy_commander_guidance, commander_guidance
+            from horus.mcp_server.guidance import (
+                autonomy_commander_guidance,
+                commander_guidance,
+                flight_guide,
+            )
 
             st = self._settings_store.load_settings()
-            if st.control_system == "autonomy":
+            params = payload.get("params")
+            wanted = str(params.get("name") or "") if isinstance(params, dict) else ""
+            if wanted == "horus_flight_guide":
+                text = flight_guide()
+            elif st.control_system == "autonomy":
                 text = (
                     st.custom_system_prompt_autonomy.strip()
                     if isinstance(st.custom_system_prompt_autonomy, str) and st.custom_system_prompt_autonomy.strip()

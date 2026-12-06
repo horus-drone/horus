@@ -38,3 +38,9 @@ pytest
 ```
 
 The test suite covers executor state/TTL and input validation, mid-flight emergency preemption, stale telemetry refusal, tracker reference views and set-of-mark rendering, optical-flow/rangefinder bridge behavior, MCP authentication and `point()` configuration, REPL emergency routing, `sim/run.sh` one-world guards, Gimbal Protocol v2 links, and AprilTag `tag36h11` precision landing. Full flight safety and performance acceptance still requires live SITL scenarios in the built-in 3D **Test world** or Gazebo.
+
+## Trying both flight control engines in SITL
+
+1. Launch HORUS Studio (`horus`) and start **Built-in 3D (`indoor_sar` or `urban_plaza`)**.
+2. In **Classic Agent Mode**, ask the AI pilot or an external MCP client to take off and inspect candidates step by step.
+3. Switch **Settings -> Flight Control Engine** to **Autonomous Vision Mode**, verify all Readiness Checklist items are green, then send a natural-language prompt such as *"Take off and approach the person in the red shirt, stopping 3 meters away."*

@@ -179,6 +179,7 @@ class CommanderASGI:
             "/api/state": ("GET", self._display_state),
             "/api/frame": ("GET", self._display_frame),
             "/api/frame/stream": ("GET", self._display_frame_stream),
+            "/api/depth/stream": ("GET", self._display_depth_stream),
             "/api/map/index": ("GET", self._display_map_index),
             "/api/map/tile": ("GET", self._display_map_tile),
             "/api/map/live": ("GET", self._display_live_map),
@@ -584,14 +585,40 @@ class CommanderASGI:
         if self.display is None:
             await _send_json(send, 503, {"error": "display reads are not configured"})
             return
+        await self._stream_display_frames(scope, receive, send, self.display.frame, default_fps=15)
+
+    async def _display_depth_stream(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        if self.display is None:
+            await _send_json(send, 503, {"error": "display reads are not configured"})
+            return
+        fetch = getattr(self.display, "depth_frame", None)
+        if fetch is None:
+            await _send_json(send, 503, {"error": "depth view is not available"})
+            return
+        await self._stream_display_frames(scope, receive, send, fetch, default_fps=15)
+
+    async def _stream_display_frames(
+        self,
+        scope: Mapping[str, Any],
+        receive: Any,
+        send: Any,
+        fetch: Any,
+        *,
+        default_fps: int,
+    ) -> None:
+        """Stream JPEG payloads from ``fetch`` as multipart/x-mixed-replace.
+
+        Used by both the camera and depth views. The stream only runs while a browser is
+        connected to this endpoint, so switching away from a view stops all of its work.
+        """
         query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
         try:
-            fps = max(1, min(30, int((query.get("fps") or ["15"])[0])))
+            fps = max(1, min(30, int((query.get("fps") or [str(default_fps)])[0])))
         except ValueError:
-            fps = 15
+            fps = default_fps
         period = 1.0 / fps
         try:
-            first_payload = await self.display.frame()
+            first_payload = await fetch()
         except DisplayUnavailable as exc:
             await _send_json(send, 503, {"error": redact_secret(str(exc), self._token)})
             return
@@ -614,26 +641,27 @@ class CommanderASGI:
                 started = time.monotonic()
                 if payload is None:
                     try:
-                        payload = await self.display.frame()
+                        payload = await fetch()
                     except DisplayUnavailable:
                         break
                 frame_id = payload.get("frame_id")
+                stream_key = payload.get("depth_seq", frame_id)
                 now = time.monotonic()
                 sent_frame = False
-                if frame_id is None or frame_id != last_frame_id or (now - last_sent_at) >= 1.0:
+                if stream_key is None or stream_key != last_frame_id or (now - last_sent_at) >= 1.0:
                     img_b64 = payload.get("image_base64")
                     if isinstance(img_b64, str) and img_b64:
                         jpeg = base64.b64decode(img_b64)
-                        meta = json.dumps(
-                            {
-                                "frame_id": frame_id,
-                                "candidates": payload.get("candidates") or payload.get("candidate_table") or [],
-                                "width": payload.get("width"),
-                                "height": payload.get("height"),
-                            },
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
+                        meta_payload: dict[str, Any] = {
+                            "frame_id": frame_id,
+                            "candidates": payload.get("candidates") or payload.get("candidate_table") or [],
+                            "width": payload.get("width"),
+                            "height": payload.get("height"),
+                        }
+                        for key in ("depth_seq", "depth_fps", "max_range_m", "environment_mode"):
+                            if key in payload:
+                                meta_payload[key] = payload[key]
+                        meta = json.dumps(meta_payload, ensure_ascii=False, separators=(",", ":"))
                         part = (
                             b"--horusframe\r\n"
                             b"Content-Type: image/jpeg\r\n"
@@ -642,7 +670,7 @@ class CommanderASGI:
                             + b"\r\n"
                         )
                         await send({"type": "http.response.body", "body": part, "more_body": True})
-                        last_frame_id = frame_id
+                        last_frame_id = stream_key
                         last_sent_at = now
                         sent_frame = True
                 payload = None

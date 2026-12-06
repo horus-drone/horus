@@ -70,7 +70,8 @@ git clone https://github.com/horus-drone/horus.git
 cd horus
 ```
 
-#### Windows (PowerShell)
+<details>
+<summary><strong>Windows (PowerShell)</strong></summary>
 
 **With [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended):**
 
@@ -87,7 +88,7 @@ horus
 ```
 
 <details>
-<summary><strong>With <code>pip</code> (Python 3.10–3.13)</strong></summary>
+<summary><strong>With `pip` (Python 3.10-3.13)</strong></summary>
 
 ```powershell
 python -m venv .venv
@@ -98,7 +99,10 @@ horus
 
 </details>
 
-#### Linux / macOS
+</details>
+
+<details>
+<summary><strong>Linux / macOS</strong></summary>
 
 **With [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended):**
 
@@ -115,7 +119,7 @@ horus
 ```
 
 <details>
-<summary><strong>With <code>pip</code> (Python 3.10–3.13)</strong></summary>
+<summary><strong>With `pip` (Python 3.10-3.13)</strong></summary>
 
 ```sh
 python3 -m venv .venv
@@ -123,6 +127,8 @@ source .venv/bin/activate
 pip install -e .
 horus
 ```
+
+</details>
 
 </details>
 
@@ -140,8 +146,8 @@ horus tui                         # Interactive terminal control app (--server-u
 horus mcp                         # Run the Drone board MCP server (--no-perception for flight-only)
 
 # Setup & diagnostics
-horus setup                       # Download & verify SITL, ONNX, SAM 2.1 (DAM4SAM), and Depth Anything V2 models (--check, --skip-vision-models, --sam2-size)
-horus setup --local-vlm qwen3.5-4b  # Also download Qwen/Gemma GGUF + mmproj + pinned llama.cpp (b12900)
+horus setup                       # Download and verify SITL and vision models (--check, --with-grounder)
+horus setup --local-vlm qwen3.5-4b  # Optional: also download a local vision-language model
 horus doctor                      # Check Python, MuJoCo, SITL, models, serial ports, and AI keys (--json)
 
 # Help
@@ -199,7 +205,7 @@ horus/
 │   ├── commander/          # AI pilot backend, ASGI/SSE server & built UI (`web/`)
 │   ├── repl/               # Terminal Control app (`horus tui`)
 │   ├── mcp_server/         # Drone board MCP HTTP server (`horus mcp`)
-│   ├── autonomy/           # Autonomous Vision Mode (GPU DAM4SAM SAM 2.1 + Depth Anything V2 + 20 Hz GUIDED flight controller + Agent Vision / Moondream / Gemini / Local llama.cpp VLM spotters)
+│   ├── autonomy/           # Autonomous Vision Mode
 │   ├── executor/           # Flight moves engine (single move, watchdog, operator_lock, auto_rth)
 │   ├── flight/             # Autopilot link (MAVLink velocity setpoints & ArduPilot interface)
 │   ├── perception/         # Camera vision (YOLOv8n + OSNet ReID, Set-of-Mark, CSRT, AprilTag)
@@ -222,80 +228,18 @@ horus/
 └── PLAN.md                 # Phased roadmap & block tracking
 ```
 
-## Flight Control Engines: Classic Agent Mode vs Autonomous Vision Mode
+## Flight Control Engines
 
-HORUS separates **Layer 1 (The Brain)** (`AI Pilot` or external MCP agents like Claude Code, Codex, and Cursor) from **Layer 2 (The Flight Control Engine)** in **Settings -> Flight Control Engine**. Switching engines updates both the built-in AI Pilot and external MCP clients automatically.
+HORUS Studio offers two ways to fly, selected in **Settings -> Flight Control Engine**:
 
-| Capability | Classic Agent Mode (Step-by-Step) | Autonomous Vision Mode (20 Hz Flight Loop) |
-| --- | --- | --- |
-| Control loop | Turn-based discrete moves (`goto`, `move`, `turn`) chosen by the AI one snapshot at a time | 20 Hz acceleration-limited `GUIDED` flight/safety loop (`AutonomyFlightController`) fed by streaming GPU `DAM4SAM` + periodic Depth V2 + 20 Hz ToF, critically damped world-frame gimbal tracking, and 360 panorama search (`look_around`, `approach_target`, `follow_target`, `orbit_target`) |
-| Local GPU vision | None required (0 GB CUDA VRAM) | Streaming CUDA `DAM4SAM` (`sam2.1-hiera-small`, RAM+DRM memory) + periodic `Depth-Anything-V2-Metric-*-Small-hf` (FP16, stride 3 default), `< 3 GB VRAM` auto-managed budget |
-| Visual spotter | Optional open-vocab grounder | Selectable: Agent Vision (`0.1` dashed / `0.2` solid 4-edge coordinate grid, default), Moondream Cloud (`moondream3.1-9B-A2B`), Gemini Robotics-ER 2 (`v1beta`), or Local Model (PC) via built-in managed `llama.cpp` (`llama-server`) or External Server |
-| Studio controls | Selectable AI Pilot model, Stop AI turn button, persistent Studio MCP gateway (`:8000`), editable System Prompts | Same persistent Studio MCP gateway + AI Pilot brain + editable System Prompts + Stop AI turn + SAM 2.1 model selector (`tiny` / `small` / `base-plus`) + live OpenCV stream HUD (`spotter \| status \| depth \| dist`) |
-| Arrival & standoff | AI inspects telemetry/frames between moves | Eroded SAM 2.1 mask metric depth, rangefinder priority, configurable `max_distance_m` & `max_travel_m` click-to-fly checkpoints, hard `>= 1.0 m` minimum standoff (`1.8 m` indoor / `2.5 m` outdoor for people), stall/obstacle guard |
+- **Classic Agent Mode:** the AI pilot chooses discrete moves (`take_off`, `goto`, `move`, `turn`) one at a time and inspects the result between moves.
+- **Autonomous Vision Mode:** onboard vision tracks a target and flies to it for you. You ask for a target, and HORUS locks on, approaches and stops at a safe distance.
 
-Targeting is **one shot**: the AI pilot (or an external MCP agent such as Claude Code connected to Studio's persistent `:8000/mcp` gateway) inspects the initial view before maneuvering, reads one normalized `[x, y]` bracketed against the `0.1` dashed / `0.2` solid 4-edge grid on `capture_snapshot`, and passes it straight to `approach_target(point=[x, y], description="...", stop_distance_m=3.0, max_distance_m=4.5)` (or adds `max_travel_m=...` for bounded click-to-fly legs with live checkpoint snapshots). HORUS seeds GPU `DAM4SAM` (`SAM 2.1`) + periodic `Depth Anything V2` (sampling metric depth strictly inside the eroded mask) while `AutonomyFlightController` closes the 20 Hz `GUIDED` safety and velocity loop, so the agent spots once and never steers frame by frame. DAM4SAM maintains a pinned frame-0 anchor alongside a 3-slot Recent Appearance Memory (RAM) and 3-slot Distractor-Resolving Memory (DRM) with explicit per-step tensor pruning to keep VRAM bounded. When a target leaves the camera view or becomes occluded, HORUS pauses immediately in hover with the gimbal frozen (`Target out of view | Waiting`) and automatically re-acquires anywhere in frame with zero VLM calls, escalating only if `HORUS_OUT_OF_VIEW_TIMEOUT_S` (`6.0 s` default) expires.
+Switching engines updates both the built-in AI pilot and external MCP agents together. See [Architecture](https://horus-drone.github.io/horus/concepts/architecture/) for how the two engines compare, [MCP tools](https://horus-drone.github.io/horus/reference/mcp-tools/) for the agent control contract, and the [Safety Model](https://horus-drone.github.io/horus/concepts/safety-model/) for the safety layers in each mode.
 
-### `./models/` Folder Layout & Local Setup (`Windows` & `Linux`)
+### GTA V Game Truth (Oracle)
 
-Store all vision weights, local VLMs, and managed `llama.cpp` binaries directly under `./models/`:
-
-```text
-models/
-├── sam2.1-hiera-small/                        # Default DAM4SAM SAM 2.1 weights (tiny / small / base-plus)
-│   ├── config.json
-│   └── model.safetensors
-├── Depth-Anything-V2-Metric-Indoor-Small-hf/
-│   ├── config.json
-│   ├── preprocessor_config.json
-│   └── model.safetensors
-├── Depth-Anything-V2-Metric-Outdoor-Small-hf/
-│   ├── config.json
-│   ├── preprocessor_config.json
-│   └── model.safetensors
-├── local_vlm/                                 # Local VLM spotters (Qwen 3.5 4B / 2B / Gemma 4 E2B)
-│   └── qwen3.5-4b/
-│       ├── Qwen3.5-4B-UD-Q4_K_XL.gguf
-│       └── mmproj-F16.gguf
-└── bin/                                       # Cross-platform llama.cpp llama-server (Windows .exe / Linux binary)
-```
-
-`horus setup` (which also runs automatically on one-line installs and on startup whenever required SITL or model files are missing) downloads SITL, ONNX, DAM4SAM SAM 2.1 (`--sam2-size`), and Indoor/Outdoor Depth Anything V2 models by default:
-
-```bash
-# Download/verify SITL, ONNX, SAM 2.1, and Depth Anything V2 models (default)
-horus setup
-
-# Optional: also install a Local VLM preset (qwen3.5-4b) GGUF + mmproj + pinned llama.cpp (b12900)
-horus setup --local-vlm qwen3.5-4b
-# Lighter presets: qwen3.5-2b | gemma-4-e2b
-```
-
-Built-in local VLM mode runs exclusively via managed `llama.cpp` (`llama-server`, pinned release `b12900` with automatic CUDA 12/13 + `cudart`, Vulkan, or CPU archive selection; `llama-server` boots asynchronously so 3D world startup never blocks). You can also select **External Server** to point at Ollama (`ollama pull qwen3.5:4b` on `http://127.0.0.1:11434/v1`) or an external OpenAI-compatible vision server.
-
-### Visual Spotter API Keys (Moondream / Gemini)
-
-1. For **Moondream Cloud**, create a key at `console.moondream.ai`, paste it in **Settings -> Flight Control Engine**, click **Save Key**, and click **Test Connection**.
-2. For **Gemini Robotics-ER 2**, open [Google AI Studio API Keys](https://aistudio.google.com/apikey), paste your key (or reuse your `AI Pilot` `GEMINI_API_KEY`), and test connection on `v1beta`.
-3. For **Local Model (PC)**, select **Built-in (`models/local_vlm/`)** (managed `llama-server` auto-starts/stops cleanly with Autonomous Vision Mode) or **External Server** (e.g., Ollama on `http://127.0.0.1:11434/v1`). Raw keys are never sent back to the frontend over HTTP.
-
-### Safety Layers and Autopilot Backstops
-
-- **Pilot RC override yield:** Leaving ArduCopter `GUIDED` mode (`LOITER`, `BRAKE`, `STABILIZE`, `RTL`, `LAND`) immediately stops velocity streaming and yields control (`pilot_override`).
-- **Dead-man watchdogs:** Stale perception frames or stale skill velocity commands (`> 500 ms`) automatically command zero-velocity hover.
-- **Mode-aware safety profiles & standoff bounds:** Minimum `1.0 m` target standoff across all targets, with person targets clamped to at least `1.8 m` (Indoor: `0.6 m/s`, `1.2 m` obstacle brake) or `2.5 m` (Outdoor: `1.5 m/s`, `2.0 m` obstacle brake). `approach_target` accepts an optional `max_distance_m` to stop safely inside `[stop_distance_m, max_distance_m]` near obstacles or terrain.
-- **Rangefinder priority:** Fresh MAVLink `OBSTACLE_DISTANCE` / forward `DISTANCE_SENSOR` telemetry overrides advisory monocular depth.
-- **Autopilot backstops (SITL / field recommended):** Keep `FENCE_ENABLE=1`, `FENCE_RADIUS=60`, `FENCE_ALT_MAX=30`, and `FS_GCS_ENABLE=1` enabled in ArduCopter.
-
-### Testing Both Modes in SITL
-
-1. Launch HORUS Studio (`horus`) and start **Built-in 3D (`indoor_sar` or `urban_plaza`)**.
-2. In **Classic Agent Mode**, ask the AI Pilot or an external MCP client to take off and inspect candidates step-by-step.
-3. Switch **Settings -> Flight Control Engine** to **Autonomous Vision Mode**, verify all Readiness Checklist items are green, then send a natural-language prompt such as *"Take off and approach the person in the red shirt, stopping 3 meters away."*
-
-### GTA V Game Truth (no YOLO, no SAM 2)
-
-In the GTA V Test world, `config/horus_gta.yaml` sets `perception.detector_model: oracle`. `HorusGta.dll` casts occlusion rays (blocked by terrain, buildings, vehicles, peds and objects; glass and foliage pass through) and sends JSON v2 on UDP 5616, tagged with the frame it belongs to. HORUS pairs each image with its own report (`game_frame`), so boxes, entity IDs and distances are exact. From the HORUS Studio mission editor (**Ray tracing** card), you can pick which entity types and specific entity IDs are ray-traced live over UDP 5617 (`HORC`). Only unblocked (`seen`) entities are exposed to the AI; human views colour boxes by visibility state (**Seen** green, **Unseen** grey, **Cached** amber, **Lost** red). Autonomous Vision Mode uses the same data there (Studio shows **Game truth (GTA)**): candidates, locks and follows stay on one game entity and need no GPU. The mod also draws each seen ray in game (`[oracle] draw_rays=1`); see `gta/horus_mod/README.md` ("Oracle") for every setting.
+In the GTA V Test world, HORUS can use live game-truth detections and entity tracking (`Game truth (GTA)`) instead of YOLO and SAM 2, with live ray-tracing entity filters in HORUS Studio and no GPU required. See the [GTA V guide](https://horus-drone.github.io/horus/simulation/gta-v/) and [gta/horus_mod/README.md](gta/horus_mod/README.md) for setup and settings.
 
 ## License & Credits
 

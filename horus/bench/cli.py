@@ -153,6 +153,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.set_defaults(func=_cmd_link_probe)
 
     sub.add_parser("generate", help="Generate deterministic mission instances and a suite.")
+    sub.add_parser("objective", help="Prompt-driven GTA V objective generator, checker, paper, scorer, and 20-seed runner.")
     sub.add_parser("run-trial", help="Run one row of a campaign plan.")
     p_campaign = sub.add_parser("campaign", help="Plan or probe a version-matrix campaign.")
     campaign_sub = p_campaign.add_subparsers(dest="campaign_command", required=True)
@@ -190,6 +191,10 @@ def main(argv: list[str] | None = None) -> int:
             from .generate import main as generate
 
             return generate(argv[1:])
+        if command == "objective":
+            from .objective_generator.cli import main as objective_main
+
+            return objective_main(argv[1:])
         if command == "run-trial":
             from .run import main_run_trial
 

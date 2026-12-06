@@ -38,8 +38,44 @@
   slope); a world restart puts the quad back at home. ArduPilot moves home to where it arms, so
   after a take-off away from home `rth` lands there; fly home with `goto` instead.
 - Unit tests run fine locally in docker; `pytest-timeout` is not installed, so always wrap them in a
-  shell `timeout` and run the suite file by file:
+  shell `timeout` and run test files one by one. Run only the targeted files for the change (see
+  "Testing: targeted by default" below):
   `timeout 900 docker run --rm -v "$PWD":/horus -w /horus --entrypoint /opt/horus-venv/bin/python horus-sim:local-s1s2-gui -m pytest -q <files>`
+
+## Agent instructions: communication vision
+
+HORUS is flown by AI agents, so how HORUS speaks to agents is part of the product. The vision:
+any agent, with no memory of earlier sessions and no knowledge of this codebase, should be able
+to pick up the drone board tools and fly safely and confidently, in any setting (a real drone
+outdoors, a test world, indoors), from the instructions and tool descriptions alone.
+
+Rules for every agent-facing text (MCP server instructions, commander and crew prompts, the
+flight guide, tool descriptions, and guidance carried inside tool results):
+
+- Plain and short: everyday words over jargon, one idea per sentence or bullet, only as long
+  as the job needs. Keep every agent-facing text as short, clear and understandable as
+  possible: a long, crowded or ambiguous instruction is likely to confuse the agent reading
+  it and make it misunderstand or misuse the tools, so cut wording, split ideas, and prefer
+  the plainest phrasing that still says exactly what to do next. Define a term the first
+  time it is needed, or use a plainer word instead
+  (say "the tracker", not an internal model name; "direct distance from the camera", not
+  unexplained "slant"; "metres from home", not an unexplained frame acronym).
+- General, never mission-specific: describe the drone, the camera, coordinates and the tool
+  contract. Never write instructions for one particular target, place, scene or past flight,
+  and never name a past mission or its date in agent-facing text. Generalized lessons a
+  flying agent needs belong in these served texts themselves (flying agents work outside
+  this repo and never see this file); mission history belongs in `PLAN.md` status history
+  or in tests, not in prompts.
+- Self-contained: assume the reader sees only the tool list, these texts and tool results.
+  State units, coordinate frames, angles and what each result field means, every time it
+  matters. Generic call shapes (tool name plus arguments) are fine; worked stories are not.
+- Safety first and consistent: the same safety rules (for example never land or fly home
+  unless asked, one move at a time, be sure before flying to a lock, stop after success) must
+  read the same everywhere they appear. When a contract changes, update every surface in the
+  same change: `horus/mcp_server/guidance.py`, tool docstrings in `horus/mcp_server/`, result
+  texts in `horus/autonomy/skills.py`, and the tests that pin the wording.
+- Say what to do next: errors and unusual statuses should tell the agent the concrete next
+  action (what to call, with what), not just what went wrong.
 
 ## Architecture and plan
 
@@ -53,16 +89,47 @@
   Flight moves, Camera vision, Autopilot link, ArduPilot, Test world.
 - A change that alters behaviour updates `README.md`, the design document's "Built and planned"
   table and `PLAN.md`'s status in the same step.
+- Keep `README.md` short and clear for a first reader: what HORUS is, how to install and run it,
+  highlights, architecture sketch, safety principles, project structure, license. Do not add deep
+  technical detail to README (control contracts, model layouts, API key steps, autopilot
+  parameters, long comparison tables). That material belongs in `docs/` or the documentation
+  site (`site/`); put a one-line summary and a link in README instead. Edit README only when
+  install, quickstart, highlights or structure actually change, and keep any addition brief.
 
 ## Working rules
 
 - Never touch the lecture deliverables `docs/course/` and `docs/paf/`, or `annotated.jpg`,
   `omp-session-*.html`, `models/`, `data/`, `runs/`, `.venv-host/`.
-- Team rule (2026-11-30): a change you are sure of, have tested yourself, and that passes all
-  tests (the unit suite file by file as above, plus `npm run build` in `ui/` when the UI changed)
-  goes straight to `main`: commit and push, no PR. Open a PR only when you want a review or are
-  unsure, and merge your own PR yourself once it is tested. Never force-push `main` or rewrite
-  its history.
+- Team rule (2026-11-30, amended): a change you are sure of, have tested yourself, and that passes
+  the targeted tests for the areas it touches (see "Testing: targeted by default" below; plus
+  `npm run build` in `ui/` when the UI changed) goes straight to `main` with no PR, but only after verification: show the user the
+  uncommitted changes and how they were verified, and ask the user to confirm before committing.
+  Never commit or push to any branch (including `main`) before the user has verified and
+  approved. Open a PR only when you want a review or are unsure, and merge your own PR yourself
+  once it is tested and verified. Never force-push `main` or rewrite its history.
+- When the user asks you to commit, base the commit message on the entire git diff at
+  commit time (`git diff` plus `git diff --cached`): read the full diff first and cover
+  every changed area in it, including earlier staged or unstaged work. Never base the
+  message only on what you changed in the last message or edit, or on a partial summary.
+- Never use an em dash (the long dash character) in docs, commit messages, PR comments or replies.
+  Use a hyphen, a colon, commas or parentheses instead.
+- Before posting PR or issue comments on the user's behalf, show the draft comment(s) and wait
+  for the user's approval. Do not comment first and report afterwards.
 - Work with many atomic items runs as a seref_loop ledger `LOOP_<SLUG>.md` (see `PLAN.md`,
   "How to run a phase as a loop"); `LOOP_DIAGRAM_ALIGN.md` is the worked example.
-- Leave pick-up notes for the next session in `NEXT_SESSION.md`.
+
+## Testing: targeted by default
+
+- Run only the tests that cover the code you changed. Before running anything, map each
+  changed file to its test file(s) (for example `horus/autonomy/skills.py` and
+  `horus/mcp_server/autonomy.py` to `tests/test_autonomy_agent_grounding.py`) and run those,
+  file by file with a shell `timeout` as above.
+- Do not run the full test suite by default. It is slow, and a green full run mostly re-proves
+  code the change never touched. Run the full suite only when the change is cross-cutting
+  (shared contracts, tool schemas or roles, safety guards, executor or flight-core behaviour),
+  when targeted runs leave a real doubt about wider breakage, when preparing a release, or
+  when the user explicitly asks for it. Say which files you ran and why the rest were skipped.
+- New or changed behaviour needs a targeted test in the file that already covers that area;
+  if the failing part of a mission or bug was tooling or instructions, test that layer (the
+  MCP tools and prompts), not only the internals below it.
+

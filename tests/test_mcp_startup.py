@@ -191,7 +191,7 @@ def test_flight_only_cli_and_config_skip_camera(monkeypatch, tmp_path, argv, con
     calls = {}
 
     class Flight:
-        def __init__(self, settings):
+        def __init__(self, settings, **_kwargs):
             calls["flight_settings"] = settings
 
         def connect(self):
@@ -713,3 +713,28 @@ def test_back_to_back_event_waits_keep_a_real_hold_from_auto_rth():
         assert [e for e in asyncio.run(bus.wait(0, 0.0)) if e["kind"] == "auto_rth"]
     finally:
         executor.close()
+
+
+def test_depth_frame_tool_serves_the_board_rendered_map_and_reports_unavailable():
+    from horus.mcp_server import perception
+
+    jpeg = b"\xff\xd8\xff\xd9"
+    meta = {"frame_id": 3, "depth_fps": 9.5, "max_range_m": 40.0, "environment_mode": "outdoor"}
+
+    class _Manager:
+        def render_latest_depth(self):
+            return jpeg, meta
+
+    content = perception.get_depth_frame(SimpleNamespace(control_mode_manager=_Manager()))
+    image = next(block for block in content if getattr(block, "data", None) is not None)
+    text = next(block for block in content if hasattr(block, "text"))
+    assert image.data == jpeg
+    assert image._mime_type == "image/jpeg"
+    assert json.loads(text.text) == meta
+
+    class _ClassicManager:
+        def render_latest_depth(self):
+            return None
+
+    with pytest.raises(RuntimeError, match="depth view unavailable"):
+        perception.get_depth_frame(SimpleNamespace(control_mode_manager=_ClassicManager()))

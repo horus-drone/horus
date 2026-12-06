@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+
 import inspect
 import logging
 import os
@@ -10,6 +11,7 @@ import threading
 import time
 from typing import Any, Callable, Literal
 
+from horus.accelerator import release_accelerator_memory
 from horus.autonomy.event_logger import AutonomyEventLogger
 from horus.autonomy.flight_controller import AutonomyFlightController
 from horus.autonomy.grounding_service import (
@@ -407,6 +409,23 @@ class ControlModeManager:
             res = {"status": "stopped", "message": "Idle."}
         return res
 
+    def set_gimbal_lock(self, enabled: bool) -> dict[str, Any]:
+        """Keep the gimbal on the locked target during manual flight, until released here."""
+        skills = self.skills
+        if skills is not None and hasattr(skills, "set_gimbal_lock"):
+            return skills.set_gimbal_lock(bool(enabled))
+        if enabled:
+            return {
+                "status": "no_lock",
+                "message": "No visible target lock for the gimbal to follow.",
+                "gimbal_lock": False,
+            }
+        return {
+            "status": "cleared",
+            "message": "Gimbal lock released.",
+            "gimbal_lock": False,
+        }
+
     def clear_target_lock(self) -> dict[str, Any]:
         """Clear the active target lock without disrupting hover."""
         skills = self.skills
@@ -462,15 +481,10 @@ class ControlModeManager:
                     vram_drop = self._vision.unload()
                     self._vision = None
                 self._skills = None
-                gc.collect()
                 if oracle_feed is None:
-                    try:
-                        import torch
-
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+                    release_accelerator_memory()
+                else:
+                    gc.collect()
                 self._control_system = "classic"
                 self._last_error = None
                 return {
@@ -611,6 +625,17 @@ class ControlModeManager:
                 self._controller.set_environment_mode(target)
             return target
 
+    def set_camera_hfov_deg(self, hfov_deg: float) -> float:
+        """Update the camera horizontal FOV used by depth scale and bearings."""
+        value = max(1.0, min(179.0, float(hfov_deg)))
+        with self._lock:
+            self._hfov_deg = value
+            if self._vision is not None and hasattr(self._vision, "set_hfov_deg"):
+                self._vision.set_hfov_deg(value)
+            if self._skills is not None and hasattr(self._skills, "set_hfov_deg"):
+                self._skills.set_hfov_deg(value)
+            return value
+
     def reload_api_key(self, api_key: str | None = None) -> dict[str, Any]:
         with self._lock:
             md_key = resolve_moondream_key(self.settings_store).api_key
@@ -651,14 +676,37 @@ class ControlModeManager:
                     self._skills.set_reanchor_cooldown(self._reanchor_cooldown_s)
 
     def render_latest_frame(
-        self, *, hud: bool = True, snapshot: VisionSnapshot | None = None,
+        self,
+        *,
+        hud: bool = True,
+        coord_grid: bool = False,
+        snapshot: VisionSnapshot | None = None,
     ) -> tuple[bytes, dict[str, Any]] | None:
-        """Return `(jpeg_bytes, metadata)` from System 1 VisionEngine when active."""
+        """Return `(jpeg_bytes, metadata)` from System 1 VisionEngine when active.
+
+        The live HUD uses the newest raw camera frame so the video stream
+        keeps the source frame rate while DAM4SAM tracks. An agent snapshot
+        (``hud=False``) uses the last SAM processed frame, so its box and
+        pixels always belong together.
+        """
         with self._lock:
             if self._control_system != "autonomy" or self._vision is None:
                 return None
-            snap = snapshot if snapshot is not None else self._vision.latest_snapshot()
-            if snap is None:
+            vision = self._vision
+            live_getter = getattr(vision, "latest_live_frame", None)
+            live = live_getter() if hud and snapshot is None and callable(live_getter) else None
+            snap = snapshot if snapshot is not None else vision.latest_snapshot()
+            if live is not None and (snap is None or snap.oracle_candidates is None):
+                frame = live.bgr_frame
+                target = live.locked_target
+                frame_id = live.frame_id
+                timestamp = live.timestamp
+            elif snap is not None:
+                frame = snap.bgr_frame
+                target = snap.locked_target
+                frame_id = snap.frame_id
+                timestamp = snap.timestamp
+            else:
                 return None
             if hud:
                 spotter_badge = (
@@ -666,27 +714,53 @@ class ControlModeManager:
                     if self._grounding_provider_name == "local"
                     else ""
                 )
-                jpeg = self._vision.render_hud_snapshot_jpeg(spotter_label=spotter_badge, snapshot=snap)
+                if snapshot is not None or (snap is not None and snap.oracle_candidates is not None):
+                    jpeg = vision.render_hud_snapshot_jpeg(
+                        spotter_label=spotter_badge,
+                        coord_grid=coord_grid,
+                        snapshot=snap,
+                    )
+                else:
+                    jpeg = vision.render_hud_snapshot_jpeg(
+                        spotter_label=spotter_badge,
+                        coord_grid=coord_grid,
+                        live_frame=live,
+                    )
             else:
-                # For AI inspection, show the lock when active or a clean image when idle.
-                phase = "locked" if snap.locked_target is not None else "idle"
-                jpeg = render_target_snapshot_jpeg(snap.bgr_frame, snap.locked_target, phase=phase)
+                # For AI inspection: show the exact processed frame and box together.
+                phase = "locked" if target is not None else "idle"
+                jpeg = render_target_snapshot_jpeg(frame, target, phase=phase)
             if jpeg is None:
                 return None
 
-        target = snap.locked_target
         meta = {
-            "frame_id": snap.frame_id,
-            "timestamp": snap.timestamp,
-            "observation_age_s": max(0.0, time.monotonic() - snap.timestamp),
-            "width": int(snap.bgr_frame.shape[1]),
-            "height": int(snap.bgr_frame.shape[0]),
-            "clearance_m": None if snap.clearance_m is None else round(snap.clearance_m, 2),
+            "frame_id": frame_id,
+            "timestamp": timestamp,
+            "observation_age_s": max(0.0, time.monotonic() - timestamp),
+            "width": int(frame.shape[1]),
+            "height": int(frame.shape[0]),
+            "clearance_m": None if (snap is None or snap.clearance_m is None) else round(snap.clearance_m, 2),
             "locked_target": target.to_dict() if target is not None else None,
-            "candidates": snap.candidate_dicts(),
-            **({"game_frame": snap.game_frame} if snap.oracle_candidates is not None else {}),
+            "candidates": (
+                snap.candidate_dicts()
+                if snap is not None
+                else ([target.to_candidate_dict()] if target is not None else [])
+            ),
+            **({"game_frame": snap.game_frame} if (snap is not None and snap.oracle_candidates is not None) else {}),
         }
         return jpeg, meta
+
+    def render_latest_depth(self) -> tuple[bytes, dict[str, Any]] | None:
+        """Return `(jpeg_bytes, metadata)` for the latest Depth Anything map, or None.
+
+        Only Autonomous Vision Mode produces a depth map. The board renders the JPEG on
+        demand, so no work happens while no depth view is connected.
+        """
+        with self._lock:
+            if self._control_system != "autonomy" or self._vision is None:
+                return None
+            vision = self._vision
+        return vision.render_depth_snapshot_jpeg()
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -700,6 +774,11 @@ class ControlModeManager:
             g_stats = self._grounding.stats() if self._grounding is not None else {}
             lock = self._skills.lock_info() if self._skills is not None else None
             active_skill = self._skills.active_skill() if self._skills is not None else None
+            gimbal_lock = (
+                bool(self._skills.gimbal_lock_enabled())
+                if self._skills is not None and hasattr(self._skills, "gimbal_lock_enabled")
+                else False
+            )
             preflight = (
                 self._controller.autopilot_preflight_check()
                 if self._controller is not None
@@ -727,14 +806,17 @@ class ControlModeManager:
                 "ready": bool(self._vision is not None) if self._control_system == "autonomy" else True,
                 "error": self._last_error,
                 "vision_fps": v_stats.get("vision_fps", 0.0),
+                "tracker_fps": v_stats.get("tracker_fps", 0.0),
                 "depth_fps": v_stats.get("depth_fps", 0.0),
                 "perception_latency_ms": v_stats.get("perception_latency_ms", 0.0),
                 "loop_hz": c_status.get("loop_hz", 0.0),
                 "vram_mb": vram.get("allocated_mb", 0.0),
                 "vram_peak_mb": vram.get("peak_mb", 0.0),
                 "depth_residency_mode": v_stats.get("depth_residency_mode", "unloaded"),
+                "camera_hfov_deg": v_stats.get("camera_hfov_deg", round(self._hfov_deg, 2)),
                 "depth_scale": v_stats.get("depth_scale", 1.0),
                 "active_skill": active_skill,
+                "gimbal_lock": gimbal_lock,
                 "locked_target": lock,
                 "tracker_score": v_stats.get("tracking_score"),
                 "tracking_health": v_stats.get("tracking_health"),
