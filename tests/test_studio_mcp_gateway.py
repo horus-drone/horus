@@ -12,6 +12,7 @@ import uvicorn
 from horus.config import HorusConfig
 from horus.flight import Pose
 from horus.mcp_client import call_json, open_session
+from horus.mcp_server.guidance import mcp_server_instructions
 from horus.mcp_server.roles import create_role_gated_mcp
 from horus.mcp_server.server import create_application, create_mcp
 from horus.studio.mcp_gateway import StudioMcpGateway
@@ -81,7 +82,10 @@ def test_persistent_mcp_gateway_survives_idle_and_session_restarts(tmp_path: Pat
                 )
                 assert init_resp.status_code == 200
                 instr = init_resp.json()["result"].get("instructions", "")
-                assert "take_off" in instr and "wait_for_task" in instr and "capture_snapshot" in instr
+                # The gateway serves the manual for the configured control system (classic by default).
+                st = store.load_settings()
+                assert instr == mcp_server_instructions(st.control_system, st.link_loss_rth_delay_s)
+                assert "take_off" in instr and "wait_for_task" in instr
 
             # External client connects ONCE while no world is running (idle)
             async with open_session(gw.public_url, token, client_name="claude-code") as session:

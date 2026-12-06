@@ -125,7 +125,7 @@ def test_horus_mcp_call_uses_streamable_http_and_saves_image(
 
     main(["get-prompt", "horus_commander"])
     prompt_output = capsys.readouterr().out
-    assert "event-driven" in prompt_output
+    assert "[HORUS event]" in prompt_output
     assert "current tracker IDs" in prompt_output
 
     main(["get_state"])
