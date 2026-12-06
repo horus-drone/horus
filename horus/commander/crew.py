@@ -797,7 +797,7 @@ class Crew:
                 session = None
                 if member.settings.provider in _API_PROVIDERS:
                     session = await self._stack.enter_async_context(
-                        open_session(self.server_url, member.token)
+                        open_session(self.server_url, member.token, client_name="horus-crew")
                     )
                 member.backend = await create_backend(
                     member.settings, self.server_url, member.token, prompt,
@@ -1113,7 +1113,9 @@ class Crew:
                 )
             session = None
             if settings.provider in _API_PROVIDERS:
-                session = await stack.enter_async_context(open_session(self.server_url, token))
+                session = await stack.enter_async_context(
+                    open_session(self.server_url, token, client_name="horus-crew")
+                )
             backend = await create_backend(
                 settings, self.server_url, token, prompt,
                 api_key=self._api_key, session=session,

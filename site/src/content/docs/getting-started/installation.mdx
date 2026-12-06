@@ -98,7 +98,7 @@ cd horus
   </TabItem>
 </Tabs>
 
-On first launch, `horus` automatically runs `horus setup` if required SITL/ONNX assets are missing (pass `--no-auto-setup` or set `HORUS_SKIP_SETUP=1` to skip, or run `horus setup` manually ahead of time).
+On launch, `horus` automatically runs `horus setup` if required SITL, ONNX, SAM 2.1, or Depth Anything V2 model files are missing (pass `--no-auto-setup` or set `HORUS_SKIP_SETUP=1` to skip, or run `horus setup` manually ahead of time).
 
 </details>
 
@@ -112,6 +112,32 @@ HORUS uses a hybrid storage layout based on how you run it:
 | **Installed package** (`install.sh`, `install.ps1`, `uv tool`, `pip`) | OS user cache dir (`~/.cache/horus/assets`, `~/Library/Caches/horus/assets`, `%LOCALAPPDATA%\horus-drone\horus\Cache\assets`) | OS user data dir (`~/.local/share/horus/runs`, `~/Library/Application Support/horus/runs`, `%LOCALAPPDATA%\horus-drone\horus\runs`) | OS user config dir (`~/.config/horus`, `~/Library/Application Support/horus`, `%LOCALAPPDATA%\horus-drone\horus`) |
 
 Override any location with `HORUS_ASSETS_DIR`, `HORUS_RUNS_DIR`, or `HORUS_CONFIG_DIR` (run `horus doctor` to inspect the resolved paths).
+
+### Autonomous Vision model files
+
+In a source checkout, all vision weights, local VLMs, and managed `llama.cpp` binaries live directly under `./models/`:
+
+```text
+models/
+├── sam2.1-hiera-small/                        # Default DAM4SAM SAM 2.1 weights (tiny / small / base-plus)
+│   ├── config.json
+│   └── model.safetensors
+├── Depth-Anything-V2-Metric-Indoor-Small-hf/
+│   ├── config.json
+│   ├── preprocessor_config.json
+│   └── model.safetensors
+├── Depth-Anything-V2-Metric-Outdoor-Small-hf/
+│   ├── config.json
+│   ├── preprocessor_config.json
+│   └── model.safetensors
+├── local_vlm/                                 # Local VLM spotters (Qwen 3.5 4B / 2B / Gemma 4 E2B)
+│   └── qwen3.5-4b/
+│       ├── Qwen3.5-4B-UD-Q4_K_XL.gguf
+│       └── mmproj-F16.gguf
+└── bin/                                       # Cross-platform llama.cpp llama-server (Windows .exe / Linux binary)
+```
+
+`horus setup` (which also runs automatically on one-line installs and on startup whenever required SITL or model files are missing) downloads SITL, ONNX, SAM 2.1 (`--sam2-size`), and the Indoor/Outdoor Depth Anything V2 models by default. Add `--local-vlm qwen3.5-4b` (lighter presets: `qwen3.5-2b`, `gemma-4-e2b`) to also install a local VLM. Built-in local VLM mode runs via managed `llama.cpp` (`llama-server`, pinned release `b12900`, with automatic CUDA, Vulkan, or CPU archive selection; it boots asynchronously so 3D world startup never blocks). Alternatively select **External Server** to point at Ollama (`ollama pull qwen3.5:4b` on `http://127.0.0.1:11434/v1`) or another external OpenAI-compatible vision server. See [CLI & Configuration](/horus/reference/cli-and-config/) for the full setup options and environment variables.
 
 ## Companion board install
 
@@ -133,7 +159,7 @@ When installing into a specialized environment (a lean **AI pilot** host, a head
 
 | Extra | What it installs | Typical use |
 | --- | --- | --- |
-| *(default)* | Studio, built-in 3D **Test world** (MuJoCo), **Drone board**, ONNX Runtime, OpenCV contrib, Anthropic & OpenAI SDKs | Standard laptop / workstation install |
+| *(default)* | Studio, built-in 3D **Test world** (MuJoCo), **Drone board**, **Autonomous Vision Mode** (`torch`, `transformers`, `huggingface_hub`, `google-genai`, `pydantic`, `Pillow`), ONNX Runtime, OpenCV contrib, Anthropic & OpenAI SDKs | Standard laptop / workstation install (no extra tag needed) |
 | `board` | `PyYAML`, `mcp`, `uvicorn`, `pymavlink`, `numpy`, `onnxruntime`, `pyserial` | Companion computers running `horus mcp` only |
 | `commander` | `mcp`, `httpx`, `uvicorn` | Lean host running **HORUS Studio** / `horus tui` against a remote **Drone board** |
 | `server` | `commander` + `pymavlink` | Flight-only **Drone board** (`horus mcp --no-perception`) |

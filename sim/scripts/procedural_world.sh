@@ -6,17 +6,29 @@
 _procedural_sim_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 _procedural_project_dir="$(cd -- "${_procedural_sim_dir}/.." && pwd)"
 
+_horus_profile_python() {
+  # Prefer an explicit interpreter, then the checkout's venv (it has PyYAML for config checks),
+  # then the container/system Python.
+  if [[ -n "${HORUS_WORLDGEN_PYTHON:-}" ]]; then
+    printf '%s\n' "${HORUS_WORLDGEN_PYTHON}"
+  elif [[ -x "${_procedural_project_dir}/.venv/bin/python" ]]; then
+    printf '%s\n' "${_procedural_project_dir}/.venv/bin/python"
+  else
+    printf 'python3\n'
+  fi
+}
+
 horus_world_profile() {
   # Print "CONFIG PARAM_FILES" (container paths; PARAM_FILES is the colon-separated
   # HORUS_SITL_PARAM_FILE list) for a world stem, file name or SDF path, or nothing when the
   # world has no profile. The table lives in sim/scripts/world_profiles.py.
-  python3 "${_procedural_sim_dir}/scripts/world_profiles.py" "$1"
+  "$(_horus_profile_python)" "${_procedural_sim_dir}/scripts/world_profiles.py" "$1"
 }
 
 horus_check_world_config() {
   # Fail with a message when HORUS config $2 (container path) belongs to the other world than
   # $1 (a Gazebo world, or "gta"): a GTA config needs GTA's gta:// frames, a Gazebo one its camera.
-  python3 "${_procedural_sim_dir}/scripts/world_profiles.py" check-config "$1" "$2"
+  "$(_horus_profile_python)" "${_procedural_sim_dir}/scripts/world_profiles.py" check-config "$1" "$2"
 }
 
 procedural_world_stem() {

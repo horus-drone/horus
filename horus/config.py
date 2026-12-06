@@ -52,8 +52,12 @@ class GimbalSettings:
     pitch_min_deg: float = -90.0
     pitch_max_deg: float = 45.0
     yaw_limit_deg: float = 160.0
-    # GIMBAL_DEVICE_ATTITUDE_STATUS rate requested from the device.
-    status_rate_hz: float = 20.0
+    # GIMBAL_DEVICE_ATTITUDE_STATUS rate requested from the device. 40 Hz matches the pose
+    # stream, so visual servoing sees a fresh camera angle at the same cadence as the airframe.
+    status_rate_hz: float = 40.0
+    # Smooth slew-rate defaults for point()/look() interpolation (deg/s).
+    default_slew_rate_deg_s: float = 45.0
+    max_slew_rate_deg_s: float = 120.0
     # True for a device whose reported roll/pitch are relative to the vehicle body although its
     # flags claim horizon lock; HORUS then composes the vehicle lean back in.
     status_body_frame: bool = False
@@ -65,7 +69,14 @@ class GimbalSettings:
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 255:
                 raise ValueError(f"gimbal {name} must be an integer from 1 to 255")
-        for name in ("pitch_min_deg", "pitch_max_deg", "yaw_limit_deg", "status_rate_hz"):
+        for name in (
+            "pitch_min_deg",
+            "pitch_max_deg",
+            "yaw_limit_deg",
+            "status_rate_hz",
+            "default_slew_rate_deg_s",
+            "max_slew_rate_deg_s",
+        ):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError(f"gimbal {name} must be a finite number")
@@ -75,11 +86,18 @@ class GimbalSettings:
             raise ValueError("gimbal yaw_limit_deg must be between 0 and 180")
         if self.status_rate_hz <= 0.0:
             raise ValueError("gimbal status_rate_hz must be positive")
+        if self.default_slew_rate_deg_s <= 0.0 or self.max_slew_rate_deg_s <= 0.0:
+            raise ValueError("gimbal slew rates must be positive")
+        if self.default_slew_rate_deg_s > self.max_slew_rate_deg_s:
+            raise ValueError("gimbal default_slew_rate_deg_s must not exceed max_slew_rate_deg_s")
 
 
 @dataclass(frozen=True, slots=True)
 class ExecutorSettings:
     control_hz: float = 15.0
+    # Minimum wall-clock command lease. ``goto``/``move`` raise it from the leg's flight time and
+    # the measured sim slowdown, so a slow SITL leg does not expire mid-flight; a leg that stops
+    # closing on its target still ends as ``blocked`` after ~6 s without progress.
     command_ttl_s: float = 30.0
     # Go-to controller speeds. GUIDED velocity setpoints bypass ArduPilot's waypoint speed
     # parameters, so the controller flies its legs at these speeds; they are not safety limits.
@@ -95,12 +113,23 @@ class ExecutorSettings:
     # commander gives none; ArduPilot's yaw-rate limits bound any rate.
     turn_rate_deg_s: float = 30.0
     arrival_tolerance_m: float = 0.25
+    # Hard input guard on base moves: a ``goto``/``move``/``take_off`` target above
+    # ``max_altitude_m`` is rejected when the task is submitted, before anything arms or flies.
+    # Altitude above home is a quantity a real autopilot maintains (baro/GPS height above the
+    # takeoff point), so a generous ceiling is meaningful there; ``None`` disables it and a
+    # world can tighten it in its YAML. ``move``/``goto`` targets at or below home are already
+    # rejected separately. There is deliberately no horizontal ``max_radius_m``: HORUS pose is
+    # the autopilot's local EKF frame (origin at EKF init), not a measured distance from the
+    # home point — outdoors with GPS it approximates home, but GPS-denied it drifts and jumps
+    # on EKF resets, so a code-level radius guard would be false security. Horizontal
+    # geofencing stays with the autopilot's GPS fence (FENCE_RADIUS vs the home point).
+    max_altitude_m: float | None = 120.0
     camera_horizontal_fov_deg: float = 114.59155902616465
     default_gimbal_pitch_deg: float = 0.0
     link_loss_rth_delay_s: float = 30.0
     # Wall-clock freshness limit for pose, heading, forward-ToF and camera-frame samples driving
-    # motion. Real flight keeps the default; the flight link requests the control messages at
-    # 20 Hz (autopilot time) so the wall gap stays below it down to very low sim real-time factors.
+    # motion. Real flight keeps the default; the flight link requests pose and attitude at 40 Hz
+    # (autopilot time) so the wall gap stays below it down to very low sim real-time factors.
     telemetry_max_age_s: float = 1.5
     # Precision landing (RTH/LAND): while precision control owns the descent, hand back to the
     # autopilot LAND if altitude has not fallen at least precision_landing_min_descent_m_s for
@@ -128,6 +157,8 @@ class ExecutorSettings:
         _number(self, "camera_horizontal_fov_deg", 1.0, 179.0)
         _number(self, "default_gimbal_pitch_deg", -90.0, 45.0)
         _number(self, "turn_rate_deg_s", 0.0, low_open=True)
+        # Optional altitude ceiling; a set value must be positive (0 would refuse every flight).
+        _number(self, "max_altitude_m", 0.0, optional=True, low_open=True)
 
         # 0 or None disables the altitude-gated cruise speed.
         if not _number(self, "cruise_speed_m_s", 0.0, optional=True):

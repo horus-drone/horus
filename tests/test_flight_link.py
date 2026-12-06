@@ -17,6 +17,7 @@ class FakeMav:
         self.global_origin_messages: list[tuple[int, ...]] = []
         self.command_calls: list[tuple[object, ...]] = []
         self.position_target_calls: list[tuple[object, ...]] = []
+        self.param_set_calls: list[tuple[object, ...]] = []
 
     def set_gps_global_origin_send(self, *fields: int) -> None:
         self.global_origin_messages.append(fields)
@@ -26,6 +27,9 @@ class FakeMav:
 
     def set_position_target_local_ned_send(self, *fields: object) -> None:
         self.position_target_calls.append(fields)
+
+    def param_set_send(self, *fields: object) -> None:
+        self.param_set_calls.append(fields)
 
 
 class FakeConnection:
@@ -136,8 +140,8 @@ def test_guided_velocity_setpoint_is_a_velocity_only_local_ned_target() -> None:
 def test_control_messages_are_requested_fast_enough_for_low_real_time_factors() -> None:
     # SET_MESSAGE_INTERVAL is autopilot time: at RTF ~0.18 a 5 Hz request delivers a pose sample
     # only every ~1.1 s of wall time, past the executor's 1.5 s wall staleness guard once jitter
-    # adds up. Pose, heading and the vehicle clock must be requested at 20 Hz so the wall gap
-    # stays ~0.3 s at RTF 0.18 and ~0.5 s at RTF 0.1.
+    # adds up. Pose and attitude are requested at 40 Hz so the wall gap stays ~0.14 s at RTF 0.18
+    # and ~0.25 s at RTF 0.1; the clock and global position stay at 20 Hz.
     connection = FakeConnection()
     command_calls: list[tuple[object, ...]] = []
     connection.mav.command_long_send = lambda *fields: command_calls.append(fields)
@@ -152,13 +156,105 @@ def test_control_messages_are_requested_fast_enough_for_low_real_time_factors() 
     }
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_SYSTEM_TIME] == 50_000
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT] == 200_000
-    assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE] == 50_000
-    assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED] == 50_000
+    assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE] == 25_000
+    assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED] == 25_000
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT] == 50_000
     assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_STATUSTEXT] == 200_000
     # The gimbal is HORUS's own link now; the autopilot is never asked for mount reports.
     assert mavutil.mavlink.MAVLINK_MSG_ID_MOUNT_STATUS not in intervals
     assert mavlink2.MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS not in intervals
+
+
+def test_gimbal_status_is_requested_at_40_hz_only_when_a_gimbal_is_active() -> None:
+    connection = FakeConnection()
+    command_calls: list[tuple[object, ...]] = []
+    connection.mav.command_long_send = lambda *fields: command_calls.append(fields)
+    link = MavlinkFlightLink(FlightSettings(), connection=connection, gimbal_active=True)
+
+    link._request_telemetry()
+
+    intervals = {
+        call[4]: call[5]
+        for call in command_calls
+        if call[2] == mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
+    }
+    assert intervals[mavlink2.MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS] == 25_000
+
+
+def test_connect_applies_tuning_and_requests_40_hz_pose_streams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = FakeConnection()
+    monkeypatch.setattr(mavutil, "mavlink_connection", lambda *args, **kwargs: connection)
+    link = MavlinkFlightLink(FlightSettings())
+    link.connect()
+    try:
+        sent = {
+            call[2].decode("ascii"): (call[3], call[4])
+            for call in connection.mav.param_set_calls
+        }
+        intervals = {
+            call[4]: call[5]
+            for call in connection.mav.command_calls
+            if call[2] == mavutil.mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
+        }
+    finally:
+        link.close()
+
+    assert sent == {
+        "WP_JERK": (7.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "PSC_NE_JERK": (20.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "PSC_D_JERK": (20.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "WP_ACC": (3.5, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "WP_ACC_Z": (3.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "WP_YAW_BEHAVIOR": (0.0, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+        "GUID_TIMEOUT": (0.8, mavutil.mavlink.MAV_PARAM_TYPE_REAL32),
+    }
+    assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_ATTITUDE] == 25_000
+    assert intervals[mavutil.mavlink.MAVLINK_MSG_ID_LOCAL_POSITION_NED] == 25_000
+
+
+def test_mock_connection_without_param_set_still_connects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _NoParamMav:
+        def __init__(self) -> None:
+            self.command_calls: list[tuple[object, ...]] = []
+
+        def set_gps_global_origin_send(self, *fields: int) -> None:
+            pass
+
+        def command_long_send(self, *fields: object) -> None:
+            self.command_calls.append(fields)
+
+    connection = FakeConnection()
+    connection.mav = _NoParamMav()
+    monkeypatch.setattr(mavutil, "mavlink_connection", lambda *args, **kwargs: connection)
+    link = MavlinkFlightLink(FlightSettings())
+    link.connect()
+    try:
+        assert link.telemetry().pose is None
+        assert connection.mav.command_calls
+    finally:
+        link.close()
+
+
+def test_body_velocity_setpoint_is_pure_velocity_plus_yaw_rate() -> None:
+    import math
+
+    connection = FakeConnection()
+    link = MavlinkFlightLink(FlightSettings(), connection=connection)
+
+    link.set_velocity_body(1.0, -0.5, 0.25, yaw_rate_deg_s=20.0)
+
+    (call,) = connection.mav.position_target_calls
+    assert call[3] == mavutil.mavlink.MAV_FRAME_BODY_OFFSET_NED
+    assert call[4] == 1479  # 0x05C7: ignore position, acceleration and absolute yaw
+    assert call[5:8] == (0.0, 0.0, 0.0)  # position ignored
+    assert call[8:11] == (1.0, -0.5, 0.25)  # vx forward, vy right, vz down
+    assert call[11:14] == (0.0, 0.0, 0.0)  # acceleration ignored
+    assert call[14] == 0.0  # absolute yaw ignored
+    assert call[15] == pytest.approx(math.radians(20.0))  # yaw rate used
 
 
 def test_system_time_exposes_sitl_boot_clock():

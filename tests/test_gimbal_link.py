@@ -302,7 +302,7 @@ def test_status_rate_is_requested_once_on_the_first_device_heartbeat() -> None:
     assert (target_system, target_component) == DEVICE
     assert command == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL
     assert message_id == mavlink.MAVLINK_MSG_ID_GIMBAL_DEVICE_ATTITUDE_STATUS
-    assert interval_us == pytest.approx(50_000)
+    assert interval_us == pytest.approx(25_000)
     assert gimbal.device_heartbeat_age_s() is not None
 
 
@@ -346,6 +346,46 @@ def test_gimbal_and_simulated_device_agree_over_udp(device_first: bool) -> None:
         assert (attitude.pitch_deg, attitude.roll_deg, attitude.yaw_deg) == (
             pytest.approx(-59.0, abs=1e-3), pytest.approx(0.5, abs=1e-3), pytest.approx(14.0, abs=1e-3)
         )
+    finally:
+        device.close()
+        gimbal.close()
+
+
+def test_gimbal_smooth_slew_interpolates_intermediate_angles_and_validates_speed_or_duration() -> None:
+    port = _free_udp_port()
+    gimbal = MavlinkGimbal(
+        GimbalSettings(connection=f"udpin:127.0.0.1:{port}", default_slew_rate_deg_s=45.0),
+        _vehicle,
+    )
+    device = GimbalDeviceEndpoint(f"udpout:127.0.0.1:{port}")
+    gimbal.connect()
+    device.start()
+    try:
+        _wait_for(lambda: gimbal.device_heartbeat_age_s() is not None)
+        with pytest.raises(ValueError):
+            gimbal.point(-20.0, 10.0, speed_deg_s=20.0, duration_s=1.0)
+        with pytest.raises(ValueError):
+            gimbal.point(-20.0, 10.0, speed_deg_s=0.0)
+        with pytest.raises(ValueError):
+            gimbal.point(-20.0, 10.0, duration_s=0.0)
+
+        # First setpoint establishes start position
+        gimbal.point(-10.0, 0.0)
+        _wait_for(lambda: device.target() == (-10.0, 0.0) or (device.target() and abs(device.target()[0] + 10.0) < 0.5))
+
+        # Timed 0.5s smooth slew from (-10, 0) to (-40, 60) should hit intermediate angles before reaching final target
+        gimbal.point(-40.0, 60.0, duration_s=0.5)
+        seen_intermediate = False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            t = device.target()
+            if t is not None and 5.0 < t[1] < 55.0:
+                seen_intermediate = True
+            if t is not None and abs(t[0] + 40.0) < 0.2 and abs(t[1] - 60.0) < 0.2:
+                break
+            time.sleep(0.015)
+        assert seen_intermediate is True
+        assert device.target() == (pytest.approx(-40.0, abs=0.2), pytest.approx(60.0, abs=0.2))
     finally:
         device.close()
         gimbal.close()

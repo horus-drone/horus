@@ -70,7 +70,8 @@ git clone https://github.com/horus-drone/horus.git
 cd horus
 ```
 
-#### Windows (PowerShell)
+<details>
+<summary><strong>Windows (PowerShell)</strong></summary>
 
 **With [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended):**
 
@@ -87,7 +88,7 @@ horus
 ```
 
 <details>
-<summary><strong>With <code>pip</code> (Python 3.10–3.13)</strong></summary>
+<summary><strong>With `pip` (Python 3.10-3.13)</strong></summary>
 
 ```powershell
 python -m venv .venv
@@ -98,7 +99,10 @@ horus
 
 </details>
 
-#### Linux / macOS
+</details>
+
+<details>
+<summary><strong>Linux / macOS</strong></summary>
 
 **With [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (recommended):**
 
@@ -115,7 +119,7 @@ horus
 ```
 
 <details>
-<summary><strong>With <code>pip</code> (Python 3.10–3.13)</strong></summary>
+<summary><strong>With `pip` (Python 3.10-3.13)</strong></summary>
 
 ```sh
 python3 -m venv .venv
@@ -123,6 +127,8 @@ source .venv/bin/activate
 pip install -e .
 horus
 ```
+
+</details>
 
 </details>
 
@@ -141,6 +147,7 @@ horus mcp                         # Run the Drone board MCP server (--no-percept
 
 # Setup & diagnostics
 horus setup                       # Download and verify SITL and vision models (--check, --with-grounder)
+horus setup --local-vlm qwen3.5-4b  # Optional: also download a local vision-language model
 horus doctor                      # Check Python, MuJoCo, SITL, models, serial ports, and AI keys (--json)
 
 # Help
@@ -153,7 +160,7 @@ See the [CLI & Configuration reference](https://horus-drone.github.io/horus/refe
 ## Highlights
 
 - **Standalone 3D Test world:** Cross-platform Python/MuJoCo 3D simulation running real ArduCopter 4.7.1 SITL (`--model JSON`), 7-beam ToF proximity avoidance, stabilized 2-axis gimbal, textured SAR scenes, and an AprilTag `tag36h11` precision landing pad.
-- **HORUS Studio Control app:** Unified web dashboard with live annotated camera, interactive 3D spectator view, offline-capable Tactical 2D Map, Fault Lab (latency and AI link-cut simulator), Manual Flight Pad, and multi-provider AI setup (OpenAI, Anthropic, Gemini, OpenRouter, Ollama, Claude Code CLI, OMP). Drag to orbit and use the wheel or pinch to zoom. With the 3D view active, manual horizontal moves default to the camera's perspective.
+- **HORUS Studio Control app:** Unified web dashboard with live annotated camera, interactive 3D spectator view, offline-capable Tactical 2D Map, Fault Lab (latency and AI link-cut simulator), Manual Flight Pad, and multi-provider AI setup (OpenAI, Anthropic, Gemini, OpenRouter, Groq, Ollama, Claude Code CLI, OMP). Drag to orbit and use the wheel or pinch to zoom. With the 3D view active, manual horizontal moves default to the camera's perspective.
   Pre-Flight shows ArduPilot readiness, and manual Take Off gives ArduPilot up to 90 seconds to become ready and complete the move. The timeline shows why take-off is waiting or expired.
 - **Manual flight:** The latest take-off, move, turn, or map goto accepted by the Drone board replaces all queued and running Flight moves. Hold uses the emergency path and locks AI flight tools until released. AI pilot moves execute one at a time in FIFO order.
 - **Latency-tolerant Camera vision:** Onboard YOLOv8n + OSNet ReID set-of-mark numbered targets, CSRT ring-buffer fast-forward compensation (`point()`), scene motion/region watches, and optional open-vocabulary grounding (`horus-grounder`).
@@ -198,6 +205,7 @@ horus/
 │   ├── commander/          # AI pilot backend, ASGI/SSE server & built UI (`web/`)
 │   ├── repl/               # Terminal Control app (`horus tui`)
 │   ├── mcp_server/         # Drone board MCP HTTP server (`horus mcp`)
+│   ├── autonomy/           # Autonomous Vision Mode
 │   ├── executor/           # Flight moves engine (single move, watchdog, operator_lock, auto_rth)
 │   ├── flight/             # Autopilot link (MAVLink velocity setpoints & ArduPilot interface)
 │   ├── perception/         # Camera vision (YOLOv8n + OSNet ReID, Set-of-Mark, CSRT, AprilTag)
@@ -216,9 +224,18 @@ horus/
 ├── tests/                  # Pytest suite (world physics, Studio API, safety executor, MCP, CLI)
 ├── docs/                   # Course & PAF project deliverables (separate from Starlight site)
 ├── .github/workflows/      # CI (`ci.yml`), docs deploy (`docs.yml`), asset releases (`release-assets.yml`)
-├── pyproject.toml          # Package metadata, dependencies & optional extras (`[board]`, etc.)
+├── pyproject.toml          # Package metadata, dependencies & optional extras (`[board]`, `[test]`, etc.)
 └── PLAN.md                 # Phased roadmap & block tracking
 ```
+
+## Flight Control Engines
+
+HORUS Studio offers two ways to fly, selected in **Settings -> Flight Control Engine**:
+
+- **Classic Agent Mode:** the AI pilot chooses discrete moves (`take_off`, `goto`, `move`, `turn`) one at a time and inspects the result between moves.
+- **Autonomous Vision Mode:** onboard vision tracks a target and flies to it for you. You ask for a target, and HORUS locks on, approaches and stops at a safe distance.
+
+Switching engines updates both the built-in AI pilot and external MCP agents together. See [Architecture](https://horus-drone.github.io/horus/concepts/architecture/) for how the two engines compare, [MCP tools](https://horus-drone.github.io/horus/reference/mcp-tools/) for the agent control contract, and the [Safety Model](https://horus-drone.github.io/horus/concepts/safety-model/) for the safety layers in each mode.
 
 ## License & Credits
 

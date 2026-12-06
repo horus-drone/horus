@@ -298,6 +298,11 @@ class MuJoCoQuadWorld:
         self._origin_enu = np.array(self.model.body_pos[self._quad_body_id], dtype=np.float64)
         self._gimbal_pitch_deg = -15.0
         self._gimbal_yaw_deg = 0.0
+        self._gimbal_target_pitch_deg = -15.0
+        self._gimbal_target_yaw_deg = 0.0
+        self._gimbal_vel_pitch_deg_s = 0.0
+        self._gimbal_vel_yaw_deg_s = 0.0
+        self._gimbal_last_advance_ts: float | None = None
         self._trail_enu: list[tuple[float, float, float]] = []
         self._last_trail_t = -1.0
         self.last_state = self._snapshot_state(dt=0.00125)
@@ -316,6 +321,8 @@ class MuJoCoQuadWorld:
             self.data.qpos[self._qpos_adr : self._qpos_adr + 3] = np.asarray(pos_enu, dtype=np.float64)
             self.data.qpos[self._qpos_adr + 3 : self._qpos_adr + 7] = np.asarray(quat_wxyz, dtype=np.float64)
             self.data.qvel[self._dof_adr : self._dof_adr + 6] = 0.0
+            self._gimbal_vel_pitch_deg_s = 0.0
+            self._gimbal_vel_yaw_deg_s = 0.0
             self._prev_vel_enu = np.zeros(3, dtype=np.float64)
             mujoco.mj_forward(self.model, self.data)
             self._apply_camera_poses()
@@ -331,6 +338,81 @@ class MuJoCoQuadWorld:
         with self.lock:
             self._gimbal_pitch_deg = max(-90.0, min(45.0, float(pitch_deg)))
             self._gimbal_yaw_deg = max(-160.0, min(160.0, float(yaw_deg)))
+            self._gimbal_target_pitch_deg = self._gimbal_pitch_deg
+            self._gimbal_target_yaw_deg = self._gimbal_yaw_deg
+            self._gimbal_vel_pitch_deg_s = 0.0
+            self._gimbal_vel_yaw_deg_s = 0.0
+
+    def set_gimbal_target(self, pitch_deg: float, yaw_deg: float) -> None:
+        """Store the servo target without moving; advance moves toward it."""
+        with self.lock:
+            self._gimbal_target_pitch_deg = max(-90.0, min(45.0, float(pitch_deg)))
+            self._gimbal_target_yaw_deg = max(-160.0, min(160.0, float(yaw_deg)))
+
+    # A real gimbal servo cannot jump its velocity: it accelerates toward its slew-rate limit
+    # and brakes into the target along sqrt(2 * accel * |err|). Advancing at a constant rate
+    # instead starts and stops instantaneously, so every focus-frame setpoint steps the view.
+    _GIMBAL_ACCEL_DEG_S2 = 240.0
+
+    @staticmethod
+    def _servo_axis_step(
+        pos_deg: float, vel_deg_s: float, target_deg: float, dt_s: float, max_rate_deg_s: float
+    ) -> tuple[float, float]:
+        """Advance one gimbal axis by ``dt_s`` like a motor servo (accel-limited, no overshoot)."""
+        accel = MuJoCoQuadWorld._GIMBAL_ACCEL_DEG_S2
+        err = target_deg - pos_deg
+        if abs(err) < 0.02 and abs(vel_deg_s) < 2.0:
+            return target_deg, 0.0
+        brake = math.sqrt(2.0 * accel * abs(err))
+        vel_des = math.copysign(min(float(max_rate_deg_s), brake), err) if err != 0.0 else 0.0
+        dv = max(-accel * dt_s, min(accel * dt_s, vel_des - vel_deg_s))
+        vel = vel_deg_s + dv
+        nxt = pos_deg + vel * dt_s
+        if (err > 0.0 and nxt >= target_deg) or (err < 0.0 and nxt <= target_deg):
+            return target_deg, 0.0
+        return nxt, vel
+
+    def _advance_gimbal_locked(self, dt_s: float, *, max_rate_deg_s: float = 45.0) -> None:
+        """Advance gimbal angles toward the stored target (caller holds ``lock``)."""
+        dt = max(0.0, float(dt_s))
+        if dt <= 0.0:
+            return
+        self._gimbal_pitch_deg, self._gimbal_vel_pitch_deg_s = self._servo_axis_step(
+            self._gimbal_pitch_deg,
+            self._gimbal_vel_pitch_deg_s,
+            self._gimbal_target_pitch_deg,
+            dt,
+            float(max_rate_deg_s),
+        )
+        self._gimbal_yaw_deg, self._gimbal_vel_yaw_deg_s = self._servo_axis_step(
+            self._gimbal_yaw_deg,
+            self._gimbal_vel_yaw_deg_s,
+            self._gimbal_target_yaw_deg,
+            dt,
+            float(max_rate_deg_s),
+        )
+        self._gimbal_last_advance_ts = time.monotonic()
+
+    def advance_gimbal(self, dt_s: float) -> tuple[float, float]:
+        """Advance gimbal angles toward the stored target by ``dt_s`` seconds."""
+        with self.lock:
+            self._advance_gimbal_locked(float(dt_s))
+            return self._gimbal_pitch_deg, self._gimbal_yaw_deg
+
+    def step_gimbal_toward(
+        self,
+        pitch_deg: float,
+        yaw_deg: float,
+        dt_s: float,
+        *,
+        max_rate_deg_s: float = 45.0,
+    ) -> tuple[float, float]:
+        """Advance gimbal angles smoothly toward target within servo slew rate."""
+        with self.lock:
+            self._gimbal_target_pitch_deg = max(-90.0, min(45.0, float(pitch_deg)))
+            self._gimbal_target_yaw_deg = max(-160.0, min(160.0, float(yaw_deg)))
+            self._advance_gimbal_locked(float(dt_s), max_rate_deg_s=float(max_rate_deg_s))
+            return self._gimbal_pitch_deg, self._gimbal_yaw_deg
 
     def gimbal_angles(self) -> tuple[float, float]:
         with self.lock:
@@ -409,6 +491,17 @@ class MuJoCoQuadWorld:
         return self.step_throttles(throttles, dt)
 
     def _apply_camera_poses(self, view: SpectatorView = SpectatorView()) -> SpectatorPose:
+        # Advance the servo toward its target continuously (render/physics
+        # cadence) instead of only on the 20 Hz sensor tick, so consecutive
+        # camera frames never reuse stale gimbal angles and then jump.
+        now_mono = time.monotonic()
+        if self._gimbal_last_advance_ts is None:
+            self._gimbal_last_advance_ts = now_mono
+        else:
+            elapsed = min(0.25, max(0.0, now_mono - self._gimbal_last_advance_ts))
+            self._gimbal_last_advance_ts = now_mono
+            if elapsed > 0.0:
+                self._advance_gimbal_locked(elapsed)
         if self._drone_cam_id >= 0:
             mat_body = self.data.xmat[self._quad_body_id].reshape(3, 3)
             _, _, yaw_ned = _euler_ned_from_axes(mat_body[:, 0], mat_body[:, 1], mat_body[:, 2])

@@ -203,10 +203,15 @@ case "${command}" in
         printf 'gui-client observes the remote world and does not accept a local world file.\n' >&2
         exit 2
       fi
-      source "${PROJECT_DIR}/scripts/koko/common.sh"
-      horus_koko_init
-      horus_koko_resolve_ips
-      horus_koko_set_local_gz_env
+      if [[ -f "${PROJECT_DIR}/scripts/koko/common.sh" ]]; then
+        source "${PROJECT_DIR}/scripts/koko/common.sh"
+        horus_koko_init
+        horus_koko_resolve_ips
+        horus_koko_set_local_gz_env
+      else
+        # A standalone checkout has no scripts/koko helper: use the explicit local address.
+        : "${GZ_IP:=${HORUS_LOCAL_GZ_IP:-${HORUS_LOCAL_IP:-}}}"
+      fi
       if [[ ! "${GZ_IP}" =~ ^[0-9]+(\.[0-9]+){3}$ || "${GZ_IP}" == 127.* ]]; then
         printf 'gui-client requires a local Ethernet GZ_IP; set HORUS_LOCAL_IP or HORUS_LOCAL_GZ_IP.\n' >&2
         exit 2

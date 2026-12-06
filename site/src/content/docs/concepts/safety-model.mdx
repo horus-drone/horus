@@ -9,6 +9,8 @@ Safety in HORUS never depends on LLM prompt compliance. Every critical boundary 
 
 **ArduCopter**'s simple proximity avoidance (`AVOID_ENABLE`) applies to `GUIDED` **velocity** targets, not position or attitude targets. All HORUS horizontal and vertical translations (`take_off`, `goto`, `move`) therefore run a closed-loop local pose-feedback controller inside **Flight moves** that sends velocity-only `SET_POSITION_TARGET_LOCAL_NED` messages at 10–20 Hz.
 
+The **Autopilot link** applies a snappier `GUIDED` tuning on connect (`WP_JERK=7`, `PSC_NE_JERK=20`, `PSC_D_JERK=20`, `WP_ACC=3.5`, `WP_ACC_Z=3.0`, `WP_YAW_BEHAVIOR=0`, `GUID_TIMEOUT=0.8`) and requests `ATTITUDE` and `LOCAL_POSITION_NED` at `40 Hz`. Autonomous body setpoints use the pure velocity + yaw-rate mask `1479` (`0x05C7`); every stop, hover, obstacle brake and out-of-view hold sends an explicit `(0, 0, 0, 0)` brake packet.
+
 HORUS intentionally **omits** the rest of ArduPilot's Guided and safety-bypass commands:
 - No raw attitude, rate, or position targets (which bypass simple proximity avoidance).
 - No flight termination, parachute deployment, geofence enable/disable, or reboot commands.
@@ -24,7 +26,7 @@ HORUS imposes no artificial boundary, altitude ceiling, or floor in any world or
 
 Every flight move returns a task ID with `requested_target`, `executed_target`, and one of five terminal reasons: `succeeded`, `clamped` (e.g. a `turn` sweep capped at ±360°), `expired` (TTL elapsed), `failed`, or `cancelled`.
 
-- **Freshness guard:** Translations require pose telemetry, and turns require a heading sample, no older than `executor.telemetry_max_age_s` (default `1.5` s wall time). The **Autopilot link** requests `ATTITUDE`, `LOCAL_POSITION_NED`, `GLOBAL_POSITION_INT`, and `SYSTEM_TIME` at 20 Hz of autopilot time so freshness holds down to a simulation real-time factor around `0.1`.
+- **Freshness guard:** Translations require pose telemetry, and turns require a heading sample, no older than `executor.telemetry_max_age_s` (default `1.5` s wall time). The **Autopilot link** requests `ATTITUDE` and `LOCAL_POSITION_NED` at `40 Hz` of autopilot time and `GLOBAL_POSITION_INT`/`SYSTEM_TIME` at `20 Hz`, so freshness holds down to a simulation real-time factor around `0.1`.
 - **Clean preemption:** On TTL expiry, cancellation, or completion, **Flight moves** commands zero velocity in `GUIDED`. When an emergency preempts an in-flight step, that step's completion or cleanup path is barred from sending any later `GUIDED` or velocity command.
 
 ## Operator lock & emergency grammar
@@ -42,6 +44,17 @@ Short exact imperatives typed into the mission box or `horus tui` (`stop`, `halt
 
 - **AI link-loss (`auto_rth`):** If no active MCP call reaches the **Drone board** for `executor.link_loss_rth_delay_s` (default `30` s), **Flight moves** holds position in `GUIDED` (`HOLDING`) and escalates to `rth`. `passive=True` UI reads never reset this timer. Note that `link_loss_rth` remains active even during `operator_lock`.
 - **Hardware RC priority (`PILOT`):** Flipping the RC transmitter out of `GUIDED` immediately hands control to the human pilot (`pilot_override: true`). HORUS never fights an RC override and blocks `look` / AI flight tools while the pilot holds control.
+
+## Autonomous Vision safety layers
+
+Autonomous Vision Mode adds these deterministic guards on top of the boundaries above:
+
+- **Pilot RC override yield:** Leaving ArduCopter `GUIDED` mode (for example `LOITER`, `BRAKE`, `STABILIZE`, `RTL`, or `LAND`) stops velocity streaming immediately and yields control (`pilot_override`).
+- **Dead-man watchdogs:** Stale perception frames or stale skill velocity commands (over 500 ms) automatically command a zero-velocity hover.
+- **Safety profiles and standoff bounds:** There is a hard minimum `1.0 m` target standoff. Person targets are clamped to at least `1.8 m` indoors and `2.5 m` outdoors (configurable with `HORUS_MIN_PERSON_STANDOFF_INDOOR` / `HORUS_MIN_PERSON_STANDOFF_OUTDOOR`). The indoor profile caps speeds at `0.9` / `0.8` / `0.6 m/s` (x / y / z) with a `1.2 m` obstacle brake; the outdoor profile caps at `2.2` / `1.8` / `1.2 m/s` with a `2.0 m` obstacle brake. `approach_target` can stop safely inside `[stop_distance_m, max_distance_m]` near obstacles or terrain.
+- **Rangefinder priority:** Fresh MAVLink `OBSTACLE_DISTANCE` / forward `DISTANCE_SENSOR` telemetry overrides advisory monocular depth.
+
+The shipped profiles leave the ArduPilot geofence off (see "No geofence" above). For untethered field flight, consider enabling `FENCE_ENABLE` with a suitable `FENCE_RADIUS` and `FENCE_ALT_MAX`, plus `FS_GCS_ENABLE`, as additional autopilot backstops.
 
 ## Network & token security
 

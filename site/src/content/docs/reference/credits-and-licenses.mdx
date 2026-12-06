@@ -11,8 +11,10 @@ Model checkpoints are fetched separately by `horus setup` (or `scripts/fetch_mod
 
 | Component | Source | License | Notes |
 | --- | --- | --- | --- |
-| **YOLOv8n (ONNX)** | [Kalray/yolov8](https://huggingface.co/Kalray/yolov8) on Hugging Face | **AGPL-3.0** | Default 80-class COCO detector (`models/yolov8n.onnx`). |
+| **YOLOv8n (ONNX)** | [Kalray/yolov8](https://huggingface.co/Kalray/yolov8) on Hugging Face | **AGPL-3.0** | Classic mode 80-class COCO detector (`models/yolov8n.onnx`). |
 | **OSNet x0.25 ReID (ONNX)** | [anriha/osnet_x0_25_msmt17](https://huggingface.co/anriha/osnet_x0_25_msmt17) on Hugging Face | **MIT** | Appearance embedding model (`models/osnet_x0_25_msmt17.onnx`). |
+| **SAM 2.1 (DAM4SAM)** | [facebook/sam2.1-hiera-*](https://huggingface.co/facebook/sam2.1-hiera-small) | **Apache-2.0** | Autonomous Vision Mode mask tracker (`models/sam2.1-hiera-small/`). |
+| **Depth Anything V2 Metric Small** | [depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf](https://huggingface.co/depth-anything/Depth-Anything-V2-Metric-Indoor-Small-hf) & Outdoor | **Apache-2.0** | Indoor (20 m) & Outdoor (80 m) metric depth models (`models/Depth-Anything-V2-Metric-*-Small-hf/`). |
 | **Grounding DINO tiny** *(optional)* | `IDEA-Research/grounding-dino-tiny` | **Apache-2.0** | Default open-vocabulary **Grounder** model (`horus-grounder`). |
 | **OWLv2 base** *(optional)* | `google/owlv2-base-patch16-ensemble` | **Apache-2.0** | Alternate open-vocabulary **Grounder** model (`horus-grounder --model owlv2-base-patch16-ensemble`). |
 

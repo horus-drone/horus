@@ -251,3 +251,248 @@ def test_a_backend_reports_the_prompt_tokens_of_its_last_call(monkeypatch, provi
     load = backend.conversation_load()
     assert load["source"] == "usage" and load["tokens"] == tokens
     assert load["chars"] > 0
+
+
+def test_openai_streaming_emits_assistant_delta_and_handles_streamed_tool_calls(monkeypatch):
+    rounds = {"count": 0}
+
+    class _StreamingCompletions:
+        async def create(self, **kwargs):
+            assert kwargs.get("stream") is True
+            idx = rounds["count"]
+            rounds["count"] += 1
+
+            async def _gen():
+                if idx == 0:
+                    yield SimpleNamespace(
+                        usage=None,
+                        choices=[SimpleNamespace(delta=SimpleNamespace(
+                            content="Checking state ",
+                            tool_calls=[SimpleNamespace(index=0, id="call-s1", function=SimpleNamespace(name="get_", arguments="{"))],
+                        ))],
+                    )
+                    yield SimpleNamespace(
+                        usage=SimpleNamespace(prompt_tokens=321),
+                        choices=[SimpleNamespace(delta=SimpleNamespace(
+                            content=None,
+                            tool_calls=[SimpleNamespace(index=0, id=None, function=SimpleNamespace(name="state", arguments="}"))],
+                        ))],
+                    )
+                else:
+                    yield SimpleNamespace(
+                        usage=None,
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content="Drone ", tool_calls=None))],
+                    )
+                    yield SimpleNamespace(
+                        usage=SimpleNamespace(prompt_tokens=456),
+                        choices=[SimpleNamespace(delta=SimpleNamespace(content="is ready.", tool_calls=None))],
+                    )
+
+            return _gen()
+
+    module = ModuleType("openai")
+    module.AsyncOpenAI = lambda **_kw: SimpleNamespace(chat=SimpleNamespace(completions=_StreamingCompletions()))
+    monkeypatch.setitem(sys.modules, "openai", module)
+
+    session = _Session()
+    backend = _backend("openai", session)
+
+    async def scenario():
+        res = await backend.send("[operator] check")
+        return res, await _drain(backend)
+
+    result, records = asyncio.run(scenario())
+    assert result == "Drone is ready."
+    assert session.calls == [("get_state", {})]
+    deltas = [r["text"] for r in records if r["kind"] == "assistant_delta"]
+    assert deltas == ["Checking state ", "Drone ", "is ready."]
+    assert backend.conversation_load()["tokens"] == 456
+
+
+def test_anthropic_streaming_emits_assistant_delta(monkeypatch):
+    class _AnthropicStream:
+        def __init__(self):
+            self._events = [
+                SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="text_delta", text="Hello ")),
+                SimpleNamespace(type="content_block_delta", delta=SimpleNamespace(type="text_delta", text="pilot.")),
+            ]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_a):
+            return False
+
+        def __aiter__(self):
+            self._it = iter(self._events)
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._it)
+            except StopIteration:
+                raise StopAsyncIteration
+
+        async def get_final_message(self):
+            return SimpleNamespace(
+                content=[SimpleNamespace(type="text", text="Hello pilot.")],
+                usage=SimpleNamespace(input_tokens=200),
+            )
+
+    class _Messages:
+        def stream(self, **_kw):
+            return _AnthropicStream()
+
+    module = ModuleType("anthropic")
+    module.AsyncAnthropic = lambda **_kw: SimpleNamespace(messages=_Messages())
+    monkeypatch.setitem(sys.modules, "anthropic", module)
+
+    backend = _backend("anthropic", _Session())
+
+    async def scenario():
+        res = await backend.send("[operator] hi")
+        return res, await _drain(backend)
+
+    result, records = asyncio.run(scenario())
+    assert result == "Hello pilot."
+    assert [r["text"] for r in records if r["kind"] == "assistant_delta"] == ["Hello ", "pilot."]
+
+
+def test_openai_backend_retries_transient_503_without_switching_models(monkeypatch):
+    # Case A: transient 503 followed by retry success
+    attempts_a = {"count": 0}
+
+    class _RetryCompletions:
+        async def create(self, **kwargs):
+            attempts_a["count"] += 1
+            if attempts_a["count"] == 1:
+                err = RuntimeError("Error code: 503 - [{'error': {'code': 503, 'message': 'high demand', 'status': 'UNAVAILABLE'}}]")
+                err.status_code = 503
+                raise err
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(
+                    content="Recovered after retry.",
+                    tool_calls=None,
+                    model_dump=lambda exclude_none=True: {"role": "assistant", "content": "Recovered after retry."},
+                ))],
+                usage=SimpleNamespace(prompt_tokens=100),
+            )
+
+    module = ModuleType("openai")
+    module.AsyncOpenAI = lambda **_kw: SimpleNamespace(chat=SimpleNamespace(completions=_RetryCompletions()))
+    monkeypatch.setitem(sys.modules, "openai", module)
+    monkeypatch.setattr(APICommanderBackend, "_retry_backoff_base_s", 0.0)
+
+    backend_a = _backend("openai", _Session(), model="gemini-3.8-flash")
+    res_a = asyncio.run(backend_a.send("[operator] status"))
+    assert res_a == "Recovered after retry."
+    assert attempts_a["count"] == 2
+
+    # Case B: persistent 503 retries the configured model 3 times and raises without switching models
+    seen_models: list[str] = []
+
+    class _OverloadCompletions:
+        async def create(self, **kwargs):
+            seen_models.append(kwargs["model"])
+            err = RuntimeError("503 UNAVAILABLE high demand")
+            err.status_code = 503
+            raise err
+
+    module.AsyncOpenAI = lambda **_kw: SimpleNamespace(chat=SimpleNamespace(completions=_OverloadCompletions()))
+    backend_b = APICommanderBackend(
+        "openai",
+        CommanderSettings(
+            provider="openai",
+            model="gemini-3.8-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        ),
+        "api-key",
+        session=_Session(),
+        mcp_tools=list(_MCP_TOOLS),
+        system_prompt="HORUS safety prompt",
+    )
+
+    try:
+        asyncio.run(backend_b.send("[operator] status"))
+        raise AssertionError("Expected persistent 503 error to propagate")
+    except RuntimeError as exc:
+        assert "503" in str(exc)
+
+    assert seen_models == ["gemini-3.8-flash", "gemini-3.8-flash", "gemini-3.8-flash"]
+
+
+def test_openai_backend_streaming_preserves_gemini_thought_signature(monkeypatch):
+    import copy
+    from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
+
+    captured_messages: list[list[dict]] = []
+
+    class _StreamingSignatureCompletions:
+        async def create(self, **kwargs):
+            captured_messages.append(copy.deepcopy(kwargs["messages"]))
+            turn = len(captured_messages)
+
+            async def stream_turn_1():
+                yield ChatCompletionChunk.model_validate({
+                    "id": "chunk-1",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "gemini-3.8-flash",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "extra_content": {"google": {"thought_signature": "msg-sig-abc"}},
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call-state-1",
+                                "type": "function",
+                                "function": {"name": "get_state", "arguments": "{}"},
+                                "extra_content": {"google": {"thought_signature": "sig-xyz-123"}},
+                            }],
+                        },
+                    }],
+                })
+
+            async def stream_turn_2():
+                yield ChatCompletionChunk.model_validate({
+                    "id": "chunk-2",
+                    "object": "chat.completion.chunk",
+                    "created": 2,
+                    "model": "gemini-3.8-flash",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": "Drone is IDLE."},
+                    }],
+                })
+
+            return stream_turn_1() if turn == 1 else stream_turn_2()
+
+    module = ModuleType("openai")
+    module.AsyncOpenAI = lambda **_kw: SimpleNamespace(chat=SimpleNamespace(completions=_StreamingSignatureCompletions()))
+    monkeypatch.setitem(sys.modules, "openai", module)
+
+    backend = APICommanderBackend(
+        "openai",
+        CommanderSettings(
+            provider="openai",
+            model="gemini-3.8-flash",
+            base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+        ),
+        "api-key",
+        session=_Session(),
+        mcp_tools=list(_MCP_TOOLS),
+        system_prompt="HORUS safety prompt",
+    )
+
+    result = asyncio.run(backend.send("[operator] check state"))
+    assert result == "Drone is IDLE."
+    assert len(captured_messages) == 2
+
+    turn_2_msgs = captured_messages[1]
+    assistant_msgs = [m for m in turn_2_msgs if m.get("role") == "assistant"]
+    assert len(assistant_msgs) == 1
+    assert assistant_msgs[0]["extra_content"] == {"google": {"thought_signature": "msg-sig-abc"}}
+    assert assistant_msgs[0]["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": "sig-xyz-123"}
+    }

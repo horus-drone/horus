@@ -18,7 +18,7 @@ from horus.bootstrap import (
     resolve_sitl_binary,
 )
 from horus.studio.settings import StudioSettings
-from horus.world.scenes import SCENE_NAMES, SCENE_SPECS
+from horus.world.scenes import DRONE_CAMERA_HFOV_DEG, SCENE_NAMES, SCENE_SPECS
 from horus.world.sitl import compose_sitl_parms, resolve_default_parm
 from horus.worlds.base import (
     WorldAdapter,
@@ -32,6 +32,11 @@ from horus.worlds.base import (
     resolve_mcp_token,
     wait_for_process_port,
 )
+
+# Autonomous Vision Mode loads SAM 2.1 + Depth Anything V2 before the Drone board binds its
+# HTTP port, and a cold CUDA load can take well over a minute. Classic mode binds in a few
+# seconds, so this only affects the autonomy path.
+MCP_BOARD_START_TIMEOUT_S = 150.0
 
 
 def builtin_sim_config(
@@ -58,6 +63,7 @@ def builtin_sim_config(
             "arrival_tolerance_m": st.arrival_tolerance_m,
             "command_ttl_s": st.command_ttl_s,
             "default_gimbal_pitch_deg": st.default_gimbal_pitch_deg,
+            "camera_horizontal_fov_deg": DRONE_CAMERA_HFOV_DEG,
             "link_loss_rth_delay_s": st.link_loss_rth_delay_s,
             "telemetry_max_age_s": st.telemetry_max_age_s,
             "precision_landing_stall_s": st.precision_landing_stall_s,
@@ -231,12 +237,40 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
         cfg_path = ctx.run_dir / "horus_studio.yaml"
         cfg_path.write_text(yaml.safe_dump(cfg_data, sort_keys=False), encoding="utf-8")
 
+        from horus.autonomy.key_manager import resolve_gemini_key, resolve_moondream_key
+
+        resolved_gemini = resolve_gemini_key(ctx.settings_store).api_key
+        resolved_moondream = resolve_moondream_key(ctx.settings_store).api_key
+        secrets_map = ctx.settings_store.load_secrets()
+        resolved_local_key = (
+            secrets_map.get("AUTONOMY_LOCAL_API_KEY")
+            or secrets_map.get("ROBOTICS_LOCAL_API_KEY")
+            or ""
+        ).strip()
         env = child_log_env(
             {
                 **os.environ,
                 "HORUS_CONFIG": str(cfg_path),
                 "HORUS_MCP_TOKEN": mcp_token,
                 "HORUS_RUN_DIR": str(ctx.run_dir / "mcp_run"),
+                "HORUS_CONTROL_SYSTEM": st.control_system,
+                "HORUS_ENVIRONMENT_MODE": st.environment_mode,
+                "HORUS_GROUNDING_PROVIDER": st.autonomy_grounding_provider,
+                "HORUS_SAM2_SIZE": st.autonomy_sam2_size,
+                "HORUS_AUTONOMY_LOCAL_MODE": st.autonomy_local_mode,
+                "HORUS_AUTONOMY_LOCAL_MODEL_DIR": st.autonomy_local_model_dir,
+                "HORUS_AUTONOMY_LOCAL_BASE_URL": st.autonomy_local_base_url,
+                "HORUS_AUTONOMY_LOCAL_MODEL": st.autonomy_local_model,
+                "HORUS_AUTONOMY_LOCAL_COORD_FORMAT": st.autonomy_local_coord_format,
+                "HORUS_GEMINI_MAX_CALLS_SKILL": str(st.autonomy_max_calls_per_skill),
+                "HORUS_GEMINI_MAX_CALLS_MISSION": str(st.autonomy_max_calls_per_mission),
+                "HORUS_REANCHOR_COOLDOWN_S": str(st.autonomy_reanchor_cooldown_s),
+                "HORUS_VERIFY_INTERVAL_S": str(st.autonomy_verify_interval_s),
+                **({"HORUS_CUSTOM_PROMPT_CLASSIC": st.custom_system_prompt_classic} if st.custom_system_prompt_classic else {}),
+                **({"HORUS_CUSTOM_PROMPT_AUTONOMY": st.custom_system_prompt_autonomy} if st.custom_system_prompt_autonomy else {}),
+                **({"GEMINI_API_KEY": resolved_gemini} if resolved_gemini else {}),
+                **({"MOONDREAM_API_KEY": resolved_moondream} if resolved_moondream else {}),
+                **({"AUTONOMY_LOCAL_API_KEY": resolved_local_key} if resolved_local_key else {}),
             }
         )
         mcp_cmd = [sys.executable, "-m", "horus.mcp_server.server"]
@@ -247,7 +281,7 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
             mcp_proc,
             "127.0.0.1",
             mcp_port,
-            30.0,
+            MCP_BOARD_START_TIMEOUT_S,
             mcp_log,
             "Drone board (horus-mcp)",
         )

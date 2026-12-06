@@ -47,6 +47,7 @@ HORUS Studio is a single-page **Control app** (`ui/` compiled into `horus/comman
   - Tap a selection for two-tap **Fly here** / **Search area** actions, or click **Use in mission** to inject its local NED coordinates directly into your prompt (e.g. `"search A1 for a red car"`).
   - Click **Offline map** to cache all map tiles in IndexedDB for disconnected field use.
 - **3D Spectator View & Fault Lab:** Switch between Follow, Overhead, and Orbit 3D cameras, run the Pre-Flight Checklist, or inject AI-link latency and link cuts.
+- **Manual Flight tab:** Hand-flown take-off and moves. In Autonomous Vision Mode, the **Gimbal lock** checkbox (under Camera-aligned) keeps the camera pointed at the locked target during manual moves until it is unticked there; manual moves themselves never release it, while clearing the target lock or an operator emergency does. The Lock section also embeds the Visual Spotter configuration (provider, SAM 2.1 model, keys/local VLM), and the Indoor/Outdoor environment profile is selected in the flight deck Settings tab.
 
 ## Terminal Control App (`horus tui`)
 

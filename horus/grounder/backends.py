@@ -12,6 +12,15 @@ import cv2
 import httpx
 import numpy as np
 
+from horus.accelerator import (
+    autocast_context,
+    configure_accelerator,
+    device_type,
+    is_oom_error,
+    release_accelerator_memory,
+    select_device,
+    select_dtype,
+)
 from horus.perception.types import GroundingBox
 
 MODEL_IDS = {
@@ -26,9 +35,9 @@ _BACKEND_ALIASES = {
 }
 
 _CLOUD_PROVIDERS = (
-    ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+    ("GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash"),
     ("OPENAI_API_KEY", "https://api.openai.com/v1", "gpt-4.1-mini"),
-    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "google/gemini-2.5-flash"),
+    ("OPENROUTER_API_KEY", "https://openrouter.ai/api/v1", "google/gemini-3.8-flash"),
 )
 
 
@@ -109,7 +118,7 @@ class CloudVLMGrounder:
         if self._explicit_api_key and self._explicit_base_url:
             self._api_key = self._explicit_api_key
             self._base_url = self._explicit_base_url.rstrip("/")
-            self._resolved_model = self._explicit_model or "gemini-2.5-flash"
+            self._resolved_model = self._explicit_model or "gemini-3.8-flash"
             return self._api_key, self._base_url, self._resolved_model
 
         resolved = resolve_cloud_vlm_config()
@@ -217,12 +226,15 @@ class CloudVLMGrounder:
 class TransformersGrounder:
     """One Transformers object-detection model; Torch is imported only when loaded."""
 
-    def __init__(self, model: str, torch_threads: int = 6) -> None:
+    def __init__(self, model: str, torch_threads: int = 6, device: str | None = None) -> None:
         if model not in MODEL_IDS or model == "cloud-vlm":
             raise ValueError(f"Unknown grounding model: {model}")
         self.model = model
         self.model_id = MODEL_IDS[model]
         self.torch_threads = torch_threads
+        self.requested_device = device or os.environ.get("HORUS_GROUNDER_DEVICE") or None
+        self._device = "cpu"
+        self._dtype: Any = None
         self._torch: Any = None
         self._processor: Any = None
         self._model: Any = None
@@ -233,7 +245,11 @@ class TransformersGrounder:
         import torch
         from transformers import AutoProcessor
 
-        torch.set_num_threads(self.torch_threads)
+        configure_accelerator()
+        self._device = str(select_device(self.requested_device))
+        self._dtype = select_dtype(self._device)
+        if device_type(self._device) == "cpu":
+            torch.set_num_threads(self.torch_threads)
         if self.model == "grounding-dino-tiny":
             from transformers import AutoModelForZeroShotObjectDetection
 
@@ -250,7 +266,15 @@ class TransformersGrounder:
                 "shortest_edge": 320,
                 "longest_edge": 533,
             }
-        self._model = model_class.from_pretrained(self.model_id).to("cpu").eval()
+        try:
+            self._model = model_class.from_pretrained(self.model_id).to(device=self._device)
+            if self._dtype != torch.float32:
+                self._model = self._model.to(dtype=self._dtype)
+            self._model.eval()
+        except Exception as exc:
+            if is_oom_error(exc):
+                release_accelerator_memory(self._device)
+            raise
         self._torch = torch
         if warmup:
             self.detect(
@@ -259,6 +283,12 @@ class TransformersGrounder:
                 box_threshold=0.99,
                 text_threshold=0.99,
             )
+
+    def unload(self) -> None:
+        self._model = None
+        self._processor = None
+        self._torch = None
+        release_accelerator_memory(self._device)
 
     def detect(
         self,
@@ -277,39 +307,51 @@ class TransformersGrounder:
         from PIL import Image
 
         image = Image.fromarray(image_rgb)
-        if self.model == "grounding-dino-tiny":
-            inputs = self._processor(
-                images=image,
-                text=" . ".join(prompts) + " .",
-                return_tensors="pt",
-            )
-            with self._torch.inference_mode():
-                outputs = self._model(**inputs)
-            results = self._processor.post_process_grounded_object_detection(
-                outputs,
-                inputs.input_ids,
-                box_threshold=box_threshold,
-                text_threshold=text_threshold,
-                target_sizes=[(height, width)],
-            )[0]
-            labels = results.get("text_labels", results.get("labels", []))
-        else:
-            inputs = self._processor(
-                images=image,
-                text=[list(prompts)],
-                return_tensors="pt",
-            )
-            with self._torch.inference_mode():
-                outputs = self._model(**inputs)
-            results = self._processor.post_process_object_detection(
-                outputs=outputs,
-                threshold=box_threshold,
-                target_sizes=[(height, width)],
-            )[0]
-            labels = [
-                prompts[int(index)]
-                for index in results["labels"].tolist()
-            ]
+        torch = self._torch
+        try:
+            if self.model == "grounding-dino-tiny":
+                inputs = self._processor(
+                    images=image,
+                    text=" . ".join(prompts) + " .",
+                    return_tensors="pt",
+                )
+                inputs = inputs.to(self._device)
+                if self._dtype != torch.float32:
+                    inputs["pixel_values"] = inputs["pixel_values"].to(dtype=self._dtype)
+                with torch.inference_mode(), autocast_context(self._device, self._dtype):
+                    outputs = self._model(**inputs)
+                results = self._processor.post_process_grounded_object_detection(
+                    outputs,
+                    inputs.input_ids.cpu(),
+                    box_threshold=box_threshold,
+                    text_threshold=text_threshold,
+                    target_sizes=[(height, width)],
+                )[0]
+                labels = results.get("text_labels", results.get("labels", []))
+            else:
+                inputs = self._processor(
+                    images=image,
+                    text=[list(prompts)],
+                    return_tensors="pt",
+                )
+                inputs = inputs.to(self._device)
+                if self._dtype != torch.float32:
+                    inputs["pixel_values"] = inputs["pixel_values"].to(dtype=self._dtype)
+                with torch.inference_mode(), autocast_context(self._device, self._dtype):
+                    outputs = self._model(**inputs)
+                results = self._processor.post_process_object_detection(
+                    outputs=outputs,
+                    threshold=box_threshold,
+                    target_sizes=[(height, width)],
+                )[0]
+                labels = [
+                    prompts[int(index)]
+                    for index in results["labels"].tolist()
+                ]
+        except Exception as exc:
+            if is_oom_error(exc):
+                release_accelerator_memory(self._device)
+            raise
 
         boxes = results["boxes"].tolist()
         scores = results["scores"].tolist()
@@ -325,9 +367,13 @@ class TransformersGrounder:
         ]
 
 
-def create_backend(model: str, torch_threads: int = 6) -> CloudVLMGrounder | TransformersGrounder:
+def create_backend(
+    model: str,
+    torch_threads: int = 6,
+    device: str | None = None,
+) -> CloudVLMGrounder | TransformersGrounder:
     """Create a grounding backend without importing Torch until ``load()``."""
     canonical = _BACKEND_ALIASES.get(model, model)
     if canonical == "cloud-vlm":
         return CloudVLMGrounder()
-    return TransformersGrounder(canonical, torch_threads)
+    return TransformersGrounder(canonical, torch_threads, device=device)
