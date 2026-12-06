@@ -17,7 +17,7 @@ from xml.etree import ElementTree as ET
 
 import yaml
 
-from horus.bench.catalog import load_catalog, load_spots
+from horus.bench.catalog import Spot, load_catalog, load_spots
 from horus.bench.spec import Instance
 from horus.bench.worlds.base import ROOT, container_path, run_command, start_sim, wait_vehicle_ready
 
@@ -66,9 +66,23 @@ class GtaWorld:
     supports_netem = True
 
     def __init__(self, world: dict, *, scripts_dir: Path = PROTON_SCRIPTS):
-        self.world = world['spot']
-        self.spot = load_spots()[self.world]
+        if 'spot' in world:
+            self.world = world['spot']
+            self.spot = load_spots()[self.world]
+            self._custom_origin = False
+        elif 'origin' in world:
+            origin = world['origin']
+            x, y = float(origin['x']), float(origin['y'])
+            heading = float(origin.get('heading_deg', 0.0))
+            z = None if origin.get('z') is None else float(origin['z'])
+            radius = float(world.get('radius_m', origin.get('radius_m', 100.0)))
+            self.world = str(world.get('name') or f'custom_{int(round(x))}_{int(round(y))}')
+            self.spot = Spot(x, y, heading, z, 'objective', str(world.get('description') or self.world), radius)
+            self._custom_origin = True
+        else:
+            raise ValueError('world.gta requires either spot or origin')
         self.ambient = world['ambient']
+        self.scene = dict(world['scene']) if world.get('scene') is not None else None
         self.scripts_dir = scripts_dir
         self.request = scripts_dir / 'HorusGtaBench.request.json'
         self.progress = scripts_dir / 'HorusGtaBench.progress.json'
@@ -82,7 +96,10 @@ class GtaWorld:
 
     @property
     def map_dir(self) -> Path:
-        return ROOT / MAPS / self.world
+        spot_dir = ROOT / MAPS / self.world
+        if self._custom_origin and not (spot_dir / 'tiles' / 'index.json').is_file():
+            return ROOT / 'data/maps/gta'
+        return spot_dir
 
     def preflight(self) -> None:
         for layer in ('tiles', 'heights'):
@@ -124,7 +141,8 @@ class GtaWorld:
     def build_maps(self, instance: Instance, trial: Path, config: dict) -> dict:
         heights = trial / 'maps' / 'heights'
         shutil.copytree(self.map_dir / 'heights', heights)
-        return {'provider': 'gta', 'data_path': str(MAPS / self.world / 'tiles'),
+        tiles_rel = self.map_dir.relative_to(ROOT) / 'tiles' if self.map_dir.is_relative_to(ROOT) else self.map_dir / 'tiles'
+        return {'provider': 'gta', 'data_path': str(tiles_rel),
                 'heights_path': container_path(heights)}
 
     def boot_board(self, trial: Path, tokens: dict[str, str], role_env: dict[str, str] | None = None,
@@ -141,6 +159,9 @@ class GtaWorld:
             self._board = None
 
     def _actor_requests(self, instance: Instance, placement: int | None) -> list[dict]:
+        seeded = instance.setup.get('seeded_actors') if isinstance(instance.setup, dict) else None
+        if seeded is not None:
+            return [dict(item) for item in seeded]
         from horus.maps.tiles import TiledMap
         from sim.scripts.bench_world import Area, _route_waypoints, place_actors
 
@@ -188,6 +209,8 @@ class GtaWorld:
         request = {'trial': trial_id, 'ambient': self.ambient, 'clear_radius_m': self.spot.radius_m,
                    'origin': {name: getattr(self.spot, name) for name in ('x', 'y', 'heading_deg', 'z')},
                    'actors': actors}
+        if self.scene is not None:
+            request['scene'] = self.scene
         (trial / 'gta_request.json').write_text(json.dumps(request, indent=2) + '\n', encoding='utf-8')
         self.truth = self.scripts_dir / 'HorusGtaBench' / trial_id
         _write_request(self.request, request)

@@ -1107,13 +1107,27 @@ static class Tests
         string live = BenchSample("").Replace("\"controlled\"", "\"live\"").Replace("\"z\":null", "\"z\":31.5")
             .Replace("\"clear_radius_m\":60", "\"clear_radius_m\":0");
         Check(BenchRequest.TryParse(live, out request, out _, out _) && !request.Controlled && request.Origin.Z == 31.5
-            && request.ClearRadiusM == 0 && request.Actors.Length == 0, "live bench with known height and no actors");
+            && request.ClearRadiusM == 0 && request.Actors.Length == 0 && !request.Scene.HasValue, "live bench with known height and no actors");
+
+        string withScene = text.Substring(0, text.Length - 1)
+            + ",\"scene\":{\"weather\":\"rain\",\"hour\":22,\"freeze_time\":true}}";
+        Check(BenchRequest.TryParse(withScene, out request, out _, out error) && request.Scene.HasValue
+            && request.Scene.Value.Weather == "RAIN" && request.Scene.Value.Hour == 22 && request.Scene.Value.FreezeTime,
+            $"bench scene weather and time: {error}");
+        string nullScene = text.Substring(0, text.Length - 1) + ",\"scene\":null}";
+        Check(BenchRequest.TryParse(nullScene, out request, out _, out error) && !request.Scene.HasValue,
+            $"bench null scene: {error}");
 
         void Reject(string json, string why, string parsedTrial = "trial-01.cell_A")
         {
             Check(!BenchRequest.TryParse(json, out var refused, out string gotTrial, out string reason) && refused == null
                 && gotTrial == parsedTrial && reason.Contains(why), $"bench refuses {why}: {reason}");
         }
+        Reject(withScene.Replace("\"rain\"", "\"TORNADO\""), "scene.weather");
+        Reject(withScene.Replace("22", "24"), "scene.hour");
+        Reject(withScene.Replace("22", "-1"), "scene.hour");
+        Reject(withScene.Replace("true", "\"yes\""), "scene.freeze_time");
+        Reject(withScene.Replace("\"freeze_time\":true", "\"fog\":1"), "unknown key fog");
         Reject("{", "expected a key", parsedTrial: null);
         Reject(text.Replace("trial-01.cell_A", "../escape"), "[A-Za-z0-9_.-]+", "../escape");
         Reject(text.Replace("trial-01.cell_A", ".."), "safe Windows directory", "..");

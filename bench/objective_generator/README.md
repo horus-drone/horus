@@ -2,7 +2,7 @@
 
 Tell it what to test in plain words. It builds a mission in GTA V and the drone tries to find the objectives.
 
-Status: plan only. No code yet. Tracked in [issue #54](https://github.com/horus-drone/horus/issues/54).
+Status: implemented offline (schema, agent, checker, terrain checks, objective paper, multi-objective scorer, 20-seed runner/replay, and GTA mod `scene` support). Live GTA V game verification on Koko is pending. Tracked in [issue #54](https://github.com/horus-drone/horus/issues/54).
 
 ## The idea in one picture
 
@@ -101,16 +101,46 @@ The paper is for people. **The drone never sees it.** It only gets the task in w
    4. records where everything really was during the run
 2. Height data for almost the whole GTA V map (2,927 of 2,928 tiles).
 
-## What is missing
+## What is built
 
-1. The agent that turns a prompt into a mission file.
-2. Picking any place on the map. Today there are 14 hand-picked spots in [`bench/gta_spots.yaml`](../gta_spots.yaml).
-3. Weather and time of day in the mission file. Today they are set once in `HorusGta.ini`.
-4. The automatic checker and the mission editor’s difficulty label.
-5. The objective paper.
-6. Scoring for several objectives in any order, with an answer type per objective.
-7. Timed and untimed missions.
-8. A runner that uses 20 different seeds per mission and saves each seed with its result.
+1. Mission schema and arbitrary GTA V map places: `horus/bench/objective_generator/schema.py`, `geo.py`, `realize.py`.
+2. Mission builder agent (LLM + offline heuristic) and automatic checker revision loop: `horus/bench/objective_generator/agent.py`, `checker.py`.
+3. Per-mission weather and time of day in the GTA V mod bench channel: `gta/horus_mod/src/Core/BenchRequest.cs`, `gta/horus_mod/src/HorusGtaScript.cs`, and `horus/bench/worlds/gta.py`.
+4. Human-only one-page objective paper (Markdown + printable HTML with inline SVG map): `horus/bench/objective_generator/paper.py`.
+5. Multi-objective scorer (any order, per-objective proof/timing/accuracy, zero penalty for look-alikes, timed and untimed missions): `horus/bench/objective_generator/scoring.py`.
+6. 20-seed runner, deterministic replay without re-calling the agent, difficulty summary reporter, and `horus-bench objective` CLI: `horus/bench/objective_generator/runner.py`, `report.py`, `cli.py`.
+
+## Usage
+
+```bash
+# 1. Generate a checked mission file and preview objective paper
+horus-bench objective generate "a red car parked at a gas station, at night, in the rain" \
+  --out sim/logs/horus-bench/gas_station --provider heuristic --seed 1000
+
+# Use an LLM provider (OpenAI-compatible or Anthropic)
+horus-bench objective generate "a hard search in the city" \
+  --out sim/logs/horus-bench/city_hard --provider openai --model gpt-4o-mini
+
+# 2. Run the automatic checker against GTA height tiles
+horus-bench objective check sim/logs/horus-bench/gas_station/mission.yaml \
+  --heights-dir data/maps/gta/heights --seeds 1000,1001,1002
+
+# 3. Run 20 distinct seeds (dry-run generates all 20 papers + GTA requests; use --mode gta on Koko)
+horus-bench objective run sim/logs/horus-bench/gas_station/mission.yaml \
+  --out sim/logs/horus-bench/gas_station_20 --runs 20 --mode dry-run
+
+# 4. Replay the exact saved mission and seeds without calling the agent again
+horus-bench objective replay sim/logs/horus-bench/gas_station_20 \
+  --out sim/logs/horus-bench/gas_station_20_replay --mode dry-run
+
+# 5. Score a run and report results by difficulty (easy / medium / hard)
+horus-bench objective score sim/logs/horus-bench/gas_station_20/runs/run_01_seed_1000
+horus-bench objective report sim/logs/horus-bench/gas_station_20 --out sim/logs/horus-bench/summary
+```
+
+## Remaining verification
+
+1. Live GTA V story-mode test on Koko with the rebuilt `HorusGta.dll` (confirming per-trial `scene` weather/hour override and restore, arbitrary map origin spawning, and live AI pilot scoring).
 
 ## What counts as success?
 

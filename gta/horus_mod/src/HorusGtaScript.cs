@@ -136,10 +136,12 @@ namespace HorusGta
         double nextBenchPollS;
         string benchText, benchTrial, benchState;
         Origin? benchOrigin;
+        Scene? benchScene;
         double? groundBeforeBench;
         bool benchFocus;
         BenchRun bench;
         Origin FlightOrigin => benchOrigin ?? cfg.Origin;
+        Scene ActiveScene => benchScene ?? cfg.Scene;
 
         sealed class BenchEntity
         {
@@ -895,6 +897,7 @@ namespace HorusGta
             ResetBenchPhysics();
             groundBeforeBench = originZ;
             benchOrigin = request.Origin;
+            benchScene = request.Scene;
             originZ = request.Origin.Z;
             BenchProgress("spawning");
             Log($"bench: spawning {request.Actors.Length} actors for {benchTrial}");
@@ -925,6 +928,7 @@ namespace HorusGta
             ResetBenchPhysics();
             originZ = groundBeforeBench;
             benchOrigin = null;
+            benchScene = null;
         }
 
         void SpawnBench(double now)
@@ -1417,7 +1421,7 @@ namespace HorusGta
         /// <summary>Set [scene] weather, hour and clock freeze; RestoreScene undoes exactly what was set.</summary>
         void ApplyScene()
         {
-            var scene = cfg.Scene;
+            var scene = ActiveScene;
             if (scene.Weather != null)
             {
                 Function.Call(Hash.SET_WEATHER_TYPE_NOW_PERSIST, scene.Weather);
