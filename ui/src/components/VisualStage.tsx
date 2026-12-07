@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Eye, LocateFixed } from "lucide-react";
+import { Eye } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { horusApi } from "../api";
 import { bindSpectatorControls } from "../lib/spectatorControls";
@@ -13,8 +13,6 @@ interface Props {
   studioStatus: StudioStatus | null;
   frame: CameraFrame | null;
   events: TimelineEvent[];
-  controlsDisabled?: boolean;
-  onManualMove: (action: string, params: Record<string, unknown>) => void;
   bench?: boolean;
   onSpectatorHeading?: (heading: number | null) => void;
   emptyLabel?: string;
@@ -26,8 +24,6 @@ export function VisualStage({
   studioStatus,
   frame,
   events,
-  controlsDisabled = false,
-  onManualMove,
   bench = false,
   onSpectatorHeading,
   emptyLabel,
@@ -38,8 +34,6 @@ export function VisualStage({
   const [selectedAiViewId, setSelectedAiViewId] = useState<string | null>(null);
   const [hasCanvasFrame, setHasCanvasFrame] = useState(false);
   const [streamFps, setStreamFps] = useState<number | null>(null);
-  const [pitch, setPitch] = useState(-15);
-  const [yaw, setYaw] = useState(0);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const spectatorControls = useRef<ReturnType<typeof bindSpectatorControls> | null>(null);
@@ -158,14 +152,6 @@ export function VisualStage({
     };
   }, [mode, token, latestAiViewId, aiViews.length]);
 
-  const nudgeGimbal = (dp: number, dy: number) => {
-    const np = Math.max(-90, Math.min(45, pitch + dp));
-    const ny = Math.max(-160, Math.min(160, yaw + dy));
-    setPitch(np);
-    setYaw(ny);
-    onManualMove("look", { pitch_deg: np, yaw_deg: ny });
-  };
-
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="relative flex min-h-[320px] flex-1 items-center justify-center overflow-hidden bg-canvas p-2 lg:min-h-0">
@@ -279,74 +265,6 @@ export function VisualStage({
           })}
         </div>
       )}
-
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-surface px-4 py-2.5">
-        <span className="font-mono text-[12.5px] text-secondary tabular-nums">
-          Gimbal: {pitch}° pitch · {yaw}° yaw
-        </span>
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={controlsDisabled}
-            onClick={() => nudgeGimbal(15, 0)}
-            aria-label="Pitch gimbal up"
-          >
-            <ArrowUp size={14} /> Up
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={controlsDisabled}
-            onClick={() => nudgeGimbal(-15, 0)}
-            aria-label="Pitch gimbal down"
-          >
-            <ArrowDown size={14} /> Down
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={controlsDisabled}
-            onClick={() => nudgeGimbal(0, -25)}
-            aria-label="Pan gimbal left"
-          >
-            <ArrowLeft size={14} /> Left
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={controlsDisabled}
-            onClick={() => nudgeGimbal(0, 25)}
-            aria-label="Pan gimbal right"
-          >
-            Right <ArrowRight size={14} />
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={controlsDisabled}
-            onClick={() => {
-              setPitch(-90);
-              setYaw(0);
-              onManualMove("look", { pitch_deg: -90, yaw_deg: 0 });
-            }}
-          >
-            Look Down
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={controlsDisabled}
-            onClick={() => {
-              setPitch(-15);
-              setYaw(0);
-              onManualMove("look", { pitch_deg: -15, yaw_deg: 0 });
-            }}
-          >
-            <LocateFixed size={14} /> Center
-          </Button>
-        </div>
-      </div>
     </div>
   );
 }

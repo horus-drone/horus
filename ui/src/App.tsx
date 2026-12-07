@@ -16,6 +16,7 @@ import { horusApi, initToken, saveToken, subscribeEvents } from "./api";
 import { BenchmarksView } from "./components/BenchmarksView";
 import { FlightSettingsPanel } from "./components/FlightSettingsPanel";
 import { ManualFlightPanel } from "./components/ManualFlightPanel";
+import type { EmergencySignal } from "./components/rc/RcController";
 import { MissionChatPanel } from "./components/MissionChatPanel";
 import { PhoneView } from "./components/PhoneView";
 import { PreflightPanel } from "./components/PreflightPanel";
@@ -127,6 +128,8 @@ export function App() {
   const [bootstrapping, setBootstrapping] = useState(false);
   const [bootstrapProgress, setBootstrapProgress] = useState("");
   const [pendingEmergency, setPendingEmergency] = useState<"hold" | "land" | "rth" | null>(null);
+  // Bumped by every emergency action: the RC controllers stop their pulses on each change.
+  const [emergency, setEmergency] = useState<EmergencySignal>({ seq: 0, action: "hold" });
   const [stoppingSession, setStoppingSession] = useState(false);
   const [launchingScene, setLaunchingScene] = useState<string | null>(null);
   const [sendingMission, setSendingMission] = useState(false);
@@ -334,6 +337,7 @@ export function App() {
   }
 
   const sendEmergency = async (action: "hold" | "land" | "rth") => {
+    setEmergency((p) => ({ seq: p.seq + 1, action }));
     const label = action === "rth" ? "HOME" : action.toUpperCase();
     setPendingEmergency(action);
     try {
@@ -395,7 +399,11 @@ export function App() {
     }
   };
 
-  const manualMove = async (action: string, params: Record<string, unknown>): Promise<boolean> => {
+  const manualMove = async (
+    action: string,
+    params: Record<string, unknown>,
+    opts?: { quiet?: boolean },
+  ): Promise<boolean> => {
     if (studioStatus?.lifecycle !== "running") {
       toast.warning("No active session", "Start a session before sending flight or gimbal commands.");
       return false;
@@ -404,6 +412,8 @@ export function App() {
       const { result } = await horusApi.manualMove(token, action, params);
       if (action === "operator_release") {
         toast.info("Operator lock released", "AI flight tools are unlocked without moving the drone.");
+      } else if (opts?.quiet) {
+        // RC pulses: no success toast (error toasts below stay).
       } else if (result && typeof result === "object" && "task_id" in result && typeof result.task_id === "string") {
         toast.info(`Command queued: ${action}`, `Task ${result.task_id}`);
       } else {
@@ -483,9 +493,14 @@ export function App() {
     }
   };
 
+  const running = sseState === "live" && studioStatus?.lifecycle === "running";
+
   if (isPhone) {
     return (
       <PhoneView
+        running={running}
+        onManualMove={manualMove}
+        emergency={emergency}
         token={token}
         droneState={droneState}
         liveMap={liveMap}
@@ -504,7 +519,6 @@ export function App() {
   const spdMS = getHorizontalSpeedMS(veh);
   const batPct = getBatteryPct(veh);
   const activeScene = studioStatus?.scenes.find((s) => s.name === studioStatus?.scene);
-  const running = sseState === "live" && studioStatus?.lifecycle === "running";
   const hasActiveSession =
     sseState === "live" &&
     (studioStatus?.lifecycle === "running" ||
@@ -983,8 +997,6 @@ export function App() {
                       studioStatus={studioStatus}
                       frame={frame}
                       events={events}
-                      controlsDisabled={!running}
-                      onManualMove={manualMove}
                       onSpectatorHeading={onSpectatorHeading}
                     />
                   )}
@@ -1109,8 +1121,10 @@ export function App() {
                       spectatorHeadingReady={spectatorHeadingReady}
                       getSpectatorHeading={() => spectatorHeading.current}
                       droneHeading={droneState?.vehicle?.pose?.yaw_deg ?? liveMap?.heading_deg}
+                      droneState={droneState}
                       onManualMove={manualMove}
-                      onHold={() => void sendEmergency("hold")}
+                      emergency={emergency}
+                      onEmergency={(a) => void sendEmergency(a)}
                       onOpenSettings={openSettings}
                       onUpdated={refreshStudio}
                     />

@@ -1,19 +1,13 @@
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, RotateCcw, RotateCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { horusApi } from "../api";
-import { cameraAlignedMove, type ScreenDirection } from "../lib/cameraAlignedMove";
-import type { GrounderStatus, AutonomyStatus, SettingsTab } from "../types";
+import type { Frame } from "../lib/rcSticks";
+import type { AutonomyStatus, DroneState, GrounderStatus, SettingsTab } from "../types";
 import { Button } from "./common/Button";
 import { Input, StatusBadge } from "./common/Surface";
 import { useToast } from "./common/Toast";
+import { GimbalPad } from "./rc/GimbalPad";
+import { RcController, type EmergencySignal } from "./rc/RcController";
 import { VisualSpotterConfig } from "./VisualSpotterConfig";
-
-const bodyMoves: Record<ScreenDirection, Record<string, number>> = {
-  forward: { forward_m: 1.5 },
-  back: { forward_m: -1.5 },
-  left: { right_m: -1.5 },
-  right: { right_m: 1.5 },
-};
 
 interface Props {
   token: string;
@@ -23,8 +17,10 @@ interface Props {
   spectatorHeadingReady: boolean;
   getSpectatorHeading: () => number | null;
   droneHeading?: number;
-  onManualMove: (action: string, params: Record<string, unknown>) => Promise<boolean> | void;
-  onHold: () => void;
+  droneState: DroneState | null;
+  onManualMove: (action: string, params: Record<string, unknown>, opts?: { quiet?: boolean }) => Promise<boolean>;
+  emergency: EmergencySignal;
+  onEmergency: (action: "hold" | "land" | "rth") => void;
   onOpenSettings: (tab?: SettingsTab) => void;
   onUpdated?: () => void;
 }
@@ -33,7 +29,7 @@ const SPOTTER_PROMPT_STORAGE_KEY = "horus.manual.spotter_prompt";
 
 export function ManualFlightPanel({
   token, running, autonomyStatus, spectatorActive, spectatorHeadingReady, getSpectatorHeading, droneHeading,
-  onManualMove, onHold, onOpenSettings, onUpdated,
+  droneState, onManualMove, emergency, onEmergency, onOpenSettings, onUpdated,
 }: Props) {
   const [vocab, setVocab] = useState<string>(() => {
     try {
@@ -53,7 +49,8 @@ export function ManualFlightPanel({
   const toast = useToast();
   const isAutonomy = autonomyStatus?.control_system === "autonomy";
   const cameraAligned = spectatorActive && alignWithCamera;
-  const canMoveHorizontally = running && (!cameraAligned || (spectatorHeadingReady && Number.isFinite(droneHeading)));
+  const headingKnown = spectatorHeadingReady && droneHeading !== undefined && Number.isFinite(droneHeading);
+  const rightBlockedReason = cameraAligned && !headingKnown ? "Waiting for 3D view heading" : undefined;
 
   const handleVocabChange = (next: string) => {
     setVocab(next);
@@ -117,14 +114,21 @@ export function ManualFlightPanel({
     }
   };
 
-  const moveHorizontally = (direction: ScreenDirection) => {
-    if (!cameraAligned) {
-      void onManualMove("move", bodyMoves[direction]);
-      return;
+  // Read at each pulse (the spectator heading ref changes without a render).
+  // null = body frame; undefined = camera frame wanted but not known now (right stick sends nothing).
+  const getFrame = (): Frame | undefined => {
+    if (!cameraAligned) return null;
+    const cameraHeadingDeg = getSpectatorHeading();
+    if (
+      !spectatorHeadingReady ||
+      cameraHeadingDeg === null ||
+      !Number.isFinite(cameraHeadingDeg) ||
+      droneHeading === undefined ||
+      !Number.isFinite(droneHeading)
+    ) {
+      return undefined;
     }
-    const cameraHeading = getSpectatorHeading();
-    if (cameraHeading === null || droneHeading === undefined || !Number.isFinite(droneHeading)) return;
-    void onManualMove("move", cameraAlignedMove(direction, 1.5, cameraHeading, droneHeading));
+    return { cameraHeadingDeg, droneHeadingDeg: droneHeading };
   };
 
   useEffect(() => {
@@ -221,49 +225,33 @@ export function ManualFlightPanel({
         Each flight command replaces the current and queued moves. Hold stops flight and locks AI flight tools.
       </p>
 
-      {/* Takeoff & Altitude */}
-      <div className="flex flex-col gap-2 rounded-[10px] border border-border bg-canvas p-3.5">
-        <span className="text-[12.5px] font-medium text-secondary">Takeoff &amp; Altitude</span>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={!running}
-            onClick={() => void onManualMove("take_off", { altitude_m: 2.0, ttl_s: 90 })}
-          >
-            Take Off (2m)
-          </Button>
-          <Button
-            size="sm"
-            disabled={!running}
-            onClick={() => void onManualMove("move", { up_m: 1.0 })}
-          >
-            Climb +1m
-          </Button>
-          <Button
-            size="sm"
-            disabled={!running}
-            onClick={() => void onManualMove("move", { up_m: -0.8 })}
-          >
-            Descend -0.8m
-          </Button>
-        </div>
-      </div>
+      <RcController
+        running={running}
+        active
+        keyboard
+        getFrame={getFrame}
+        rightBlockedReason={rightBlockedReason}
+        emergency={emergency}
+        onCommand={(c) => onManualMove(c.action, c.params, { quiet: true })}
+        onTakeOff={() => void onManualMove("take_off", { altitude_m: 2.0, ttl_s: 90 })}
+        onEmergency={onEmergency}
+        showCameraAligned={{
+          checked: cameraAligned,
+          disabled: !spectatorActive,
+          onChange: setAlignWithCamera,
+        }}
+      />
 
-      {/* Horizontal 3x3 D-pad */}
-      <div className="flex flex-col items-center gap-2 rounded-[10px] border border-border bg-canvas p-4">
-        <span className="text-[12.5px] font-medium text-secondary">Horizontal Move (1.5 m step)</span>
-        <label className="flex items-center gap-1.5 text-[12.5px] text-secondary">
-          <input
-            type="checkbox"
-            checked={cameraAligned}
-            disabled={!spectatorActive}
-            onChange={(event) => setAlignWithCamera(event.target.checked)}
-          />
-          Camera-aligned
-        </label>
+      <div className="flex flex-col gap-2">
+        <span className="text-[12.5px] font-medium text-secondary">Gimbal</span>
+        <GimbalPad
+          running={running}
+          reportedPitchDeg={droneState?.camera_pitch_deg}
+          reportedYawDeg={droneState?.camera_yaw_deg}
+          onLook={(p, y) => void onManualMove("look", { pitch_deg: p, yaw_deg: y })}
+        />
         {isAutonomy && (
-          <div className="flex flex-col items-center gap-0.5">
+          <div className="flex flex-col gap-0.5">
             <label className="flex items-center gap-1.5 text-[12.5px] text-secondary">
               <input
                 type="checkbox"
@@ -273,7 +261,7 @@ export function ManualFlightPanel({
               />
               Gimbal lock
             </label>
-            <span className="text-center text-[11.5px] text-muted">
+            <span className="text-[11.5px] text-muted">
               {gimbalLock
                 ? "Camera stays on the locked target while you fly by hand. Untick to release manually."
                 : lockedTarget
@@ -282,69 +270,6 @@ export function ManualFlightPanel({
             </span>
           </div>
         )}
-        <div className="grid grid-cols-3 gap-2">
-          <div />
-          <Button
-            size="sm"
-            disabled={!canMoveHorizontally}
-            onClick={() => moveHorizontally("forward")}
-          >
-            <ArrowUp size={14} /> Fwd
-          </Button>
-          <div />
-          <Button
-            size="sm"
-            disabled={!canMoveHorizontally}
-            onClick={() => moveHorizontally("left")}
-          >
-            <ArrowLeft size={14} /> Left
-          </Button>
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={!running}
-            onClick={onHold}
-          >
-            Hold
-          </Button>
-          <Button
-            size="sm"
-            disabled={!canMoveHorizontally}
-            onClick={() => moveHorizontally("right")}
-          >
-            Right <ArrowRight size={14} />
-          </Button>
-          <div />
-          <Button
-            size="sm"
-            disabled={!canMoveHorizontally}
-            onClick={() => moveHorizontally("back")}
-          >
-            <ArrowDown size={14} /> Back
-          </Button>
-          <div />
-        </div>
-      </div>
-
-      {/* Heading */}
-      <div className="flex flex-col gap-2 rounded-[10px] border border-border bg-canvas p-3.5">
-        <span className="text-[12.5px] font-medium text-secondary">Heading</span>
-        <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            disabled={!running}
-            onClick={() => void onManualMove("turn", { by_deg: -45 })}
-          >
-            <RotateCcw size={13} /> Turn Left 45°
-          </Button>
-          <Button
-            size="sm"
-            disabled={!running}
-            onClick={() => void onManualMove("turn", { by_deg: 45 })}
-          >
-            <RotateCw size={13} /> Turn Right 45°
-          </Button>
-        </div>
       </div>
 
       {/* Tracked Labels / Direct Visual Spotter Tester (no AI Pilot call) */}
