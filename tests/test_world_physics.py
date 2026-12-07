@@ -8,6 +8,7 @@ import struct
 import threading
 
 import numpy as np
+import pytest
 
 from horus.world.physics import (
     MAGIC_16,
@@ -46,6 +47,44 @@ def test_spectator_camera_pose_and_heading(tmp_path: Path) -> None:
     world.set_pose([-2.0, 5.0, 2.0])
     world.render_spectator_camera(None, cases[-1][0])
     np.testing.assert_allclose(world.data.cam_xpos[camera_id], [3 * math.sqrt(3) - 2, 5, 5], atol=1e-9)
+
+
+def test_gimbal_advances_continuously_on_camera_pose(tmp_path: Path) -> None:
+    import time as _time
+
+    world = MuJoCoQuadWorld(build_scene_bundle("indoor_sar", tmp_path / "assets"))
+    world.set_gimbal(-15.0, 0.0)
+    world.set_gimbal_target(-15.0, 30.0)
+    world.advance_gimbal(0.1)
+    _p, yaw_after_step = world.gimbal_angles()
+    assert 0.0 < yaw_after_step <= 12.0
+
+    # Simulate time passing until the next rendered camera pose: applying the
+    # camera pose must advance the servo by the elapsed interval, not reuse
+    # the stale angle from the last sensor tick.
+    world._gimbal_last_advance_ts = _time.monotonic() - 0.1
+    world._apply_camera_poses()
+    _p2, yaw_after_apply = world.gimbal_angles()
+    assert yaw_after_step < yaw_after_apply <= 30.0
+
+
+def test_gimbal_servo_ramps_velocity_and_brakes_without_overshoot(tmp_path: Path) -> None:
+    """A real gimbal servo accelerates from rest and brakes into its target; it never jumps
+    its velocity or steps instantly to a new focus-frame setpoint."""
+    world = MuJoCoQuadWorld(build_scene_bundle("indoor_sar", tmp_path / "assets"))
+    world.set_gimbal(-15.0, 0.0)
+    world.set_gimbal_target(-15.0, 30.0)
+    yaws: list[float] = []
+    for _ in range(200):
+        world.advance_gimbal(0.05)
+        yaws.append(world.gimbal_angles()[1])
+        if yaws[-1] >= 29.99:
+            break
+    # First 0.05 s step: velocity ramps from rest (240 deg/s^2), well under the 45 deg/s slew cap.
+    assert 0.0 < yaws[0] < 45.0 * 0.05
+    # Monotonic approach, settling exactly on the target with no overshoot past it.
+    assert all(b >= a for a, b in zip(yaws, yaws[1:]))
+    assert yaws[-1] == pytest.approx(30.0, abs=0.05)
 
 
 def test_servo_frame_decode_and_sitl_state_encode(tmp_path: Path) -> None:

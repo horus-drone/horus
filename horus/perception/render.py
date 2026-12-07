@@ -45,19 +45,51 @@ def render_live_view(
             )
         cv2.addWeighted(shaded, 0.45, rendered, 0.55, 0.0, dst=rendered)
 
+    from .oracle import STATE_BGR
+
+    states = {mark.entity_id: mark.state for mark in frame.oracle_marks}
+    candidate_entities: set[int] = set()
     for candidate in frame.candidates:
         x1, y1, x2, y2 = (int(round(value)) for value in candidate.bbox)
         is_person = candidate.class_name.casefold() == "person"
-        color = {
-            "open_vocab": _OPEN_VOCAB_COLOR,
-            "point": _POINT_COLOR,
-        }.get(candidate.source, _PERSON_COLOR if is_person else _OBJECT_COLOR)
+        entity_id = candidate.attributes.get("entity_id")
+        state = states.get(entity_id) if entity_id is not None else None
+        if entity_id is not None:
+            candidate_entities.add(entity_id)
+        color = (
+            STATE_BGR[state]
+            if state is not None
+            else {
+                "open_vocab": _OPEN_VOCAB_COLOR,
+                "point": _POINT_COLOR,
+            }.get(candidate.source, _PERSON_COLOR if is_person else _OBJECT_COLOR)
+        )
         cv2.rectangle(rendered, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
         lines = [
-            f"#{candidate.id} {candidate.class_name} {candidate.confidence:.2f}",
+            f"#{candidate.id} {candidate.class_name} {candidate.confidence:.2f}"
+            + (f" [{state}]" if state is not None else ""),
             f"source {candidate.source}",
         ]
         _label_block(cv2, rendered, lines, (x1, y1), color)
+
+    for oracle_mark in frame.oracle_marks:
+        if oracle_mark.bbox is None or oracle_mark.state == "seen" or oracle_mark.entity_id in candidate_entities:
+            continue
+        x1, y1, x2, y2 = (int(round(value)) for value in oracle_mark.bbox)
+        x1, x2 = max(0, min(width - 1, x1)), max(0, min(width - 1, x2))
+        y1, y2 = max(0, min(height - 1, y1)), max(0, min(height - 1, y2))
+        color = STATE_BGR[oracle_mark.state]
+        cv2.rectangle(rendered, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+        cv2.putText(
+            rendered,
+            f"{oracle_mark.class_name} {oracle_mark.state}",
+            (x1 + 2, max(10, y1 - 3)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
 
     fps = stats.get("fps")
     detector_ms = stats.get("detector_ms")
@@ -116,8 +148,15 @@ def render_set_of_marks(
     *,
     max_dimension: int = 640,
     jpeg_quality: int = 82,
+    show_hidden: bool = False,
 ) -> SetOfMarkPayload:
-    """Draw tracker IDs and return a ≤640px JPEG plus scaled candidate-box table."""
+    """Draw tracker IDs and return a ≤640px JPEG plus scaled candidate-box table.
+
+    In GTA V (``frame.oracle_marks``) each box takes its entity's state colour (seen, unseen,
+    cached, lost; ``horus.perception.oracle.STATE_COLORS``) and the table carries the state as
+    ``oracle_state``. ``show_hidden`` also draws the blocked entities that are not candidates, thin
+    and unnumbered: for human displays only, since no camera sees them.
+    """
     if max_dimension < 1:
         raise ValueError("max_dimension must be positive")
     if not 0 <= jpeg_quality <= 100:
@@ -141,7 +180,11 @@ def render_set_of_marks(
     else:
         rendered = cv2.resize(image, (width, height), interpolation=cv2.INTER_AREA)
 
+    from .oracle import STATE_BGR
+
+    states = {mark.entity_id: mark.state for mark in frame.oracle_marks}
     table: list[dict[str, object]] = []
+    candidate_entities: set[int] = set()
     for candidate in frame.candidates:
         x1, y1, x2, y2 = (
             int(round(coordinate * scale)) for coordinate in candidate.bbox
@@ -149,14 +192,21 @@ def render_set_of_marks(
         x1, x2 = max(0, min(width - 1, x1)), max(0, min(width - 1, x2))
         y1, y2 = max(0, min(height - 1, y1)), max(0, min(height - 1, y2))
         mark = str(candidate.id)
-        color = (40, 220, 80)
+        entity_id = candidate.attributes.get("entity_id")
+        state = states.get(entity_id) if entity_id is not None else None
+        if entity_id is not None:
+            candidate_entities.add(entity_id)
+        color = STATE_BGR[state] if state is not None else (40, 220, 80)
         cv2.rectangle(rendered, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
         class_name = candidate.class_name.strip() if candidate.class_name else ""
-        label = (
-            f"#{mark} {class_name} {candidate.confidence:.2f}"
-            if class_name
-            else f"#{mark} {candidate.confidence:.2f}"
-        )
+        if show_hidden and state is not None:
+            label = f"#{mark} {class_name} {state}" if class_name else f"#{mark} {state}"
+        else:
+            label = (
+                f"#{mark} {class_name} {candidate.confidence:.2f}"
+                if class_name
+                else f"#{mark} {candidate.confidence:.2f}"
+            )
         (text_width, text_height), baseline = cv2.getTextSize(
             label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1
         )
@@ -178,6 +228,9 @@ def render_set_of_marks(
             1,
             cv2.LINE_AA,
         )
+        attributes = dict(candidate.attributes)
+        if state is not None:
+            attributes["oracle_state"] = state
         table.append(
             {
                 "mark": candidate.id,
@@ -185,11 +238,31 @@ def render_set_of_marks(
                 "bbox": [x1, y1, x2, y2],
                 "class_name": candidate.class_name,
                 "class_id": candidate.class_id,
-                "attributes": dict(candidate.attributes),
+                "attributes": attributes,
                 "source": candidate.source,
                 "confidence": candidate.confidence,
             }
         )
+
+    if show_hidden:
+        for oracle_mark in frame.oracle_marks:
+            if oracle_mark.bbox is None or oracle_mark.state == "seen" or oracle_mark.entity_id in candidate_entities:
+                continue
+            x1, y1, x2, y2 = (int(round(coordinate * scale)) for coordinate in oracle_mark.bbox)
+            x1, x2 = max(0, min(width - 1, x1)), max(0, min(width - 1, x2))
+            y1, y2 = max(0, min(height - 1, y1)), max(0, min(height - 1, y2))
+            color = STATE_BGR[oracle_mark.state]
+            cv2.rectangle(rendered, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+            cv2.putText(
+                rendered,
+                f"{oracle_mark.class_name} {oracle_mark.state}",
+                (x1 + 2, max(10, y1 - 3)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
 
     ok, encoded = cv2.imencode(
         ".jpg", rendered, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality]

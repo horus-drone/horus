@@ -91,7 +91,8 @@ namespace HorusGta
     /// HorusGta.ini: [pose] timeout_s; [origin] x, y, heading_deg, optional z;
     /// [scene] weather, hour, freeze_time (empty = leave the game's); [physics] bind, port,
     /// budget_ms, hfov_deg, trace_hz; [sensors] enabled, target, rate_hz; [gimbal] bind, port,
-    /// target, rate_hz, slew_deg_s; [view] mode, drone_every.
+    /// target, rate_hz, slew_deg_s; [view] mode, drone_every; [oracle] enabled, target, range_m,
+    /// max_objects, occlusion, draw_rays, classes.
     /// </summary>
     public sealed class ModConfig
     {
@@ -125,6 +126,16 @@ namespace HorusGta
         {
             Bind = "127.0.0.1", Port = 5613, TargetHost = "127.0.0.1", TargetPort = 5614,
             RateHz = GimbalMount.DefaultRateHz, SlewDegS = GimbalMount.DefaultSlewDegS,
+        };
+        /// <summary>
+        /// Game-truth detections of people, vehicles, animals and objects within 120 m to the HORUS
+        /// oracle detector on loopback udp 5616, the 64 nearest per frame, each drawn as a ray.
+        /// </summary>
+        public OracleSettings Oracle = new OracleSettings
+        {
+            Enabled = true, Host = "127.0.0.1", Port = 5616, ControlBind = "127.0.0.1", ControlPort = 5617,
+            RangeM = 120, MaxObjects = 64, Occlusion = true, Hidden = true, DrawRays = true,
+            People = true, Vehicles = true, Animals = true, Objects = true,
         };
         /// <summary>The drone camera on screen, as before the shared view existed.</summary>
         public ViewSettings View = new ViewSettings { Mode = ViewMode.Drone, DroneEvery = SharedView.DefaultDroneEvery };
@@ -246,6 +257,37 @@ namespace HorusGta
                     if (TryNumber(value, out double slew) && slew >= GimbalMount.MinSlewDegS && slew <= GimbalMount.MaxSlewDegS) Gimbal.SlewDegS = slew;
                     else Warn(n, $"gimbal.slew_deg_s '{value}' is not {GimbalMount.MinSlewDegS:g}..{GimbalMount.MaxSlewDegS:g}");
                     break;
+                case "oracle.enabled":
+                    if (TryBool(value, out bool oon)) Oracle.Enabled = oon; else Warn(n, $"oracle.enabled '{value}' is not 1 or 0");
+                    break;
+                case "oracle.target":
+                    if (TryEndpoint(value, out string oracleHost, out int oraclePort)) { Oracle.Host = oracleHost; Oracle.Port = oraclePort; }
+                    else Warn(n, $"oracle.target '{value}' is not an IPv4 host:port");
+                    break;
+                case "oracle.control":
+                    if (TryEndpoint(value, out string oracleCtrlBind, out int oracleCtrlPort)) { Oracle.ControlBind = oracleCtrlBind; Oracle.ControlPort = oracleCtrlPort; }
+                    else Warn(n, $"oracle.control '{value}' is not an IPv4 host:port");
+                    break;
+                case "oracle.range_m":
+                    if (TryNumber(value, out double orange) && orange >= 1 && orange <= 1000) Oracle.RangeM = orange;
+                    else Warn(n, $"oracle.range_m '{value}' is not 1..1000");
+                    break;
+                case "oracle.max_objects":
+                    if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int omax) && omax >= 1 && omax <= 256) Oracle.MaxObjects = omax;
+                    else Warn(n, $"oracle.max_objects '{value}' is not 1..256");
+                    break;
+                case "oracle.occlusion":
+                    if (TryBool(value, out bool oocc)) Oracle.Occlusion = oocc; else Warn(n, $"oracle.occlusion '{value}' is not 1 or 0");
+                    break;
+                case "oracle.hidden":
+                    if (TryBool(value, out bool ohid)) Oracle.Hidden = ohid; else Warn(n, $"oracle.hidden '{value}' is not 1 or 0");
+                    break;
+                case "oracle.draw_rays":
+                    if (TryBool(value, out bool odraw)) Oracle.DrawRays = odraw; else Warn(n, $"oracle.draw_rays '{value}' is not 1 or 0");
+                    break;
+                case "oracle.classes":
+                    if (!TryClasses(value, ref Oracle)) Warn(n, $"oracle.classes '{value}' is not a comma list of person, vehicle, animal, object");
+                    break;
                 case "view.mode":
                     if (value.Equals("drone", StringComparison.OrdinalIgnoreCase)) View.Mode = ViewMode.Drone;
                     else if (value.Equals("shared", StringComparison.OrdinalIgnoreCase)) View.Mode = ViewMode.Shared;
@@ -260,6 +302,30 @@ namespace HorusGta
                     Warn(n, $"unknown setting [{section}] {key}", usesDefault: false);
                     break;
             }
+        }
+
+        static bool TryBool(string v, out bool b)
+        {
+            b = v == "1" || v.Equals("true", StringComparison.OrdinalIgnoreCase);
+            return b || v == "0" || v.Equals("false", StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>A comma list of person, vehicle, animal, object (empty = none); leaves <paramref name="o"/> alone when one is unknown.</summary>
+        static bool TryClasses(string v, ref OracleSettings o)
+        {
+            bool people = false, vehicles = false, animals = false, objects = false;
+            foreach (string raw in v.Split(','))
+            {
+                string c = raw.Trim().ToLowerInvariant();
+                if (c.Length == 0) continue;
+                if (c == "person") people = true;
+                else if (c == "vehicle") vehicles = true;
+                else if (c == "animal") animals = true;
+                else if (c == "object") objects = true;
+                else return false;
+            }
+            o.People = people; o.Vehicles = vehicles; o.Animals = animals; o.Objects = objects;
+            return true;
         }
 
         static string StripComment(string v)

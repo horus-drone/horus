@@ -101,11 +101,18 @@ class WorldSensors:
             return None
 
     def step_once(self) -> None:
-        """Apply latest gimbal setpoint and send one 7-beam ToF + gimbal status tick."""
+        """Publish the latest gimbal setpoint and send one 7-beam ToF + gimbal status tick.
+
+        The servo advance itself happens exactly once, in
+        ``MuJoCoQuadWorld._apply_camera_poses`` (render/physics cadence, integrating wall
+        time a single time). Advancing here as well double-integrated the servo toward every
+        setpoint, so the camera snapped onto each new aim point within one tick instead of
+        moving at the servo's real rate - motion that read as steps per focus frame.
+        """
         if self._gimbal is not None:
             target = self._gimbal.target()
             if target is not None:
-                self.world.set_gimbal(target[0], target[1])
+                self.world.set_gimbal_target(target[0], target[1])
             pitch_deg, yaw_deg = self.world.gimbal_angles()
             try:
                 self._gimbal.publish(pitch_deg, 0.0, yaw_deg)

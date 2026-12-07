@@ -172,12 +172,14 @@ class CommanderASGI:
         self._map_index_lock = asyncio.Lock()
         self._routes: dict[str, tuple[str, Any]] = {
             "/task": ("POST", self._submit_task),
+            "/stop": ("POST", self._stop_mission_turn),
             "/emergency": ("POST", self._submit_emergency),
             "/reset": ("POST", self._reset_mission),
             "/events": ("GET", self._stream_events),
             "/api/state": ("GET", self._display_state),
             "/api/frame": ("GET", self._display_frame),
             "/api/frame/stream": ("GET", self._display_frame_stream),
+            "/api/depth/stream": ("GET", self._display_depth_stream),
             "/api/map/index": ("GET", self._display_map_index),
             "/api/map/tile": ("GET", self._display_map_tile),
             "/api/map/live": ("GET", self._display_live_map),
@@ -188,7 +190,16 @@ class CommanderASGI:
             "/api/studio/session/stop",
             "/api/studio/session/restart",
             "/api/studio/settings",
+            "/api/studio/system-prompt",
+            "/api/settings/test-gemini-key",
+            "/api/settings/test-grounding-key",
+            "/api/studio/autonomy/status",
+            "/api/studio/autonomy/local-models",
+            "/api/studio/autonomy/mode",
+            "/api/studio/autonomy/key",
+            "/api/studio/autonomy/stop",
             "/api/studio/ai/test",
+            "/api/studio/ai-models",
             "/api/studio/link-shaper",
             "/api/studio/manual-move",
             "/api/studio/hardware/ports",
@@ -221,7 +232,17 @@ class CommanderASGI:
                 "/api/studio/spectator-stream": ("GET", self._studio_spectator_stream),
                 "/api/studio/spectator-view": ("POST", self._studio_spectator_view),
                 "/api/studio/settings": ("GET|PUT", self._studio_settings),
+                "/api/studio/system-prompt": ("GET|PUT", self._studio_system_prompt),
+                "/api/settings/test-gemini-key": ("POST", self._studio_test_gemini_key),
+                "/api/settings/test-grounding-key": ("POST", self._studio_test_grounding_key),
+                "/api/studio/autonomy/status": ("GET", self._studio_autonomy_status),
+                "/api/studio/autonomy/local-models": ("GET", self._studio_autonomy_local_models),
+                "/api/studio/autonomy/mode": ("POST", self._studio_autonomy_mode),
+                "/api/studio/autonomy/key": ("POST", self._studio_autonomy_key),
+                "/api/studio/autonomy/stop": ("POST", self._studio_autonomy_stop),
+                "/api/studio/oracle": ("GET|POST", self._studio_oracle),
                 "/api/studio/ai/test": ("POST", self._studio_ai_test),
+                "/api/studio/ai-models": ("GET|POST", self._studio_ai_models),
                 "/api/studio/link-shaper": ("POST", self._studio_link_shaper),
                 "/api/studio/manual-move": ("POST", self._studio_manual_move),
                 "/api/studio/preflight": ("GET", self._studio_preflight),
@@ -375,6 +396,27 @@ class CommanderASGI:
             await _send_json(send, 503, {"error": error})
             return
         await _send_json(send, 200, {"status": "reset"})
+
+    async def _stop_mission_turn(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        extra: dict[str, Any] = {}
+        if hasattr(self.commander, "stop_turn"):
+            try:
+                res = await self.commander.stop_turn()
+                if isinstance(res, Mapping):
+                    extra = dict(res)
+            except Exception as exc:
+                await _send_json(send, 503, {"error": str(exc)})
+                return
+        if self.studio is not None and hasattr(self.studio, "autonomy_stop_hover"):
+            try:
+                await self.studio.autonomy_stop_hover()
+            except Exception:
+                pass
+        self.event_hub.publish({
+            "kind": "task_stopped",
+            "summary": "AI turn stopped by operator; drone hovering.",
+        })
+        await _send_json(send, 200, {"status": "stopped", **extra})
 
     async def _reset(self, task_id: str | None = None) -> str | None:
         """Reset the mission with one event sequence for both paths; return the error on failure."""
@@ -543,14 +585,40 @@ class CommanderASGI:
         if self.display is None:
             await _send_json(send, 503, {"error": "display reads are not configured"})
             return
+        await self._stream_display_frames(scope, receive, send, self.display.frame, default_fps=15)
+
+    async def _display_depth_stream(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        if self.display is None:
+            await _send_json(send, 503, {"error": "display reads are not configured"})
+            return
+        fetch = getattr(self.display, "depth_frame", None)
+        if fetch is None:
+            await _send_json(send, 503, {"error": "depth view is not available"})
+            return
+        await self._stream_display_frames(scope, receive, send, fetch, default_fps=15)
+
+    async def _stream_display_frames(
+        self,
+        scope: Mapping[str, Any],
+        receive: Any,
+        send: Any,
+        fetch: Any,
+        *,
+        default_fps: int,
+    ) -> None:
+        """Stream JPEG payloads from ``fetch`` as multipart/x-mixed-replace.
+
+        Used by both the camera and depth views. The stream only runs while a browser is
+        connected to this endpoint, so switching away from a view stops all of its work.
+        """
         query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
         try:
-            fps = max(1, min(30, int((query.get("fps") or ["15"])[0])))
+            fps = max(1, min(30, int((query.get("fps") or [str(default_fps)])[0])))
         except ValueError:
-            fps = 15
+            fps = default_fps
         period = 1.0 / fps
         try:
-            first_payload = await self.display.frame()
+            first_payload = await fetch()
         except DisplayUnavailable as exc:
             await _send_json(send, 503, {"error": redact_secret(str(exc), self._token)})
             return
@@ -573,26 +641,27 @@ class CommanderASGI:
                 started = time.monotonic()
                 if payload is None:
                     try:
-                        payload = await self.display.frame()
+                        payload = await fetch()
                     except DisplayUnavailable:
                         break
                 frame_id = payload.get("frame_id")
+                stream_key = payload.get("depth_seq", frame_id)
                 now = time.monotonic()
                 sent_frame = False
-                if frame_id is None or frame_id != last_frame_id or (now - last_sent_at) >= 1.0:
+                if stream_key is None or stream_key != last_frame_id or (now - last_sent_at) >= 1.0:
                     img_b64 = payload.get("image_base64")
                     if isinstance(img_b64, str) and img_b64:
                         jpeg = base64.b64decode(img_b64)
-                        meta = json.dumps(
-                            {
-                                "frame_id": frame_id,
-                                "candidates": payload.get("candidates") or payload.get("candidate_table") or [],
-                                "width": payload.get("width"),
-                                "height": payload.get("height"),
-                            },
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                        )
+                        meta_payload: dict[str, Any] = {
+                            "frame_id": frame_id,
+                            "candidates": payload.get("candidates") or payload.get("candidate_table") or [],
+                            "width": payload.get("width"),
+                            "height": payload.get("height"),
+                        }
+                        for key in ("depth_seq", "depth_fps", "max_range_m", "environment_mode"):
+                            if key in payload:
+                                meta_payload[key] = payload[key]
+                        meta = json.dumps(meta_payload, ensure_ascii=False, separators=(",", ":"))
                         part = (
                             b"--horusframe\r\n"
                             b"Content-Type: image/jpeg\r\n"
@@ -601,7 +670,7 @@ class CommanderASGI:
                             + b"\r\n"
                         )
                         await send({"type": "http.response.body", "body": part, "more_body": True})
-                        last_frame_id = frame_id
+                        last_frame_id = stream_key
                         last_sent_at = now
                         sent_frame = True
                 payload = None
@@ -870,6 +939,151 @@ class CommanderASGI:
 
     async def _studio_ai_test(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         await _send_json(send, 200, await self.studio.test_ai())
+
+    async def _studio_ai_models(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        method = scope.get("method", "GET").upper()
+        provider: str | None = None
+        base_url: str | None = None
+        api_key: str | None = None
+        if method == "POST":
+            payload = await self._read_json_object(receive, send, allow_empty=True)
+            if payload is None:
+                return
+            if isinstance(payload.get("provider"), str) and payload["provider"].strip():
+                provider = payload["provider"].strip()
+            if isinstance(payload.get("base_url"), str) and payload["base_url"].strip():
+                base_url = payload["base_url"].strip()
+            if isinstance(payload.get("api_key"), str) and payload["api_key"].strip():
+                api_key = payload["api_key"].strip()
+        else:
+            query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+            provider = (query.get("provider") or [""])[0].strip() or None
+            base_url = (query.get("base_url") or [""])[0].strip() or None
+        await _send_json(
+            send,
+            200,
+            await self.studio.list_ai_models(provider=provider, base_url=base_url, api_key=api_key),
+        )
+
+    async def _studio_test_gemini_key(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send, allow_empty=True)
+        if payload is None:
+            return
+        raw_override = payload.get("api_key")
+        override = str(raw_override).strip() if isinstance(raw_override, str) and raw_override.strip() else None
+        result = await self.studio.test_gemini_key(override)
+        from horus.autonomy.key_manager import redact_secrets
+
+        await _send_json(send, 200, redact_secrets(result, override))
+
+    async def _studio_test_grounding_key(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send, allow_empty=True)
+        if payload is None:
+            return
+        provider = str(payload.get("provider") or "agent").strip().lower()
+        if provider not in {"agent", "moondream", "gemini", "local"}:
+            await _send_json(send, 400, {"error": "provider must be 'agent', 'moondream', 'gemini', or 'local'"})
+            return
+        raw_override = payload.get("api_key")
+        override = str(raw_override).strip() if isinstance(raw_override, str) and raw_override.strip() else None
+        local_kwargs: dict[str, Any] = {}
+        if provider == "local":
+            for k_in, k_arg in (
+                ("base_url", "base_url"),
+                ("model", "model"),
+                ("coord_format", "coord_format"),
+                ("local_mode", "local_mode"),
+                ("local_model_dir", "local_model_dir"),
+            ):
+                if isinstance(payload.get(k_in), str) and payload[k_in].strip():
+                    local_kwargs[k_arg] = payload[k_in].strip()
+        result = await self.studio.test_grounding_key(provider, override, **local_kwargs)
+        from horus.autonomy.key_manager import redact_secrets
+
+        await _send_json(send, 200, redact_secrets(result, override))
+
+    async def _studio_autonomy_local_models(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        query = parse_qs(scope.get("query_string", b"").decode("ascii", errors="replace"))
+        base_url = (query.get("base_url") or [""])[0].strip() or None
+        await _send_json(send, 200, await self.studio.list_local_vlm_models(base_url=base_url))
+
+    async def _studio_system_prompt(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("method", "GET").upper() == "GET":
+            await _send_json(send, 200, self.studio.get_system_prompts())
+            return
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        mode = str(payload.get("mode") or "").strip().lower()
+        prompt = payload.get("prompt")
+        if prompt is not None and not isinstance(prompt, str):
+            await _send_json(send, 400, {"error": "prompt must be a string or null"})
+            return
+        try:
+            res = await self.studio.set_system_prompt(mode, prompt)
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        await _send_json(send, 200, res)
+
+    async def _studio_autonomy_status(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, await self.studio.autonomy_status())
+
+    async def _studio_autonomy_mode(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        try:
+            res = await self.studio.set_autonomy_mode(
+                control_system=payload.get("control_system"),
+                environment_mode=payload.get("environment_mode"),
+            )
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, res)
+
+    async def _studio_autonomy_key(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        payload = await self._read_json_object(receive, send, allow_empty=True)
+        if payload is None:
+            return
+        provider = str(payload.get("provider") or "gemini").strip().lower()
+        if provider not in {"moondream", "gemini"}:
+            await _send_json(send, 400, {"error": "provider must be 'moondream' or 'gemini'"})
+            return
+        if payload.get("clear") is True:
+            res = await self.studio.save_autonomy_key(None, provider=provider)
+            await _send_json(send, 200, res)
+            return
+        api_key = payload.get("api_key")
+        if not isinstance(api_key, str) or not api_key.strip():
+            await _send_json(send, 400, {"error": "api_key must be a non-empty string (or pass clear: true)"})
+            return
+        res = await self.studio.save_autonomy_key(api_key.strip(), provider=provider)
+        await _send_json(send, 200, res)
+
+    async def _studio_autonomy_stop(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        await _send_json(send, 200, await self.studio.autonomy_stop_hover())
+
+    async def _studio_oracle(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("method", "GET").upper() == "GET":
+            await _send_json(send, 200, await self.studio.oracle_status())
+            return
+        payload = await self._read_json_object(receive, send)
+        if payload is None:
+            return
+        try:
+            res = await self.studio.update_oracle(payload)
+        except ValueError as exc:
+            await _send_json(send, 400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            await _send_json(send, 503, {"error": redact_secret(str(_unwrap_error(exc)), self._token)})
+            return
+        await _send_json(send, 200, res)
 
     async def _studio_link_shaper(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
         payload = await self._read_json_object(receive, send)

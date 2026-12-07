@@ -20,6 +20,7 @@ import type { EmergencySignal } from "./components/rc/RcController";
 import { MissionChatPanel } from "./components/MissionChatPanel";
 import { PhoneView } from "./components/PhoneView";
 import { PreflightPanel } from "./components/PreflightPanel";
+import { AutonomyFlightBar } from "./components/AutonomyFlightBar";
 import { BuiltinScenesGrid } from "./components/SceneGrid";
 import { SettingsView } from "./components/SettingsView";
 import { SystemLogsView } from "./components/SystemLogsView";
@@ -42,12 +43,13 @@ import type {
   MapSelection,
   NavId,
   PreflightItem,
+  AutonomyStatus,
   SettingsTab,
   StudioStatus,
   TimelineEvent,
 } from "./types";
 
-type StageTab = "camera" | "3d" | "map" | "aiviews";
+type StageTab = "camera" | "depth" | "3d" | "map" | "aiviews";
 type FlightPanelTab = "mission" | "manual" | "preflight" | "settings";
 type ThemeMode = "system" | "dark" | "light";
 
@@ -93,6 +95,7 @@ export function App() {
   const [studioStatus, setStudioStatus] = useState<StudioStatus | null>(null);
   const [caps, setCaps] = useState<CapabilityItem[]>([]);
   const [droneState, setDroneState] = useState<DroneState | null>(null);
+  const [autonomyStatus, setAutonomyStatus] = useState<AutonomyStatus | null>(null);
   const [frame, setFrame] = useState<CameraFrame | null>(null);
   const [liveMap, setLiveMap] = useState<LiveMap | null>(null);
   const [events, setEvents] = useState<TimelineEvent[]>([]);
@@ -130,6 +133,7 @@ export function App() {
   const [stoppingSession, setStoppingSession] = useState(false);
   const [launchingScene, setLaunchingScene] = useState<string | null>(null);
   const [sendingMission, setSendingMission] = useState(false);
+  const [stoppingMission, setStoppingMission] = useState(false);
   const [resettingMission, setResettingMission] = useState(false);
   const [releasingLock, setReleasingLock] = useState(false);
   const [restoringLink, setRestoringLink] = useState(false);
@@ -171,6 +175,7 @@ export function App() {
       .getStudioSettings(token)
       .then((v) => setPrefer3dView(Boolean(v.settings.prefer_3d_view)))
       .catch(() => {});
+    horusApi.getAutonomyStatus(token).then(setAutonomyStatus).catch(() => {});
   }, [token]);
 
   const refreshCaps = async (force: boolean): Promise<CapabilityItem[]> => {
@@ -248,6 +253,11 @@ export function App() {
         if (!cancelled) {
           setDroneState(st);
           setLiveMap(lm);
+          const autoSt = ((st as Record<string, unknown>)?.autonomy ||
+            (st as Record<string, unknown>)?.robotics) as AutonomyStatus | undefined;
+          if (autoSt && autoSt.control_system === "autonomy") {
+            setAutonomyStatus((prev) => ({ ...(prev || {}), ...autoSt }));
+          }
         }
       } catch {
         // transient disconnect while running
@@ -363,6 +373,19 @@ export function App() {
     }
   };
 
+  const handleStopMission = async () => {
+    setStoppingMission(true);
+    try {
+      await horusApi.stopMission(token);
+      toast.info("AI stopped", "Interrupted AI turn and holding drone in place.");
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toast.error("Failed to stop AI", msg);
+    } finally {
+      setStoppingMission(false);
+    }
+  };
+
   const handleResetMission = async () => {
     setResettingMission(true);
     try {
@@ -387,7 +410,9 @@ export function App() {
     }
     try {
       const { result } = await horusApi.manualMove(token, action, params);
-      if (opts?.quiet) {
+      if (action === "operator_release") {
+        toast.info("Operator lock released", "AI flight tools are unlocked without moving the drone.");
+      } else if (opts?.quiet) {
         // RC pulses: no success toast (error toasts below stay).
       } else if (result && typeof result === "object" && "task_id" in result && typeof result.task_id === "string") {
         toast.info(`Command queued: ${action}`, `Task ${result.task_id}`);
@@ -719,6 +744,29 @@ export function App() {
                 </dd>
               </div>
             </dl>
+            <button
+              type="button"
+              onClick={() => openSettings("engine")}
+              title="Click to switch Flight Control Engine in Settings"
+              className="hidden items-center gap-1.5 rounded-[6px] border border-border bg-surface px-2.5 py-1 text-[12px] font-medium text-secondary hover:border-border-strong hover:text-primary sm:inline-flex cursor-pointer"
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  (studioStatus?.autonomy?.control_system || autonomyStatus?.control_system) === "autonomy"
+                    ? "bg-emerald-500"
+                    : "bg-slate-400"
+                }`}
+              />
+              <span>
+                {(studioStatus?.autonomy?.control_system || autonomyStatus?.control_system) === "autonomy"
+                  ? `Autonomous Vision · ${
+                      (studioStatus?.autonomy?.environment_mode || autonomyStatus?.environment_mode) === "outdoor"
+                        ? "Outdoor"
+                        : "Indoor"
+                    }`
+                  : "Classic Mode"}
+              </span>
+            </button>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5 md:gap-2" role="group" aria-label="Emergency controls">
@@ -812,7 +860,7 @@ export function App() {
                   label: releasingLock ? "Releasing…" : "Release Lock",
                   onClick: () => {
                     setReleasingLock(true);
-                    void manualMove("take_off", { altitude_m: 2.0, ttl_s: 90 }).finally(() => setReleasingLock(false));
+                    void manualMove("operator_release", {}).finally(() => setReleasingLock(false));
                   },
                 }}
               />
@@ -897,6 +945,7 @@ export function App() {
                       {(
                         [
                           { id: "camera", label: "Camera" },
+                          { id: "depth", label: "Depth" },
                           { id: "3d", label: "3D View" },
                           { id: "map", label: "Map" },
                           { id: "aiviews", label: `AI Views (${aiViewsCount})` },
@@ -951,6 +1000,16 @@ export function App() {
                       onSpectatorHeading={onSpectatorHeading}
                     />
                   )}
+                  {(studioStatus?.autonomy?.control_system || autonomyStatus?.control_system) === "autonomy" &&
+                    autonomyStatus && (
+                      <AutonomyFlightBar
+                        autonomy={{
+                          ...autonomyStatus,
+                          environment_mode:
+                            studioStatus?.autonomy?.environment_mode || autonomyStatus.environment_mode,
+                        }}
+                      />
+                    )}
                 </div>
 
                 {/* Right Flight Control Panel: Mission | Manual | Status | Settings */}
@@ -1029,11 +1088,17 @@ export function App() {
 
                   {flightPanelTab === "mission" && (
                     <MissionChatPanel
+                      token={token}
                       events={events}
                       missionText={missionText}
                       onMissionTextChange={setMissionText}
                       onSendMission={sendMission}
+                      onStopMission={handleStopMission}
                       sendingMission={sendingMission}
+                      stoppingMission={stoppingMission}
+                      activeAutonomySkill={autonomyStatus?.active_skill ?? null}
+                      mcpClients={droneState?.mcp_clients || autonomyStatus?.mcp_clients || null}
+                      mcpUrl={studioStatus?.mcp_url || null}
                       running={running}
                       prompts={
                         activeScene?.prompts || [
@@ -1051,6 +1116,7 @@ export function App() {
                     <ManualFlightPanel
                       token={token}
                       running={running}
+                      autonomyStatus={autonomyStatus}
                       spectatorActive={running && stageTab === "3d" && Boolean(studioStatus?.spectator_url)}
                       spectatorHeadingReady={spectatorHeadingReady}
                       getSpectatorHeading={() => spectatorHeading.current}
@@ -1060,6 +1126,7 @@ export function App() {
                       emergency={emergency}
                       onEmergency={(a) => void sendEmergency(a)}
                       onOpenSettings={openSettings}
+                      onUpdated={refreshStudio}
                     />
                   )}
 
@@ -1107,6 +1174,7 @@ export function App() {
               focusNonce={settingsFocusNonce}
               token={token}
               studioStatus={studioStatus}
+              autonomyStatus={autonomyStatus}
               caps={caps}
               theme={theme}
               onChangeTheme={setTheme}

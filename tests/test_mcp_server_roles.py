@@ -24,6 +24,7 @@ from horus.mcp_server.roles import (
     HELPER_ALLOWED,
     HELPER_EXCLUDED,
     HELPER_SLOTS,
+    AUTONOMY_TOOLS,
     helper_role_name,
     helper_token,
     role_tokens,
@@ -311,7 +312,10 @@ def test_every_tool_the_board_registers_is_classified_for_helpers(serve, monkeyp
         "horus/mcp_server/roles.py, HELPER_ALLOWED when a helper may call it, HELPER_EXCLUDED "
         "when it may not"
     )
-    assert registered == HELPER_ALLOWED | HELPER_EXCLUDED, "a classified tool is not registered"
+    # This board runs Classic mode, so list_tools hides the Autonomous Vision Mode tools; the board still
+    # registers them, and every one must already be classified for the fail-closed helper rule.
+    classified = HELPER_ALLOWED | HELPER_EXCLUDED
+    assert not (classified - registered) - AUTONOMY_TOOLS, "a classified tool is not registered"
     assert not (HELPER_ALLOWED & HELPER_EXCLUDED), "a tool is either a helper's or not"
 
 

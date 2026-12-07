@@ -90,6 +90,7 @@ def test_maybe_auto_setup_downloads_when_missing(monkeypatch) -> None:
     }
     monkeypatch.delenv("HORUS_SKIP_SETUP", raising=False)
     monkeypatch.setattr(cli, "check_assets", lambda: missing)
+    monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: True)
     monkeypatch.setattr(cli, "_download_assets_with_progress", lambda: calls.append(True) or missing)
 
     args = cli._build_parser().parse_args(["studio"])
@@ -101,6 +102,7 @@ def test_maybe_auto_setup_skips_when_ready_or_opted_out(monkeypatch) -> None:
     from horus.bootstrap import AssetStatus
 
     calls: list[bool] = []
+    model_calls: list[str] = []
     ready = {
         "sitl": AssetStatus("sitl", True, None, "cache", True, "ok"),
         "yolov8n": AssetStatus("yolov8n", True, None, "cache", True, "ok"),
@@ -112,18 +114,28 @@ def test_maybe_auto_setup_skips_when_ready_or_opted_out(monkeypatch) -> None:
         "reid": AssetStatus("reid", False, None, "missing", False, "optional", optional=True),
     }
     monkeypatch.setattr(cli, "_download_assets_with_progress", lambda: calls.append(True) or ready)
+    monkeypatch.setattr(
+        cli,
+        "_download_autonomy_models_with_progress",
+        lambda *, sam2_size="sam2.1-hiera-small": model_calls.append(sam2_size) or {},
+    )
 
     monkeypatch.setattr(cli, "check_assets", lambda: ready)
+    monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: True)
     cli._maybe_auto_setup_for_studio(cli._build_parser().parse_args(["studio"]))
     assert calls == []
+    assert model_calls == []
 
     monkeypatch.setattr(cli, "check_assets", lambda: missing)
+    monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: False)
     cli._maybe_auto_setup_for_studio(cli._build_parser().parse_args(["studio", "--no-auto-setup"]))
     assert calls == []
+    assert model_calls == []
 
     monkeypatch.setenv("HORUS_SKIP_SETUP", "1")
     cli._maybe_auto_setup_for_studio(cli._build_parser().parse_args(["studio"]))
     assert calls == []
+    assert model_calls == []
 
 
 def test_maybe_auto_setup_ignores_download_failure(monkeypatch) -> None:
@@ -135,9 +147,65 @@ def test_maybe_auto_setup_ignores_download_failure(monkeypatch) -> None:
     }
     monkeypatch.delenv("HORUS_SKIP_SETUP", raising=False)
     monkeypatch.setattr(cli, "check_assets", lambda: missing)
+    monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: False)
 
     def fail() -> dict[str, AssetStatus]:
         raise RuntimeError("offline")
 
+    def fail_models(**_kw) -> dict:
+        raise RuntimeError("offline")
+
     monkeypatch.setattr(cli, "_download_assets_with_progress", fail)
+    monkeypatch.setattr(cli, "_download_autonomy_models_with_progress", fail_models)
     cli._maybe_auto_setup_for_studio(cli._build_parser().parse_args(["studio"]))
+
+
+def test_maybe_auto_setup_downloads_missing_autonomy_models_automatically(monkeypatch) -> None:
+    from horus.bootstrap import AssetStatus
+
+    ready = {
+        "sitl": AssetStatus("sitl", True, None, "cache", True, "ok"),
+        "yolov8n": AssetStatus("yolov8n", True, None, "cache", True, "ok"),
+    }
+    asset_calls: list[bool] = []
+    model_calls: list[str] = []
+    monkeypatch.delenv("HORUS_SKIP_SETUP", raising=False)
+    monkeypatch.setattr(cli, "check_assets", lambda: ready)
+    monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: False)
+    monkeypatch.setattr(cli, "_configured_sam2_size", lambda: "sam2.1-hiera-small")
+    monkeypatch.setattr(cli, "_download_assets_with_progress", lambda: asset_calls.append(True) or ready)
+    monkeypatch.setattr(
+        cli,
+        "_download_autonomy_models_with_progress",
+        lambda *, sam2_size="sam2.1-hiera-small": model_calls.append(sam2_size) or {},
+    )
+
+    cli._maybe_auto_setup_for_studio(cli._build_parser().parse_args(["studio"]))
+    assert asset_calls == []
+    assert model_calls == ["sam2.1-hiera-small"]
+
+
+def test_horus_setup_default_downloads_assets_and_vision_models(monkeypatch) -> None:
+    from horus.bootstrap import AssetStatus
+
+    ready = {
+        "sitl": AssetStatus("sitl", True, None, "cache", True, "ok"),
+        "yolov8n": AssetStatus("yolov8n", True, None, "cache", True, "ok"),
+    }
+    calls: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(cli, "_download_assets_with_progress", lambda: calls.append(("assets", None)) or ready)
+    monkeypatch.setattr(
+        cli,
+        "_download_autonomy_models_with_progress",
+        lambda *, sam2_size="sam2.1-hiera-small": calls.append(("vision", sam2_size)) or {},
+    )
+    monkeypatch.setattr(cli, "autonomy_models_ready", lambda **_kw: True)
+
+    rc = cli.main(["setup"])
+    assert rc == 0
+    assert calls == [("assets", None), ("vision", "sam2.1-hiera-small")]
+
+    calls.clear()
+    rc_skip = cli.main(["setup", "--skip-vision-models"])
+    assert rc_skip == 0
+    assert calls == [("assets", None)]

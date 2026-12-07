@@ -14,7 +14,7 @@ const VARIANT_ALT: Record<SceneVisualVariant, string> = {
   forest_sar: "Aerial forest clearing and trail environment",
   urban_plaza: "Aerial modern city plaza environment",
   procedural: "Aerial rolling hills and procedural terrain",
-  gazebo: "Gazebo 3D robotics simulation test arena",
+  gazebo: "Gazebo 3D simulation test arena",
   gta: "Golden-hour aerial city skyline for GTA V simulation",
   direct_usb: "Flight controller connected via USB cable",
   companion_board: "Carbon-fiber autonomous drone with onboard companion computer",

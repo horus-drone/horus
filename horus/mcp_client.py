@@ -14,12 +14,14 @@ DEFAULT_MCP_URL = "http://127.0.0.1:8000/mcp"
 
 
 @asynccontextmanager
-async def open_session(url: str, token: str) -> AsyncIterator[Any]:
+async def open_session(url: str, token: str, *, client_name: str | None = None) -> AsyncIterator[Any]:
     """Open and initialize one bearer-authenticated streamable-HTTP MCP client session."""
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
     headers = {"Authorization": f"Bearer {token}"}
+    if client_name:
+        headers["X-Horus-Client"] = str(client_name)
     async with streamablehttp_client(url, headers=headers) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -44,8 +46,10 @@ def raise_for_error(result: Any, name: str = "tool call") -> None:
 def tool_json(result: Any, name: str = "tool call") -> Any:
     """Decode a HORUS tool result: its JSON text block, else FastMCP structured content.
 
-    FastMCP wraps a ``str`` return as ``{"result": "<json>"}`` structured content next to the
-    same text block. Errors raise ``RuntimeError``; missing or malformed JSON raises ``ValueError``.
+    The Drone board registers its JSON tools unstructured, so the text block is the payload.
+    Older boards (or a tool registered with structured output) wrap a ``str`` return as
+    ``{"result": "<json>"}``; that fallback is still accepted. Errors raise ``RuntimeError``;
+    missing or malformed JSON raises ``ValueError``.
     """
     raise_for_error(result, name)
     text = tool_text(result)

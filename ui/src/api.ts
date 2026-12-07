@@ -1,23 +1,36 @@
 import type {
+  AiProviderModelsResponse,
   BenchOverview,
   BenchRunComparison,
   BenchRunDetail,
   CameraFrame,
   CapabilityItem,
+  ControlSystemMode,
   DroneState,
+  EnvironmentMode,
+  GeminiKeyStatus,
+  GeminiKeyTestResult,
+  GroundingKeyStatus,
+  GroundingKeyTestResult,
+  GroundingProviderName,
   GrounderStatus,
   LiveMap,
+  LocalModelsResponse,
   MapIndex,
   MapTileData,
   McpConfigsResponse,
+  OracleRayTraceStatus,
+  OracleRayTraceUpdate,
   PhoneStatus,
   PreflightItem,
+  AutonomyStatus,
   RunLogEntry,
   SerialPortInfo,
   SpectatorOrbit,
   SpectatorPreset,
   StudioSettingsView,
   StudioStatus,
+  SystemPromptState,
   TimelineEvent,
 } from "./types";
 
@@ -114,6 +127,8 @@ export const horusApi = {
     }),
   resetMission: (token: string) =>
     apiJson<{ status: string }>("/reset", token, { method: "POST" }),
+  stopMission: (token: string) =>
+    apiJson<{ status: string; drone_halted?: boolean }>("/stop", token, { method: "POST" }),
   getStudioStatus: (token: string) => apiJson<StudioStatus>("/api/studio/status", token),
   bootstrapAssets: (token: string) =>
     apiJson<{ ready: boolean }>("/api/studio/bootstrap", token, { method: "POST", body: "{}" }),
@@ -135,6 +150,83 @@ export const horusApi = {
   testAi: (token: string) =>
     apiJson<{ ok: boolean; provider: string; detail: string }>("/api/studio/ai/test", token, {
       method: "POST",
+    }),
+  getAiModels: (token: string, provider?: string, baseUrl?: string, apiKey?: string) =>
+    apiJson<AiProviderModelsResponse>("/api/studio/ai-models", token, {
+      method: "POST",
+      body: JSON.stringify({
+        ...(provider ? { provider } : {}),
+        ...(baseUrl ? { base_url: baseUrl } : {}),
+        ...(apiKey ? { api_key: apiKey } : {}),
+      }),
+    }),
+  testGeminiKey: (token: string, apiKey?: string) =>
+    apiJson<GeminiKeyTestResult>("/api/settings/test-gemini-key", token, {
+      method: "POST",
+      body: JSON.stringify(apiKey ? { api_key: apiKey } : {}),
+    }),
+  testGroundingKey: (
+    token: string,
+    provider: GroundingProviderName,
+    apiKey?: string,
+    extra?: Record<string, unknown>,
+  ) =>
+    apiJson<GroundingKeyTestResult>("/api/settings/test-grounding-key", token, {
+      method: "POST",
+      body: JSON.stringify({
+        provider,
+        ...(apiKey ? { api_key: apiKey } : {}),
+        ...(extra || {}),
+      }),
+    }),
+  getAutonomyLocalModels: (token: string, baseUrl?: string) =>
+    apiJson<LocalModelsResponse>(
+      `/api/studio/autonomy/local-models${baseUrl ? `?base_url=${encodeURIComponent(baseUrl)}` : ""}`,
+      token,
+    ),
+  getSystemPrompt: (token: string) =>
+    apiJson<SystemPromptState>("/api/studio/system-prompt", token),
+  putSystemPrompt: (token: string, mode: "classic" | "autonomy", prompt: string | null) =>
+    apiJson<SystemPromptState>("/api/studio/system-prompt", token, {
+      method: "PUT",
+      body: JSON.stringify({ mode, prompt }),
+    }),
+  getAutonomyStatus: (token: string) =>
+    apiJson<AutonomyStatus>("/api/studio/autonomy/status", token),
+  setAutonomyMode: (
+    token: string,
+    payload: { control_system?: ControlSystemMode; environment_mode?: EnvironmentMode },
+  ) =>
+    apiJson<{
+      ok: boolean;
+      control_system: ControlSystemMode;
+      environment_mode: EnvironmentMode;
+      autonomy?: AutonomyStatus;
+    }>("/api/studio/autonomy/mode", token, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  saveAutonomyKey: (
+    token: string,
+    apiKey: string | null,
+    provider: GroundingProviderName = "gemini",
+  ) =>
+    apiJson<{ ok: boolean; provider?: GroundingProviderName; moondream_key?: GroundingKeyStatus; gemini_key: GeminiKeyStatus }>(
+      "/api/studio/autonomy/key",
+      token,
+      {
+        method: "POST",
+        body: JSON.stringify(
+          apiKey === null ? { provider, clear: true } : { provider, api_key: apiKey },
+        ),
+      },
+    ),
+  getOracleStatus: (token: string) =>
+    apiJson<OracleRayTraceStatus>("/api/studio/oracle", token),
+  updateOracle: (token: string, payload: OracleRayTraceUpdate) =>
+    apiJson<OracleRayTraceStatus>("/api/studio/oracle", token, {
+      method: "POST",
+      body: JSON.stringify(payload),
     }),
   setLinkShaper: (token: string, payload: { delay_ms?: number; jitter_ms?: number; link_cut?: boolean }) =>
     apiJson<{ delay_ms: number; jitter_ms: number; link_cut: boolean }>("/api/studio/link-shaper", token, {

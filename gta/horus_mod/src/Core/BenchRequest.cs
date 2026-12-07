@@ -46,10 +46,11 @@ namespace HorusGta
         public readonly bool Controlled;
         public readonly float ClearRadiusM;
         public readonly BenchActor[] Actors;
+        public readonly Scene? Scene;
 
-        BenchRequest(string trial, Origin origin, bool controlled, float clearRadiusM, BenchActor[] actors)
+        BenchRequest(string trial, Origin origin, bool controlled, float clearRadiusM, BenchActor[] actors, Scene? scene)
         {
-            Trial = trial; Origin = origin; Controlled = controlled; ClearRadiusM = clearRadiusM; Actors = actors;
+            Trial = trial; Origin = origin; Controlled = controlled; ClearRadiusM = clearRadiusM; Actors = actors; Scene = scene;
         }
 
         public static bool TryParse(string text, out BenchRequest request, out string trial, out string error)
@@ -62,7 +63,7 @@ namespace HorusGta
                 if (trial == null || !TrialId.IsMatch(trial)) throw new FormatException("trial must match [A-Za-z0-9_.-]+");
                 if (trial.Length > 240 || trial.EndsWith(".", StringComparison.Ordinal) || DeviceName.IsMatch(trial))
                     throw new FormatException("trial is not a safe Windows directory name");
-                Keys(root, "request", "trial", "origin", "ambient", "clear_radius_m", "actors");
+                Keys(root, "request", "trial", "origin", "ambient", "clear_radius_m", "actors", "scene");
                 var o = Obj(Need(root, "origin", "request"), "origin");
                 Keys(o, "origin", "x", "y", "heading_deg", "z");
                 object z = Need(o, "z", "origin");
@@ -85,10 +86,37 @@ namespace HorusGta
                     actors[i] = ParseActor(a[i], i, origin);
                     if (!names.Add(actors[i].Name)) throw new FormatException($"actors[{i}].name is duplicate or reserved: {actors[i].Name}");
                 }
-                request = new BenchRequest(trial, origin, ambient == "controlled", (float)radius, actors);
+                Scene? scene = null;
+                if (root.TryGetValue("scene", out object sceneValue) && sceneValue != null)
+                    scene = ParseScene(sceneValue);
+                request = new BenchRequest(trial, origin, ambient == "controlled", (float)radius, actors, scene);
                 return true;
             }
             catch (FormatException ex) { error = ex.Message; return false; }
+        }
+
+        static Scene ParseScene(object value)
+        {
+            var s = Obj(value, "scene");
+            Keys(s, "scene", "weather", "hour", "freeze_time");
+            string weather = null;
+            if (s.TryGetValue("weather", out object w) && w != null)
+            {
+                string upper = Text(w, "scene.weather").ToUpperInvariant();
+                if (System.Array.IndexOf(ModConfig.WeatherTypes, upper) < 0)
+                    throw new FormatException($"scene.weather must be one of {string.Join(", ", ModConfig.WeatherTypes)}");
+                weather = upper;
+            }
+            int? hour = null;
+            if (s.TryGetValue("hour", out object h) && h != null)
+                hour = Integer(h, 23, "scene.hour");
+            bool freezeTime = false;
+            if (s.TryGetValue("freeze_time", out object f) && f != null)
+            {
+                if (!(f is bool b)) throw new FormatException("scene.freeze_time must be a boolean");
+                freezeTime = b;
+            }
+            return new Scene { Weather = weather, Hour = hour, FreezeTime = freezeTime };
         }
 
         static BenchActor ParseActor(object value, int index, Origin origin)

@@ -9,7 +9,7 @@ import { Select } from "./common/Surface";
 
 interface Props {
   token: string;
-  mode: "camera" | "3d" | "aiviews";
+  mode: "camera" | "depth" | "3d" | "aiviews";
   studioStatus: StudioStatus | null;
   frame: CameraFrame | null;
   events: TimelineEvent[];
@@ -70,6 +70,10 @@ export function VisualStage({
       spectatorControls.current = bindSpectatorControls(canvasRef.current, token, bench, viewId, setPreset);
     } else if (mode === "camera") {
       streamUrl = "/api/frame/stream?fps=30";
+    } else if (mode === "depth") {
+      // The board only renders a depth JPEG while this stream is connected, so the tab
+      // costs nothing when it is not selected. Depth inference itself runs at its own rate.
+      streamUrl = "/api/depth/stream?fps=15";
     } else {
       return;
     }
@@ -151,10 +155,12 @@ export function VisualStage({
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="relative flex min-h-[320px] flex-1 items-center justify-center overflow-hidden bg-canvas p-2 lg:min-h-0">
-        {(mode === "camera" || (mode === "3d" && has3d)) && (
+        {(mode === "camera" || mode === "depth" || (mode === "3d" && has3d)) && (
           <canvas
             ref={canvasRef}
-            aria-label={mode === "3d" ? "3D World Spectator Camera" : "Drone camera"}
+            aria-label={
+              mode === "3d" ? "3D World Spectator Camera" : mode === "depth" ? "Depth Anything view" : "Drone camera"
+            }
             style={mode === "3d" ? { touchAction: "none" } : undefined}
             className={`h-full w-full rounded-[6px] object-contain ${hasCanvasFrame ? "block" : "hidden"}`}
           />
@@ -175,6 +181,16 @@ export function VisualStage({
             </div>
           ))}
 
+        {mode === "depth" && !hasCanvasFrame && (
+          <div className="flex flex-col items-center gap-2.5 text-muted">
+            <Eye size={22} strokeWidth={1.6} />
+            <span className="text-[14px]">Waiting for depth view…</span>
+            <span className="text-[12.5px]">
+              Depth Anything is available in Autonomous Vision Mode.
+            </span>
+          </div>
+        )}
+
         {mode === "3d" && !hasCanvasFrame && (
           <span className="text-[14px] text-muted">
             {emptyLabel
@@ -193,8 +209,8 @@ export function VisualStage({
             <span className="text-[14px] text-muted">No camera frame has been sent to the AI model yet.</span>
           ))}
 
-        {(mode === "camera" || mode === "3d") && streamFps !== null && hasCanvasFrame && (
-          <div className="pointer-events-none absolute top-4 left-4 rounded-[6px] border border-border bg-surface/90 px-2 py-0.5 font-mono text-[11px] font-medium text-secondary tabular-nums">
+        {(mode === "camera" || mode === "depth" || mode === "3d") && streamFps !== null && hasCanvasFrame && (
+          <div className="pointer-events-none absolute bottom-3 left-3 font-mono text-[12px] font-bold text-green-400 tabular-nums drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
             {streamFps} fps
           </div>
         )}

@@ -94,22 +94,17 @@ async def plan_route(
     ctx: ToolContext, north_m: float, east_m: float, mode: str = "fixed", altitude_m: float | None = None,
     horizontal_margin_m: float = 5.0, vertical_margin_m: float = 5.0, max_altitude_m: float = 150.0,
 ) -> str:
-    """An obstacle-free route from the vehicle's position to the NED point, over the height map
-    (the top surface of buildings, terrain and trees every 5 m). It flies nothing: it returns
-    waypoints to fly one ``goto`` each, in order.
+    """Plan a clear route from the drone to (north_m, east_m), flying nothing itself.
 
-    ``mode="fixed"``: the whole route at ``altitude_m`` (up_m, required), around everything taller.
-    ``mode="climb"``: over low obstacles and around tall ones, on 5 m layers from ``altitude_m``
-    (default: the vehicle's altitude) up to ``max_altitude_m``; it climbs in place before higher
-    cells and descends only after leaving them, ending at the goal on the lowest clear layer.
-    Every leg keeps every top within ``horizontal_margin_m`` of its track at least
-    ``vertical_margin_m`` below it, and never crosses unsurveyed cells; each leg is checked against
-    the height map before it is returned. Routes only go over obstacles, never under them.
+    The route uses a height map (tops of buildings, ground and trees). Return value:
+    ``waypoints`` to fly one goto each, in order (climb or descend to the first one
+    first), plus length and smallest clearance. Or only a ``reason`` when no route
+    exists (blocked start/goal, outside the mapped area, no height map).
 
-    Returns ``waypoints`` (``{north_m, east_m, up_m}``; the first is above or at the vehicle: climb
-    or descend there first), ``length_m`` from the vehicle, ``smallest_clearance_m`` and
-    ``height_map_version``; or only a ``reason`` when there is no route (start or goal blocked or
-    outside the surveyed area, no route within the start-goal box plus 300 m, no height map).
+    ``mode="fixed"``: whole route at ``altitude_m`` (required), around taller things.
+    ``mode="climb"``: up to ``max_altitude_m`` over low obstacles, around tall ones.
+    Every leg stays clear of obstacle tops by the given margins and checked cells only;
+    routes go over obstacles, never under them.
     """
     if ctx.heights is None:
         return to_json({"reason": ctx.heights_unavailable_reason})

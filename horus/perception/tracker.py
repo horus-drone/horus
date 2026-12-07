@@ -158,10 +158,15 @@ class PersistentTracker:
         self._rotate_into_heading(step)
         detection_track_ids: dict[int, int] = {}
         associated: set[int] = set()
+        self._associate_entities(detections, detection_track_ids, associated, step)
         for _, track_id, index in self._score_associations(detections, step.now):
             if track_id in associated or index in detection_track_ids:
                 continue
-            self._apply_association(self._tracks[track_id], detections[index], step)
+            entity = detections[index].attributes.get("entity_id")
+            track = self._tracks[track_id]
+            if entity is not None and (track.source == "detector" or track.attributes.get("entity_id", entity) != entity):
+                continue
+            self._apply_association(track, detections[index], step)
             associated.add(track_id)
             detection_track_ids[index] = track_id
         embeddings = self._recover_by_appearance(detections, detection_track_ids, associated, step)
@@ -186,6 +191,34 @@ class PersistentTracker:
         ]
         for track_id in expired:
             del self._tracks[track_id]
+
+    def _associate_entities(
+        self,
+        detections: Sequence[Detection],
+        detection_track_ids: dict[int, int],
+        associated: set[int],
+        step: _Step,
+    ) -> None:
+        """Game-truth detections (the GTA oracle) name the entity they show: its track keeps it.
+
+        A detection with an ``entity_id`` attribute goes to the track that last showed that
+        entity, wherever its box moved; one without such a track starts a new one (box overlap
+        never hands it another entity's track).
+        """
+        by_entity = {
+            track.attributes["entity_id"]: track_id
+            for track_id, track in self._tracks.items()
+            if "entity_id" in track.attributes
+        }
+        if not by_entity:
+            return
+        for index, detection in enumerate(detections):
+            track_id = by_entity.get(detection.attributes.get("entity_id"))
+            if track_id is None or track_id in associated:
+                continue
+            self._apply_association(self._tracks[track_id], detection, step)
+            associated.add(track_id)
+            detection_track_ids[index] = track_id
 
     def _advance_seeds(self, step: _Step) -> set[int]:
         """Move seeded tracks with CSRT into this frame; returns the IDs that were advanced."""
@@ -313,7 +346,11 @@ class PersistentTracker:
         computed here, keyed by detection index, so spawning does not encode them twice.
         """
         embeddings: dict[int, Embedding | None] = {}
-        unmatched = [index for index in range(len(detections)) if index not in detection_track_ids]
+        unmatched = [
+            index
+            for index in range(len(detections))
+            if index not in detection_track_ids and "entity_id" not in detections[index].attributes
+        ]
         tracks = [
             track
             for track_id, track in self._tracks.items()

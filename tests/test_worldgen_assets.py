@@ -64,12 +64,14 @@ def test_provenance_declares_the_registry_licence(key):
     assert asset.source.startswith("Gazebo Fuel ")
 
 
-def test_readme_attributes_every_imported_asset():
-    readme = (MODELS.parents[1] / "README.md").read_text(encoding="utf-8")
+def test_credits_page_attributes_every_imported_asset():
+    credits = (
+        MODELS.parents[1] / "site" / "src" / "content" / "docs" / "reference" / "credits-and-licenses.mdx"
+    ).read_text(encoding="utf-8")
     for asset in ASSETS.values():
         fuel_name = asset.source.split("Gazebo Fuel ", 1)[1].split(" v", 1)[0]
-        assert fuel_name in readme, f"{asset.key}: {fuel_name} missing from README attribution"
-        assert asset.license in readme
+        assert fuel_name in credits, f"{asset.key}: {fuel_name} missing from credits attribution"
+        assert asset.license in credits
 
 
 @pytest.mark.parametrize("key", KEYS)

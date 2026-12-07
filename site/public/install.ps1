@@ -43,7 +43,7 @@ foreach ($candidate in @(
 try { & uv tool update-shell 2>$null | Out-Null } catch {}
 
 if ($env:HORUS_SKIP_SETUP -ne "1") {
-    Write-Host "==> Fetching ArduCopter SITL and vision models (horus setup)..."
+    Write-Host "==> Fetching ArduCopter SITL and Autonomous Vision models (horus setup)..."
     & horus setup
     if ($LASTEXITCODE -ne 0) { throw "horus setup failed with exit code $LASTEXITCODE" }
 } else {

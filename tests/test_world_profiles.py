@@ -46,6 +46,33 @@ def test_worlds_without_a_profile_get_none_and_the_cli_prints_nothing():
     assert output == f"{profile.config} {profile.param_files}\n"
 
 
+def test_guided_tuning_is_present_in_both_common_parm_copies():
+    expected = {
+        "WP_JERK": "7.0",
+        "PSC_NE_JERK": "20.0",
+        "PSC_D_JERK": "20.0",
+        "WP_ACC": "3.5",
+        "WP_ACC_Z": "3.0",
+        "WP_YAW_BEHAVIOR": "0",
+        "GUID_TIMEOUT": "0.8",
+    }
+    for relative in ("config/ardupilot/common.parm", "horus/world/data/ardupilot/common.parm"):
+        values: dict[str, str] = {}
+        for line in (ROOT / relative).read_text(encoding="utf-8").splitlines():
+            parts = line.split("#", 1)[0].split()
+            if len(parts) >= 2:
+                values[parts[0]] = parts[1]
+        assert {name: values.get(name) for name in expected} == expected, relative
+
+
+def test_sitl_launchers_do_not_spawn_mavproxy():
+    # HORUS connects to SITL's serial0 directly; MAVProxy would add a CPU/serial hop and can
+    # throttle the stream. Both launchers must keep --no-mavproxy.
+    for relative in ("sim/scripts/start_sim.sh", "sim/scripts/start_gta_sitl.sh"):
+        text = (ROOT / relative).read_text(encoding="utf-8")
+        assert "--no-mavproxy" in text, relative
+
+
 def _param_keys(param_file: str) -> list[str]:
     lines = (ROOT / param_file.removeprefix("/horus/")).read_text().splitlines()
     return [key[0] for key in (line.split("#", 1)[0].split()[:1] for line in lines) if key]
