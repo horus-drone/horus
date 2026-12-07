@@ -23,6 +23,8 @@ launches = Path(os.environ["HORUS_FAKE_LAUNCHES"])
 count = int(launches.read_text()) + 1 if launches.exists() else 1
 launches.write_text(str(count))
 commands = Path(os.environ["HORUS_FAKE_COMMANDS"])
+if os.environ.get("HORUS_FAKE_MCP_CONFIG"):
+    Path(os.environ["HORUS_FAKE_MCP_CONFIG"]).write_text(Path(".omp/mcp.json").read_text())
 
 def emit(frame):
     print(json.dumps(frame), flush=True)
@@ -194,6 +196,29 @@ def test_omp_turn_streams_tool_records_and_final_result(tmp_path, monkeypatch):
     assert tool_result["tool_use_id"] == "call-1" and tool_result["is_error"] is False
     assert "altitude_m" in tool_result["summary"]
     assert records[-1]["kind"] == "omp_finished"
+
+
+def test_omp_marks_its_drone_board_calls_as_the_ai_pilot(tmp_path, monkeypatch):
+    # Without X-Horus-Client the Drone board takes the AI pilot's own calls for an external MCP
+    # agent, and the AI pilot pauses itself on its first flight command.
+    executable = _fake_omp(tmp_path, monkeypatch)
+    config_copy = tmp_path / "mcp-config.json"
+    monkeypatch.setenv("HORUS_FAKE_MCP_CONFIG", str(config_copy))
+    session = _session(executable)
+
+    async def scenario():
+        records = asyncio.create_task(_records(session))
+        await session.send("[operator] inspect the drone")
+        await session.close()
+        await records
+
+    asyncio.run(scenario())
+
+    assert json.loads(config_copy.read_text())["mcpServers"]["horus"] == {
+        "type": "http",
+        "url": "http://127.0.0.1:8000/mcp",
+        "headers": {"Authorization": "Bearer secret-token", "X-Horus-Client": "horus-commander"},
+    }
 
 
 
