@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from horus.commander.ai_views import AIView, AIViewStore, decode_image
-from horus.commander.backends import CommanderBackend, create_backend, redact_secret
+from horus.commander.backends import AI_PILOT_CLIENT, CommanderBackend, create_backend, redact_secret
 from horus.commander.intents import is_reset_command
 from horus.config import CommanderSettings
 from horus.event_log import JsonlEventLog, _safe_value, event_log_from_environment
@@ -451,7 +451,7 @@ class HorusCommander:
 
     async def _run_session(self, server_url: str, bearer_token: str) -> None:
         """Serve one MCP connection and mission backend until stopped or rebound."""
-        async with open_session(server_url, bearer_token, client_name="horus-commander") as raw_session:
+        async with open_session(server_url, bearer_token, client_name=AI_PILOT_CLIENT) as raw_session:
             session: Any = raw_session
             if self.link_shaper is not None:
                 from horus.studio.link_shaper import ShapedMCPSession

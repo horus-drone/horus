@@ -23,6 +23,35 @@ from horus.commander.ai_views import decode_image
 from horus.config import CommanderSettings
 from horus.mcp_client import tool_text
 
+# The X-Horus-Client value of the AI pilot's own Drone board sessions. The Drone board treats a
+# session without that header as an external MCP agent, and the commander pauses itself when an
+# external agent sends a flight command, so a CLI backend without it would stop its own mission.
+AI_PILOT_CLIENT = "horus-commander"
+
+
+def _drone_board_server(server_url: str, bearer_token: str) -> dict[str, Any]:
+    """The `horus` entry of a CLI backend's MCP config: the Drone board, marked as the AI pilot."""
+    return {
+        "type": "http",
+        "url": server_url,
+        "headers": {"Authorization": f"Bearer {bearer_token}", "X-Horus-Client": AI_PILOT_CLIENT},
+    }
+
+
+def _echo(text: str, *, end: str = "\n", file: Any = None) -> None:
+    """Print a model's text to the console without failing on characters it cannot encode.
+
+    Windows consoles and pipes often use cp1252, which has no arrows or other symbols the model
+    writes; a UnicodeEncodeError there would end the mission, so those characters become '?'.
+    """
+    stream = sys.stdout if file is None else file
+    try:
+        print(text, end=end, file=stream, flush=True)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        safe = (text + end).encode(encoding, errors="replace").decode(encoding)
+        print(safe, end="", file=stream, flush=True)
+
 
 class CommanderBackend(Protocol):
     """Mission backend accepting user/event messages and streaming records."""
@@ -183,13 +212,7 @@ class ClaudeCodeSession:
             self._cleanup_temp_dir()
             self._temp_dir = tempfile.TemporaryDirectory(prefix="horus-claude-mcp-")
             self._config_path = Path(self._temp_dir.name) / "mcp.json"
-            servers: dict[str, Any] = {
-                "horus": {
-                    "type": "http",
-                    "url": self.server_url,
-                    "headers": {"Authorization": f"Bearer {self.bearer_token}"},
-                }
-            }
+            servers: dict[str, Any] = {"horus": _drone_board_server(self.server_url, self.bearer_token)}
             if self.crew is not None:
                 servers["crew"] = self.crew.mcp_config()
             self._config_path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
@@ -352,7 +375,7 @@ class ClaudeCodeSession:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
                     self._record({"kind": "unparsed_output", "text": raw[:500]})
-                    print(f"[claude] {raw}", flush=True)
+                    _echo(f"[claude] {raw}")
                     continue
                 if not isinstance(event, Mapping):
                     continue
@@ -576,13 +599,7 @@ class OmpSession:
             project = root / ".omp"
             project.mkdir()
             mcp_path = project / "mcp.json"
-            servers: dict[str, Any] = {
-                "horus": {
-                    "type": "http",
-                    "url": self.server_url,
-                    "headers": {"Authorization": f"Bearer {self.bearer_token}"},
-                }
-            }
+            servers: dict[str, Any] = {"horus": _drone_board_server(self.server_url, self.bearer_token)}
             if self.crew is not None:
                 servers["crew"] = self.crew.mcp_config()
             mcp_path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
@@ -884,7 +901,7 @@ class OmpSession:
                     event = json.loads(raw)
                 except json.JSONDecodeError:
                     self._record({"kind": "unparsed_output", "text": raw[:500]})
-                    print(f"[omp] {raw}", flush=True)
+                    _echo(f"[omp] {raw}")
                     continue
                 if not isinstance(event, Mapping):
                     continue
@@ -1759,21 +1776,20 @@ def _claude_stream_records(event: Any) -> list[dict[str, Any]]:
 def _print_stream_record(record: Mapping[str, Any], *, label: str = "claude") -> None:
     kind = record.get("kind")
     if kind == "assistant_delta":
-        print(str(record.get("text", "")), end="", flush=True)
+        _echo(str(record.get("text", "")), end="")
     elif kind == "assistant_text":
-        print(str(record.get("text", "")), end="", flush=True)
+        _echo(str(record.get("text", "")), end="")
     elif kind == "thinking":
-        print(f"\n[{label} thinking] {record.get('text', '')}", flush=True)
+        _echo(f"\n[{label} thinking] {record.get('text', '')}")
     elif kind == "tool_use":
-        print(
+        _echo(
             f"\n[{label} tool] {record.get('tool', '')} "
-            f"{json.dumps(record.get('args', {}), ensure_ascii=False, separators=(',', ':'))}",
-            flush=True,
+            f"{json.dumps(record.get('args', {}), ensure_ascii=False, separators=(',', ':'))}"
         )
     elif kind == "tool_result":
-        print(f"\n[{label} result] {record.get('summary', '')}", flush=True)
+        _echo(f"\n[{label} result] {record.get('summary', '')}")
     elif kind == "final_result":
-        print(f"\n[{label} final] {record.get('text', '')}", flush=True)
+        _echo(f"\n[{label} final] {record.get('text', '')}")
 
 
 def _summarize_tool_result(content: Any) -> str:
@@ -1826,7 +1842,7 @@ async def _forward_stderr(stream: Any, secrets: Sequence[str], *, label: str = "
         for secret in secrets:
             text = text.replace(secret, "[REDACTED]")
         if text:
-            print(f"[{label}] {text}", file=sys.stderr, flush=True)
+            _echo(f"[{label}] {text}", file=sys.stderr)
 
 
 def _tool_images(result: Any) -> list[tuple[str, str]]:

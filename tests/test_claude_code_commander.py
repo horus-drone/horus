@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import sys
 from pathlib import Path
@@ -114,11 +115,37 @@ def test_persistent_session_maps_queued_operator_messages_to_results(tmp_path, m
             "horus": {
                 "type": "http",
                 "url": "http://127.0.0.1:8000/mcp",
-                "headers": {"Authorization": "Bearer secret-token"},
+                # X-Horus-Client marks the AI pilot's own calls as internal: without it the Drone
+                # board takes them for an external MCP agent and the AI pilot pauses itself.
+                "headers": {
+                    "Authorization": "Bearer secret-token",
+                    "X-Horus-Client": "horus-commander",
+                },
             }
         }
     }
     assert [record["kind"] for record in records].count("final_result") == 2
+
+
+def test_streamed_text_the_console_cannot_encode_does_not_fail_the_turn(tmp_path, monkeypatch):
+    # Windows consoles and pipes default to cp1252, which has no arrow: echoing the model's
+    # text must not raise and end the mission with a task error.
+    executable, _, _, _ = _fake_claude(tmp_path, monkeypatch)
+    console = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    monkeypatch.setattr(sys, "stdout", console)
+    settings = CommanderSettings(claude_command=str(executable), timeout_s=5.0)
+    backend = ClaudeCodeSession("http://127.0.0.1:8000/mcp", "secret-token", settings, "prompt")
+
+    async def scenario():
+        record_task = asyncio.create_task(_records(backend))
+        answer = await backend.send("[operator] open Settings → Flight Control Engine")
+        await backend.close()
+        await record_task
+        return answer
+
+    assert asyncio.run(scenario()) == "Handled: [operator] open Settings → Flight Control Engine"
+    console.flush()
+    assert "Settings ? Flight Control Engine" in console.buffer.getvalue().decode("cp1252")
 
 
 def test_persistent_session_restarts_after_process_crash(tmp_path, monkeypatch):
