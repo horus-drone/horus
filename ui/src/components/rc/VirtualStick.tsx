@@ -108,7 +108,7 @@ export function VirtualStick({
       onLostPointerCapture={onEnd}
       style={{ touchAction: "none" }}
       className={clsx(
-        "relative aspect-square w-[min(38vw,160px)] select-none rounded-full border border-border-strong bg-surface shadow-[inset_0_1px_3px_rgb(0_0_0/0.14)] lg:w-[140px]",
+        "relative aspect-square w-[min(38vw,160px)] select-none rounded-full border border-border-strong bg-surface shadow-stick-well lg:w-[140px]",
         disabled ? "opacity-50" : "cursor-grab active:cursor-grabbing",
       )}
     >
@@ -120,7 +120,7 @@ export function VirtualStick({
       <span className={clsx(rim, "left-1.5 top-1/2 -translate-y-1/2")}>{axisLabels.left}</span>
       <span className={clsx(rim, "right-1.5 top-1/2 -translate-y-1/2")}>{axisLabels.right}</span>
       <div
-        className="pointer-events-none absolute h-[36%] w-[36%] -translate-x-1/2 -translate-y-1/2 rounded-full border border-border-strong bg-raised shadow-[0_2px_4px_rgb(0_0_0/0.2)]"
+        className="pointer-events-none absolute h-[36%] w-[36%] -translate-x-1/2 -translate-y-1/2 rounded-full border border-border-strong bg-raised shadow-stick-knob"
         style={{
           left: `${50 + kx * TRAVEL * 100}%`,
           top: `${50 - ky * TRAVEL * 100}%`,

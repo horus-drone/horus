@@ -69,7 +69,7 @@ export function GrounderSection({ token, grounderCap, onSaved }: Props) {
         </StatusBadge>
       }
     >
-      <div className="flex flex-col gap-4 rounded-lg border border-border bg-surface p-5">
+      <div className="flex flex-col gap-4 rounded-card border border-border bg-surface p-5">
         {grounderCap && <CapabilityRequirements cap={grounderCap} mode="inline" alwaysExpandWhenIncomplete={false} />}
 
         <div className="grid gap-4 sm:grid-cols-2">
@@ -89,7 +89,7 @@ export function GrounderSection({ token, grounderCap, onSaved }: Props) {
           </Field>
         </div>
 
-        <details className="rounded-md border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
+        <details className="rounded-control border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
           <summary className="cursor-pointer select-none font-medium text-primary">
             How to choose &amp; set up Grounder backends
           </summary>

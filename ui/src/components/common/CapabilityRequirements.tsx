@@ -39,7 +39,7 @@ function CheckRow({ check, compact }: { check: CapabilityCheck; compact: boolean
                     .then(() => toast.info("Command copied", cmdMatch[1]))
                     .catch(() => {});
                 }}
-                className="inline-flex items-center gap-1 rounded-xs border border-border bg-raised px-1.5 py-0.5 font-mono text-[11px] text-secondary hover:bg-hover hover:text-primary cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-mark border border-border bg-raised px-1.5 py-0.5 font-mono text-[11px] text-secondary hover:bg-hover hover:text-primary cursor-pointer"
               >
                 <Copy size={11} /> {cmdMatch[1]}
               </button>

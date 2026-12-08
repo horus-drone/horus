@@ -81,7 +81,7 @@ export function SceneCard({
   const visual = SCENE_VARIANT[scene.name] ?? "procedural";
 
   return (
-    <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+    <article className="group flex flex-col overflow-hidden rounded-panel border border-border bg-surface">
       <SceneVisual variant={visual} />
 
       <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">

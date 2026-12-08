@@ -254,7 +254,7 @@ export function RcController({
   const disabledSticks = !running;
 
   return (
-    <div className="flex flex-col gap-3 rounded-lg border border-border bg-canvas p-3.5">
+    <div className="flex flex-col gap-3 rounded-card border border-border bg-canvas p-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="primary" disabled={!running} onClick={() => latest.current.onTakeOff()}>
@@ -269,7 +269,7 @@ export function RcController({
             </Button>
           )}
         </div>
-        <div role="radiogroup" aria-label="Speed" className="flex overflow-hidden rounded-md border border-border">
+        <div role="radiogroup" aria-label="Speed" className="flex overflow-hidden rounded-control border border-border">
           {SPEED_OPTIONS.map((o) => (
             <button
               key={o.value}
@@ -278,7 +278,7 @@ export function RcController({
               aria-checked={speed === o.value}
               onClick={() => setSpeed(o.value)}
               className={clsx(
-                "h-8 px-2.5 text-[12.5px] font-medium transition-colors",
+                "h-8 px-2.5 text-[12.5px] font-medium transition-colors focus-visible:outline-none focus-visible:shadow-focus-inset",
                 speed === o.value ? "bg-accent text-on-accent" : "bg-raised text-secondary hover:bg-hover",
               )}
             >

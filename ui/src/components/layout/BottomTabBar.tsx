@@ -127,7 +127,7 @@ export function BottomTabBar({
       <BottomSheet open={moreOpen} onClose={() => setMoreOpen(false)} title="More">
         <div className="space-y-3">
           {onOpenSettings && (
-            <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+            <ul className="divide-y divide-border overflow-hidden rounded-panel border border-border bg-surface">
               <li>
                 <button
                   type="button"
@@ -186,7 +186,7 @@ export function BottomTabBar({
             </ul>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-panel border border-border bg-surface px-4 py-3">
             <div className="min-w-0 flex-1">
               <StatusDot status={statusDotKind} label={targetLabel} />
             </div>

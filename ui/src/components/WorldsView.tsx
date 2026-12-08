@@ -123,7 +123,7 @@ export function WorldsView({
         description="Connect HORUS to a Gazebo Harmonic Docker world or a GTA V city instance. Click Launch to start locally, or Attach Existing to connect to one already running (e.g. on Koko)."
       >
         <div className="grid gap-4 sm:grid-cols-2">
-          <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+          <article className="group flex flex-col overflow-hidden rounded-panel border border-border bg-surface">
             <SceneVisual variant="gazebo" />
             <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
               <div className="flex flex-col gap-3">
@@ -216,7 +216,7 @@ export function WorldsView({
             </div>
           </article>
 
-          <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+          <article className="group flex flex-col overflow-hidden rounded-panel border border-border bg-surface">
             <SceneVisual variant="gta" />
             <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
               <div className="flex flex-col gap-3">
@@ -281,7 +281,7 @@ export function WorldsView({
           {realCap && <CapabilityRequirements cap={realCap} mode="inline" />}
 
           <div className="grid gap-4 sm:grid-cols-2">
-            <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+            <article className="group flex flex-col overflow-hidden rounded-panel border border-border bg-surface">
               <SceneVisual variant="direct_usb" />
               <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
                 <div className="flex flex-col gap-3">
@@ -334,7 +334,7 @@ export function WorldsView({
               </div>
             </article>
 
-            <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+            <article className="group flex flex-col overflow-hidden rounded-panel border border-border bg-surface">
               <SceneVisual variant="companion_board" />
               <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
                 <div className="flex flex-col gap-3">

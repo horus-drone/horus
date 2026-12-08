@@ -1161,7 +1161,7 @@ export function MediaLightbox({
                       loading="eager"
                       referrerPolicy="no-referrer"
                       draggable={false}
-                      className="max-h-full max-w-full rounded-sm object-contain will-change-transform touch-none select-none drop-shadow-2xl"
+                      className="max-h-full max-w-full rounded-chip object-contain will-change-transform touch-none select-none drop-shadow-2xl"
                     />
                   </div>
                 )}
@@ -1183,7 +1183,7 @@ export function MediaLightbox({
                         loading={Math.abs(idx - safeIndex) <= 1 ? 'eager' : 'lazy'}
                         referrerPolicy="no-referrer"
                         draggable={false}
-                        className="max-h-full max-w-full rounded-sm object-contain will-change-transform touch-none select-none drop-shadow-2xl"
+                        className="max-h-full max-w-full rounded-chip object-contain will-change-transform touch-none select-none drop-shadow-2xl"
                       />
                     </div>
                   );
@@ -1200,7 +1200,7 @@ export function MediaLightbox({
                       loading="eager"
                       referrerPolicy="no-referrer"
                       draggable={false}
-                      className="max-h-full max-w-full rounded-sm object-contain will-change-transform touch-none select-none drop-shadow-2xl"
+                      className="max-h-full max-w-full rounded-chip object-contain will-change-transform touch-none select-none drop-shadow-2xl"
                     />
                   </div>
                 )}
@@ -1236,7 +1236,7 @@ export function MediaLightbox({
               ref={chromeBottomRef}
               className="pointer-events-none absolute inset-x-0 bottom-0 z-20 flex justify-center px-3 pb-[max(0.75rem,env(safe-area-inset-bottom,0px))] sm:px-6 sm:pb-4"
             >
-              <div className="pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto rounded-lg bg-black/55 p-1.5 backdrop-blur-md touch-manipulation">
+              <div className="pointer-events-auto flex max-w-full items-center gap-1.5 overflow-x-auto horus-strip bg-black/55 p-1.5 backdrop-blur-md touch-manipulation">
                 {items.map((thumb, idx) => (
                   <button
                     key={`${thumb.url}-thumb-${idx}`}
@@ -1248,7 +1248,7 @@ export function MediaLightbox({
                     aria-label={thumb.label ?? `Select image ${idx + 1}`}
                     aria-current={idx === safeIndex ? 'true' : undefined}
                     className={clsx(
-                      'relative h-10 w-14 shrink-0 overflow-hidden rounded-sm border transition-all cursor-pointer touch-manipulation sm:h-11 sm:w-16',
+                      'relative h-10 w-14 shrink-0 overflow-hidden border transition-all cursor-pointer touch-manipulation sm:h-11 sm:w-16',
                       idx === safeIndex
                         ? 'border-white opacity-100 ring-1 ring-white/80'
                         : 'border-transparent opacity-50 hover:opacity-85',

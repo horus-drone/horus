@@ -24,8 +24,8 @@ function PointMarker({ point }: { point: NormPoint }) {
       style={{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }}
     >
       <span className="relative block h-6 w-6">
-        <span className="absolute inset-0 rounded-full border-2 border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.6)]" />
-        <span className="absolute left-1/2 top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-[0_0_0_1px_rgba(0,0,0,0.6)]" />
+        <span className="absolute inset-0 rounded-full border-2 border-white shadow-halo" />
+        <span className="absolute left-1/2 top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white shadow-halo-sm" />
       </span>
     </div>
   );
@@ -39,7 +39,7 @@ function MeasureEndpoint({ point }: { point: NormPoint }) {
       style={{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }}
     >
       <span className="relative block h-4 w-4">
-        <span className="absolute inset-0 rounded-full border-2 border-white bg-black/25 shadow-[0_0_0_1px_rgba(0,0,0,0.55),0_1px_4px_rgba(0,0,0,0.45)]" />
+        <span className="absolute inset-0 rounded-full border-2 border-white bg-black/25 shadow-halo-measure" />
         <span className="absolute left-1/2 top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white" />
       </span>
     </div>
@@ -50,10 +50,10 @@ function CornerBrackets({ inset = "8%" }: { inset?: string }) {
   const corner = "absolute h-[22%] w-[22%] max-h-14 max-w-14 border-white";
   return (
     <div className="horus-bracket-in pointer-events-none absolute" style={{ inset }}>
-      <span className={`${corner} left-0 top-0 border-l-[3px] border-t-[3px] rounded-tl-xs`} />
-      <span className={`${corner} right-0 top-0 border-r-[3px] border-t-[3px] rounded-tr-xs`} />
-      <span className={`${corner} bottom-0 left-0 border-b-[3px] border-l-[3px] rounded-bl-xs`} />
-      <span className={`${corner} bottom-0 right-0 border-b-[3px] border-r-[3px] rounded-br-xs`} />
+      <span className={`${corner} left-0 top-0 border-l-3 border-t-3 rounded-tl-mark`} />
+      <span className={`${corner} right-0 top-0 border-r-3 border-t-3 rounded-tr-mark`} />
+      <span className={`${corner} bottom-0 left-0 border-b-3 border-l-3 rounded-bl-mark`} />
+      <span className={`${corner} bottom-0 right-0 border-b-3 border-r-3 rounded-br-mark`} />
     </div>
   );
 }
@@ -195,7 +195,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
           <>
             {box ? (
               <div
-                className="horus-zoom-box absolute rounded-xs border-2 border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.6)]"
+                className="horus-zoom-box absolute rounded-mark border-2 border-white shadow-halo"
                 style={{
                   left: `${box[0] * 100}%`,
                   top: `${box[1] * 100}%`,
@@ -205,7 +205,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
               />
             ) : firstPoint ? (
               <div
-                className="horus-zoom-ring absolute z-10 rounded-full border-[3px] border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.6)]"
+                className="horus-zoom-ring absolute z-10 rounded-full border-3 border-white shadow-halo"
                 style={{
                   left: `${firstPoint.x * 100}%`,
                   top: `${firstPoint.y * 100}%`,
@@ -232,7 +232,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
                 }}
               >
                 <div
-                  className="horus-loupe-in overflow-hidden rounded-lg border-2 border-white/90 bg-black shadow-2xl"
+                  className="horus-loupe-in overflow-hidden rounded-card border-2 border-white/90 bg-black shadow-overlay-lg"
                   style={{ transformOrigin: zoomAbove ? "50% 100%" : "50% 0%" }}
                 >
                   <div className="flex items-center gap-1.5 bg-black/85 px-2 py-1 text-white">
@@ -248,7 +248,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
                 </div>
                 <div
                   aria-hidden="true"
-                  className={`absolute left-1/2 h-3 w-0.5 -translate-x-1/2 bg-white/85 shadow-[0_0_4px_rgba(0,0,0,0.6)] ${
+                  className={`absolute left-1/2 h-3 w-0.5 -translate-x-1/2 bg-white/85 shadow-halo-glow ${
                     zoomAbove ? "top-full" : "bottom-full"
                   }`}
                 />
@@ -309,7 +309,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
                     transform: below ? "translate(-50%, 14px)" : "translate(-50%, calc(-100% - 14px))",
                   }}
                 >
-                  <div className="horus-effect-chip rounded-full border border-white/25 bg-black/85 px-2 py-0.5 shadow-[0_2px_10px_rgba(0,0,0,0.5)] backdrop-blur-[2px]">
+                  <div className="horus-effect-chip rounded-full border border-white/25 bg-black/85 px-2 py-0.5 shadow-chip-dark backdrop-blur-[2px]">
                     <span className="whitespace-nowrap font-mono text-[11px] font-semibold leading-none text-white">
                       {label.text}
                     </span>
@@ -330,7 +330,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
                       : "translate(-50%, calc(-100% - 14px))",
                 }}
               >
-                <div className="horus-effect-chip flex items-center gap-1.5 rounded-full border border-white/25 bg-black/85 px-2.5 py-1 shadow-[0_2px_10px_rgba(0,0,0,0.5)] backdrop-blur-[2px]">
+                <div className="horus-effect-chip flex items-center gap-1.5 rounded-full border border-white/25 bg-black/85 px-2.5 py-1 shadow-chip-dark backdrop-blur-[2px]">
                   <Ruler size={12} className="shrink-0 text-white/80" />
                   <span className="whitespace-nowrap font-mono text-[12px] font-semibold leading-none text-white">
                     {shown.badge}
@@ -347,7 +347,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
                   transform: box[1] < 0.12 ? "translate(-50%, 8px)" : "translate(-50%, calc(-100% - 8px))",
                 }}
               >
-                <div className="horus-effect-chip rounded-full border border-white/25 bg-black/85 px-2 py-0.5 shadow-[0_2px_10px_rgba(0,0,0,0.5)] backdrop-blur-[2px]">
+                <div className="horus-effect-chip rounded-full border border-white/25 bg-black/85 px-2 py-0.5 shadow-chip-dark backdrop-blur-[2px]">
                   <span className="whitespace-nowrap font-mono text-[11px] font-semibold leading-none text-white">
                     {shown.boxLabel}
                   </span>
@@ -356,7 +356,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
             )}
             {box && (
               <div
-                className="absolute rounded-xs border-2 border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.6)]"
+                className="absolute rounded-mark border-2 border-white shadow-halo"
                 style={{
                   left: `${box[0] * 100}%`,
                   top: `${box[1] * 100}%`,
@@ -371,7 +371,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
         {shown.kind === "scan" && (
           <div className="horus-scan-sweep absolute left-[3%] right-[3%] z-10">
             <div className="h-10 bg-gradient-to-t from-white/30 to-transparent" />
-            <div className="h-[3px] rounded-full bg-white shadow-[0_0_12px_rgba(255,255,255,0.95)]" />
+            <div className="h-[3px] rounded-full bg-white shadow-scanline" />
             <div className="h-10 bg-gradient-to-b from-white/30 to-transparent" />
           </div>
         )}
@@ -380,7 +380,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
 
         {shown.kind !== "zoom" && (
         <div className="absolute bottom-3 left-1/2 z-30 max-w-[92%] -translate-x-1/2">
-          <div className="horus-effect-chip flex items-center gap-1.5 rounded-full bg-black/75 py-1 pl-2 pr-2.5 text-white shadow-lg backdrop-blur-[2px]">
+          <div className="horus-effect-chip flex items-center gap-1.5 rounded-full bg-black/75 py-1 pl-2 pr-2.5 text-white shadow-chip-dark backdrop-blur-[2px]">
             <Icon size={13} className="shrink-0" />
             <span className="whitespace-nowrap text-[11.5px] font-semibold leading-none">{shown.label}</span>
             {shown.kind === "flight" && <MoveRight size={13} className="horus-nudge shrink-0" />}

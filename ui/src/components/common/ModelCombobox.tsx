@@ -121,7 +121,7 @@ export function ModelCombobox({
             setOpen((v) => !v);
           }}
           aria-expanded={open}
-          className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-md border border-border bg-canvas px-3 text-left text-[13.5px] text-primary transition-colors hover:border-border-strong focus:border-accent focus:outline-none cursor-pointer"
+          className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-control border border-border bg-canvas px-3 text-left text-[13.5px] text-primary transition-colors hover:border-border-strong focus:border-accent focus:outline-none cursor-pointer"
         >
           <span className="truncate font-mono text-[13px]">{triggerTitle}</span>
           <ChevronDown
@@ -146,7 +146,7 @@ export function ModelCombobox({
 
       {open && (
         <div
-          className="z-50 overflow-hidden rounded-lg border border-border bg-surface shadow-xl"
+          className="z-50 overflow-hidden rounded-card border border-border bg-surface shadow-overlay"
           style={
             panelPos
               ? { position: "fixed", top: panelPos.top, left: panelPos.left, width: panelPos.width }

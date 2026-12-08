@@ -454,7 +454,7 @@ export function MissionChatPanel({
                   type="button"
                   disabled={!running || sendingMission}
                   onClick={() => void onSendMission(prompt)}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-border bg-canvas px-3.5 py-2.5 text-left text-[13px] text-secondary transition-colors hover:border-border-strong hover:text-primary active:bg-hover disabled:opacity-50 cursor-pointer"
+                  className="flex items-center justify-between gap-2 rounded-control border border-border bg-canvas px-3.5 py-2.5 text-left text-[13px] text-secondary transition-colors hover:border-border-strong hover:text-primary active:bg-hover disabled:opacity-50 cursor-pointer"
                 >
                   <span>{prompt}</span>
                   <ArrowUp size={13} className="shrink-0 rotate-45 text-muted" />
@@ -467,7 +467,7 @@ export function MissionChatPanel({
             if (item.kind === "user") {
               return (
                 <div key={item.id} className="flex justify-end pl-10">
-                  <div className="max-w-[85%] rounded-xl rounded-br-xs bg-accent px-3.5 py-2.5 text-[13.5px] leading-relaxed text-on-accent whitespace-pre-wrap shadow-xs">
+                  <div className="max-w-[85%] rounded-panel rounded-br-mark bg-accent px-3.5 py-2.5 text-[13.5px] leading-relaxed text-on-accent whitespace-pre-wrap shadow-xs">
                     {item.text}
                   </div>
                 </div>
@@ -486,10 +486,10 @@ export function MissionChatPanel({
                         {item.member}
                       </div>
                     )}
-                    <div className="rounded-xl rounded-tl-xs border border-border bg-canvas px-3.5 py-2.5 text-[13.5px] leading-relaxed text-primary whitespace-pre-wrap">
+                    <div className="rounded-panel rounded-tl-mark border border-border bg-canvas px-3.5 py-2.5 text-[13.5px] leading-relaxed text-primary whitespace-pre-wrap">
                       {item.text}
                       {item.streaming && (
-                        <span className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-xs bg-secondary align-middle" />
+                        <span className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-mark bg-secondary align-middle" />
                       )}
                     </div>
                   </div>
@@ -500,7 +500,7 @@ export function MissionChatPanel({
             if (item.kind === "thinking") {
               return (
                 <div key={item.id} className="pl-8.5 pr-6">
-                  <details className="horus-accordion rounded-lg border border-border/80 bg-canvas/60 text-[12.5px] text-secondary">
+                  <details className="horus-accordion rounded-card border border-border/80 bg-canvas/60 text-[12.5px] text-secondary">
                     <summary className="px-3 py-1.5 font-medium text-muted">
                       {item.member ? `${item.member} · Thought process` : "Thought process"}
                     </summary>
@@ -529,7 +529,7 @@ export function MissionChatPanel({
               return (
                 <div key={item.id} className="px-1">
                   <div
-                    className={`rounded-lg border px-3.5 py-2.5 text-[13px] leading-relaxed shadow-xs ${
+                    className={`rounded-card border px-3.5 py-2.5 text-[13px] leading-relaxed shadow-xs ${
                       isDanger
                         ? "border-red-500/40 bg-red-500/10 text-red-900 dark:border-red-400/35 dark:bg-red-500/15 dark:text-red-100"
                         : "border-amber-500/40 bg-amber-500/10 text-amber-950 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-100"
@@ -556,7 +556,7 @@ export function MissionChatPanel({
                             <summary className="cursor-pointer select-none text-[11.5px] font-medium opacity-80 hover:opacity-100">
                               Technical details
                             </summary>
-                            <pre className="mt-1.5 overflow-x-auto rounded-sm border border-border bg-canvas/80 p-2 font-mono text-[11px] whitespace-pre-wrap break-all text-primary">
+                            <pre className="mt-1.5 overflow-x-auto rounded-chip border border-border bg-canvas/80 p-2 font-mono text-[11px] whitespace-pre-wrap break-all text-primary">
                               {formatted.raw}
                             </pre>
                           </details>
@@ -570,7 +570,7 @@ export function MissionChatPanel({
 
             return (
               <div key={item.id} className="flex justify-center px-2">
-                <div className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-lg border border-border bg-canvas px-3 py-1.5 text-[12px] text-secondary">
+                <div className="inline-flex max-w-full flex-wrap items-center gap-1.5 rounded-card border border-border bg-canvas px-3 py-1.5 text-[12px] text-secondary">
                   <span className="font-medium capitalize">{item.label}</span>
                   {item.detail && (
                     <span className="whitespace-pre-wrap break-words opacity-85">{item.detail}</span>
@@ -620,7 +620,7 @@ export function MissionChatPanel({
                   setShowSuggestions(false);
                   void onSendMission(prompt);
                 }}
-                className="rounded-md border border-border bg-canvas px-2.5 py-1.5 text-left text-[12px] text-secondary transition-colors hover:border-border-strong hover:text-primary cursor-pointer"
+                className="rounded-control border border-border bg-canvas px-2.5 py-1.5 text-left text-[12px] text-secondary transition-colors hover:border-border-strong hover:text-primary cursor-pointer"
               >
                 {prompt}
               </button>
@@ -631,7 +631,7 @@ export function MissionChatPanel({
         <form
           ref={formRef}
           onSubmit={handleSubmit}
-          className="flex flex-col rounded-xl border border-border bg-canvas px-3 pt-2.5 pb-2 transition-[border-color,box-shadow] duration-150 focus-within:border-border-strong focus-within:shadow-[0_0_0_3px_rgb(var(--ch-accent)/0.1)]"
+          className="flex flex-col rounded-panel border border-border bg-canvas px-3 pt-2.5 pb-2 transition-[border-color,box-shadow] duration-150 focus-within:border-accent focus-within:shadow-focus-ring"
         >
           <label htmlFor={inputId} className="sr-only">
             Mission prompt
@@ -643,7 +643,7 @@ export function MissionChatPanel({
             onChange={(e) => onMissionTextChange(e.target.value)}
             onKeyDown={handleKeyDown}
             placeholder="Message HORUS AI pilot… (Enter to send, Shift+Enter for newline)"
-            className="max-h-36 w-full resize-none border-0 bg-transparent p-0 text-[13.5px] leading-relaxed text-primary placeholder:text-muted focus:outline-none focus-visible:!outline-none"
+            className="max-h-36 w-full resize-none border-0 bg-transparent p-0 text-[13.5px] leading-relaxed text-primary placeholder:text-muted focus:outline-none"
           />
           <div className="mt-2 flex items-center justify-between gap-2 pt-1">
             <div className="flex min-w-0 items-center gap-2">
@@ -661,7 +661,7 @@ export function MissionChatPanel({
                   type="button"
                   title="Quick mission prompts"
                   onClick={() => setShowSuggestions((v) => !v)}
-                  className={`inline-flex h-6 items-center gap-1 rounded-sm px-1.5 text-[11.5px] transition-colors cursor-pointer ${
+                  className={`inline-flex h-6 items-center gap-1 rounded-chip px-1.5 text-[11.5px] transition-colors cursor-pointer ${
                     showSuggestions ? "bg-hover text-primary" : "text-muted hover:bg-hover hover:text-primary"
                   }`}
                 >

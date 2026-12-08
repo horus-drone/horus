@@ -274,7 +274,7 @@ export function ManualFlightPanel({
       </div>
 
       {/* Tracked Labels / Direct Visual Spotter Tester (no AI Pilot call) */}
-      <div className="flex flex-col gap-3 rounded-lg border border-border bg-canvas p-3.5">
+      <div className="flex flex-col gap-3 rounded-card border border-border bg-canvas p-3.5">
         <div className="flex flex-col gap-1.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[12.5px] font-medium text-secondary">
@@ -326,7 +326,7 @@ export function ManualFlightPanel({
           </div>
           {spotNote && (
             <div
-              className={`rounded-sm border px-2.5 py-1.5 text-[12px] ${
+              className={`rounded-chip border px-2.5 py-1.5 text-[12px] ${
                 spotNote.ok
                   ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                   : "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300"

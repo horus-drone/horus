@@ -6,6 +6,9 @@
 @import "@fontsource/jetbrains-mono/latin-500.css";
 @import "tailwindcss";
 
+/* Tests mention legacy class names as strings; keep them out of the scan. */
+@source not "../../tests";
+
 /*
  * HORUS Studio theme, ported from the Abogen web UI design system
  * (frontend/src/styles/globals.css in the abogen project):
@@ -30,6 +33,21 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
+  /* Corner system base radii (circular intent, px). The semantic --radius-*
+   * tokens below derive from these, scaled for continuous corners. */
+  --horus-base-mark: 4px;
+  --horus-base-chip: 6px;
+  --horus-base-control: 8px;
+  --horus-base-card: 12px;
+  --horus-base-panel: 16px;
+  --horus-base-sheet: 24px;
+  --horus-corner-scale: 1;
+  --horus-gap-factor: 1;
+  --horus-gap-inset: 5px;
+  --horus-gap-strip: 6px;
+  --horus-border-width: 1px;
+  --horus-focus-width: 2px;
+  --horus-focus-offset: 2px;
   --ch-canvas: 245 245 243;
   --ch-sidebar: 255 255 255;
   --ch-surface: var(--ch-sidebar);
@@ -74,7 +92,7 @@
 }
 
 @theme inline {
-  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-sans: "Inter", system-ui, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --color-canvas: rgb(var(--ch-canvas));
   --color-sidebar: rgb(var(--ch-sidebar));
@@ -97,22 +115,143 @@
 }
 
 /*
- * Border radius and outline system (from Abogen's CORNER_RADIUS 6/8/12/16/20/24):
- * xs 4px micro chips/swatches, sm 6px small chips and segmented inners,
- * md 8px small buttons, lg 12px buttons/inputs/nav/small cards,
- * xl 16px cards/panels, 2xl 20px large cards/modals, 3xl 24px sheets.
- * Outlines: 1px --ch-border on containers, --ch-border-strong on interactive
- * hover, a 2px --ch-accent focus-visible outline, and an accent border on
- * input focus. Shadows are reserved for elevated cards and popovers.
+ * Corner, border and outline system (single source for HORUS Studio).
+ *
+ * Radius scale (circular intent; see continuous corners below):
+ *   mark    4px  optical marks, swatches, bracket tips, caret, bench tails
+ *   chip    6px  badges, small chips, icon buttons, small inset blocks
+ *   control 8px  buttons, inputs, selects, segmented tracks, toolbars
+ *   card    12px cards, list containers, panels, search field, toasts
+ *   panel   16px large cards, dialogs, chat bubbles, composer, sheets list
+ *   sheet   24px bottom sheets (top corners only)
+ *   full        circles and capsules (pill buttons, dots, toggles, progress)
+ * Assign a level by the component's size and role, never by copying a
+ * neighbour's value. Elements far from a rounded parent's corners (inset by
+ * more than the parent radius) use their own level.
+ *
+ * Concentric nesting: inner radius = max(outer radius - gap, minimum),
+ * where gap is the full distance between the two outer edges (border plus
+ * padding). The p-1 inset groups (border 1px + padding 4px, gap 5px) and
+ * the media thumbnail strip (padding 6px, gap 6px) use the shared
+ * .horus-toolbar / .horus-strip helpers below so the arithmetic lives here
+ * only. Flush children of overflow-hidden parents need no radius of their
+ * own: the parent clips them.
+ *
+ * Continuous corners: with `corner-shape: squircle` a corner of radius R
+ * cuts far less at its diagonal than a circle of radius R (superellipse(2)
+ * diagonal inset 0.225R against (sqrt(2)-1)R), so semantic radii are
+ * multiplied by --horus-corner-scale where supported and the diagonal
+ * inset (the visible amount of rounding) matches the circular fallback.
+ * Circles and capsules (.rounded-full) always stay round. The concentric
+ * gap is adjusted by --horus-gap-factor because superellipse offset bands
+ * run wider on the diagonal (factor sqrt(2)/2^(1/4) = 1.189; 0.914 splits
+ * the error between axis and diagonal). Borders, outlines, shadows and
+ * clipping follow the corner shape natively.
+ *
+ * Borders and focus: chrome borders are 1px (Tailwind `border`) in
+ * --ch-border, --ch-border-strong on interactive hover. Focus is one
+ * system: a --horus-focus-width accent outline at --horus-focus-offset
+ * (:focus-visible below), an accent border for text inputs, and the
+ * --shadow-focus-ring / --shadow-focus-inset tokens for contained and
+ * flush controls whose outline would be clipped. The browser grows a
+ * separately drawn ring's radius by its offset (outline) or spread
+ * (box-shadow ring). Elevation shadows are the --shadow-* tokens here;
+ * small controls keep Tailwind's shadow scale.
+ *
+ * Adding a component: use a scale level above for standalone surfaces, or
+ * .horus-toolbar / .horus-strip when it sits inset in a rounded parent.
+ * Never write a radius, ring or shadow value in a component.
  */
 @theme {
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
-  --radius-lg: 12px;
-  --radius-xl: 16px;
-  --radius-2xl: 20px;
-  --radius-3xl: 24px;
+  --radius-mark: calc(var(--horus-base-mark) * var(--horus-corner-scale));
+  --radius-chip: calc(var(--horus-base-chip) * var(--horus-corner-scale));
+  --radius-control: calc(var(--horus-base-control) * var(--horus-corner-scale));
+  --radius-card: calc(var(--horus-base-card) * var(--horus-corner-scale));
+  --radius-panel: calc(var(--horus-base-panel) * var(--horus-corner-scale));
+  --radius-sheet: calc(var(--horus-base-sheet) * var(--horus-corner-scale));
+  --radius-full: 9999px;
+
+  --shadow-control-primary: 0 1px 2px rgb(0 0 0 / 0.12);
+  --shadow-control-primary-active: inset 0 1px 2px rgb(0 0 0 / 0.22);
+  --shadow-control-secondary: 0 1px 2px rgb(0 0 0 / 0.06);
+  --shadow-control-secondary-active: inset 0 1px 2px rgb(0 0 0 / 0.14);
+  --shadow-control-danger: 0 1px 2px rgb(0 0 0 / 0.14);
+  --shadow-control-danger-active: inset 0 1px 2px rgb(0 0 0 / 0.24);
+  --shadow-toast: 0 10px 28px rgb(0 0 0 / 0.16);
+  --shadow-overlay: 0 20px 25px -5px rgb(0 0 0 / 0.1), 0 8px 10px -6px rgb(0 0 0 / 0.1);
+  --shadow-overlay-lg: 0 25px 50px -12px rgb(0 0 0 / 0.25);
+  --shadow-focus-ring: 0 0 0 3px rgb(var(--ch-accent) / 0.1);
+  --shadow-focus-inset: inset 0 0 0 2px rgb(var(--ch-accent));
+  --shadow-halo: 0 0 0 1.5px rgb(0 0 0 / 0.6);
+  --shadow-halo-sm: 0 0 0 1px rgb(0 0 0 / 0.6);
+  --shadow-halo-measure: 0 0 0 1px rgb(0 0 0 / 0.55), 0 1px 4px rgb(0 0 0 / 0.45);
+  --shadow-halo-glow: 0 0 4px rgb(0 0 0 / 0.6);
+  --shadow-scanline: 0 0 12px rgb(255 255 255 / 0.95);
+  --shadow-chip-dark: 0 2px 10px rgb(0 0 0 / 0.5);
+  --shadow-stick-well: inset 0 1px 3px rgb(0 0 0 / 0.14);
+  --shadow-stick-knob: 0 2px 4px rgb(0 0 0 / 0.2);
+
+  --drop-shadow-fps: 0 1px 2px rgb(0 0 0 / 0.9);
+}
+
+@supports (corner-shape: squircle) {
+  :root {
+    --horus-corner-scale: 1.84;
+    --horus-gap-factor: 0.914;
+  }
+
+  @layer base {
+    *,
+    *::before,
+    *::after {
+      corner-shape: squircle;
+    }
+  }
+}
+
+@layer utilities {
+  .rounded-full {
+    corner-shape: round;
+  }
+
+  /* Inset group: outer radius is the control level; direct controls get
+   * the concentric inner radius for the border + p-1 gap. */
+  .horus-toolbar {
+    --horus-outer: var(--horus-base-control);
+    --horus-gap: var(--horus-gap-inset);
+    border-radius: calc(var(--horus-outer) * var(--horus-corner-scale));
+  }
+
+  .horus-toolbar > :is(button, select, a, input, [role="button"]) {
+    border-radius: calc(
+      max(
+          calc(
+            var(--horus-outer) * var(--horus-corner-scale) -
+              var(--horus-gap) * var(--horus-gap-factor)
+          ),
+          calc(var(--horus-base-mark) * var(--horus-corner-scale))
+        )
+    );
+  }
+
+  /* Media thumbnail strip: card outer, padding-only gap. */
+  .horus-strip {
+    --horus-outer: var(--horus-base-card);
+    --horus-gap: var(--horus-gap-strip);
+    border-radius: calc(var(--horus-outer) * var(--horus-corner-scale));
+  }
+
+  .horus-strip > :is(button, select, a, input, [role="button"]) {
+    border-radius: calc(
+      max(
+          calc(
+            var(--horus-outer) * var(--horus-corner-scale) -
+              var(--horus-gap) * var(--horus-gap-factor)
+          ),
+          calc(var(--horus-base-mark) * var(--horus-corner-scale))
+        )
+    );
+  }
 }
 
 @layer base {
@@ -145,7 +284,8 @@
     background-color: rgb(var(--ch-border-strong));
     background-clip: padding-box;
     border: 3px solid transparent;
-    border-radius: 9999px;
+    border-radius: var(--radius-full);
+    corner-shape: round;
   }
 
   *::-webkit-scrollbar-thumb:hover {
@@ -179,8 +319,8 @@
   }
 
   :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
-    outline: 2px solid rgb(var(--ch-accent));
-    outline-offset: 2px;
+    outline: var(--horus-focus-width) solid rgb(var(--ch-accent));
+    outline-offset: var(--horus-focus-offset);
   }
 
   dialog.horus-sheet::backdrop {
@@ -214,8 +354,9 @@
     width: 36px;
     height: 20px;
     margin: 0;
-    border-radius: 9999px;
-    border: 1px solid rgb(var(--ch-border-strong));
+    border-radius: var(--radius-full);
+    corner-shape: round;
+    border: var(--horus-border-width) solid rgb(var(--ch-border-strong));
     background-color: rgb(var(--ch-hover));
     accent-color: rgb(var(--ch-accent));
     cursor: pointer;
@@ -228,7 +369,8 @@
     left: 2px;
     width: 14px;
     height: 14px;
-    border-radius: 9999px;
+    border-radius: var(--radius-full);
+    corner-shape: round;
     background-color: rgb(var(--ch-text-secondary));
     transition: transform 150ms ease, background-color 150ms ease;
   }
@@ -246,11 +388,6 @@
   input[type="checkbox"].horus-switch:checked::after {
     transform: translateX(16px);
     background-color: rgb(255 255 255);
-  }
-
-  input[type="checkbox"].horus-switch:focus-visible {
-    outline: 2px solid rgb(var(--ch-accent));
-    outline-offset: 3px;
   }
 
   input[type="checkbox"].horus-switch:disabled {

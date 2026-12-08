@@ -70,7 +70,7 @@ export function StatusBadge({
   return (
     <span
       className={clsx(
-        "inline-flex items-center gap-1.5 rounded-sm border border-border bg-raised px-2.5 py-1 text-[12.5px] font-medium text-secondary",
+        "inline-flex items-center gap-1.5 rounded-chip border border-border bg-raised px-2.5 py-1 text-[12.5px] font-medium text-secondary",
         className,
       )}
     >
@@ -122,7 +122,7 @@ export function SliderField({
   onChange: (next: number) => void;
 }) {
   return (
-    <div className="flex flex-col gap-2 rounded-md border border-border bg-surface p-3.5">
+    <div className="flex flex-col gap-2 rounded-control border border-border bg-surface p-3.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[13.5px] font-medium text-primary">{label}</span>
         <span className="font-mono text-[13.5px] font-semibold text-primary tabular-nums">{valueLabel}</span>
@@ -142,7 +142,7 @@ export function SliderField({
 }
 
 const CONTROL_BASE =
-  "w-full rounded-md border border-border px-3.5 py-2 text-[14px] text-primary placeholder:text-muted transition-colors hover:border-border-strong focus:border-accent focus:outline-none disabled:opacity-50";
+  "w-full rounded-control border border-border px-3.5 py-2 text-[14px] text-primary placeholder:text-muted transition-colors hover:border-border-strong focus:border-accent focus:outline-none disabled:opacity-50";
 
 export function Input({ className, ...props }: InputHTMLAttributes<HTMLInputElement>) {
   return <input className={clsx(CONTROL_BASE, "h-10 bg-canvas", className)} {...props} />;

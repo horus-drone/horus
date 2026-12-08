@@ -67,7 +67,7 @@ function SummaryTable({ title, groups }: { title: string; groups: Record<string,
   return (
     <div className="flex flex-col gap-2">
       <h3 className="text-[13.5px] font-semibold text-primary">{title}</h3>
-      <div className="overflow-x-auto rounded-lg border border-border bg-surface">
+      <div className="overflow-x-auto rounded-card border border-border bg-surface">
         <table className="w-full min-w-[760px] border-collapse text-left text-[12.5px]">
           <thead className="bg-raised text-muted">
             <tr>
@@ -108,7 +108,7 @@ function TrialTable({
 }) {
   if (!rows.length) return <p className="text-[13.5px] text-muted">No scored trials in this run.</p>;
   return (
-    <div className="overflow-x-auto rounded-lg border border-border bg-surface">
+    <div className="overflow-x-auto rounded-card border border-border bg-surface">
       <table className="w-full min-w-[1000px] border-collapse text-left text-[12.5px]">
         <thead className="bg-raised text-muted">
           <tr>
@@ -347,7 +347,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
                 href={overview.protocol_url}
                 target="_blank"
                 rel="noreferrer"
-                className="inline-flex h-9 items-center gap-1.5 rounded-md border border-border bg-raised px-3.5 text-[13.5px] font-medium text-secondary hover:border-border-strong hover:text-primary"
+                className="inline-flex h-9 items-center gap-1.5 rounded-control border border-border bg-raised px-3.5 text-[13.5px] font-medium text-secondary hover:border-border-strong hover:text-primary"
               >
                 <ExternalLink size={13} /> Protocol
               </a>
@@ -438,7 +438,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
             )}
 
             {job && (
-              <div className="mt-5 rounded-lg border border-border bg-surface p-4">
+              <div className="mt-5 rounded-card border border-border bg-surface p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <StatusBadge tone={jobTone(job)}>{job.status}</StatusBadge>
@@ -463,7 +463,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
                       <span>Live 3D world · {job.spectator.scene ?? "built-in scene"}</span>
                       {job.spectator.trial && <span className="font-mono">{job.spectator.trial}</span>}
                     </div>
-                    <div className="h-[300px] overflow-hidden rounded-lg border border-border bg-canvas">
+                    <div className="h-[300px] overflow-hidden rounded-card border border-border bg-canvas">
                       <VisualStage
                         key={`${job.spectator.trial ?? ""}:${job.spectator.url}`}
                         token={token}
@@ -481,7 +481,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
                   <p className="mt-3 text-[12.5px] text-warning">Spectator stream: {job.spectator_error}</p>
                 )}
                 {job.log_tail.length > 0 && (
-                  <pre className="mt-3 max-h-44 overflow-auto rounded-md border border-border bg-canvas p-3 font-mono text-[11.5px] leading-relaxed text-secondary">
+                  <pre className="mt-3 max-h-44 overflow-auto rounded-control border border-border bg-canvas p-3 font-mono text-[11.5px] leading-relaxed text-secondary">
                     {job.log_tail.join("\n")}
                   </pre>
                 )}
@@ -493,7 +493,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
             {runs.length === 0 ? (
               <p className="text-[13.5px] text-muted">No runs yet. Start a suite above, or copy a Koko run into the benchmark root.</p>
             ) : (
-              <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-surface">
+              <div className="divide-y divide-border overflow-hidden rounded-card border border-border bg-surface">
                 {runs.map((run) => (
                   <div key={run.id} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
                     <button
@@ -566,7 +566,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
                     return (
                       <label
                         key={run.id}
-                        className={`inline-flex max-w-full items-center gap-2 rounded-md border px-2.5 py-1.5 text-[12.5px] ${
+                        className={`inline-flex max-w-full items-center gap-2 rounded-control border px-2.5 py-1.5 text-[12.5px] ${
                           checked ? "border-accent bg-raised text-primary" : "border-border bg-surface text-secondary"
                         } ${disabled ? "opacity-50" : "cursor-pointer"}`}
                       >
@@ -652,7 +652,7 @@ export function BenchmarksView({ token, studioStatus, events }: Props) {
           )}
 
           {artifact && (
-            <div className="mt-6 rounded-lg border border-border bg-surface">
+            <div className="mt-6 overflow-hidden rounded-card border border-border bg-surface">
               <div className="flex items-center justify-between gap-3 border-b border-border px-4 py-2.5">
                 <span className="truncate font-mono text-[12.5px] text-primary">{artifact.title}</span>
                 <Button size="sm" variant="ghost" onClick={() => setArtifact(null)}>Close</Button>

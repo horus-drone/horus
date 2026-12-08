@@ -806,7 +806,7 @@ export function SettingsView({
       />
 
       {/* Instant settings search (Abogen pattern): results jump to their category. */}
-      <div className="flex h-11 items-center gap-2.5 rounded-lg border border-border bg-canvas px-3.5 transition-colors hover:border-border-strong focus-within:border-accent">
+      <div className="flex h-11 items-center gap-2.5 rounded-card border border-border bg-canvas px-3.5 transition-colors hover:border-border-strong focus-within:border-accent">
         <Search size={16} className="shrink-0 text-muted" />
         <input
           value={searchQuery}
@@ -820,7 +820,7 @@ export function SettingsView({
             type="button"
             onClick={() => setSearchQuery("")}
             aria-label="Clear settings search"
-            className="shrink-0 rounded-sm p-1 text-muted hover:text-primary cursor-pointer"
+            className="shrink-0 rounded-chip p-1 text-muted hover:text-primary cursor-pointer"
           >
             <X size={16} />
           </button>
@@ -843,7 +843,7 @@ export function SettingsView({
             </Button>
           </div>
 
-          <div className="rounded-lg border border-border bg-surface p-5">
+          <div className="rounded-card border border-border bg-surface p-5">
             {searchResults.length === 0 ? (
               <div className="py-10 text-center text-[13.5px] text-muted">
                 No settings matched {`"${searchQuery.trim()}"`}. Try fewer words, for example just
@@ -905,7 +905,7 @@ export function SettingsView({
                     onClick={() => selectCategory(category.id)}
                     title={category.description}
                     aria-current={active ? "true" : undefined}
-                    className={`flex shrink-0 items-center gap-2.5 rounded-lg px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors cursor-pointer md:w-full ${
+                    className={`flex shrink-0 items-center gap-2.5 rounded-card px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors cursor-pointer md:w-full ${
                       active
                         ? "bg-active text-primary"
                         : "text-secondary hover:bg-hover hover:text-primary"
@@ -963,7 +963,7 @@ export function SettingsView({
             </StatusBadge>
           }
         >
-          <div className="flex flex-col gap-5 rounded-lg border border-border bg-surface p-5">
+          <div className="flex flex-col gap-5 rounded-card border border-border bg-surface p-5">
             <div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[13.5px] font-medium text-primary">Providers</span>
@@ -1055,7 +1055,7 @@ export function SettingsView({
                   if (e.target === e.currentTarget) setProviderDialogOpen(false);
                 }}
                 aria-label={`Configure ${dialogProviderLabel}`}
-                className="horus-provider-dialog m-auto max-h-[88vh] w-[min(92vw,560px)] overflow-y-auto rounded-xl border border-border bg-surface p-0 text-primary shadow-xl"
+                className="horus-provider-dialog m-auto max-h-[88vh] w-[min(92vw,560px)] overflow-y-auto rounded-panel border border-border bg-surface p-0 text-primary shadow-overlay"
               >
                 <div className="flex items-start justify-between gap-3 px-5 pt-5">
                   <div>
@@ -1279,7 +1279,7 @@ export function SettingsView({
               </dialog>
             )}
 
-            <div className="rounded-md border border-border bg-canvas px-3.5 py-3 text-[13px] text-secondary">
+            <div className="rounded-control border border-border bg-canvas px-3.5 py-3 text-[13px] text-secondary">
               Prefer your own AI agent? Open{" "}
               <button
                 type="button"
@@ -1418,7 +1418,7 @@ export function SettingsView({
         >
           <div className="flex flex-col gap-4">
             {(mcpConfigs?.clients || []).map((c) => (
-              <div key={c.id} className="flex flex-col gap-3 rounded-lg border border-border bg-surface p-5">
+              <div key={c.id} className="flex flex-col gap-3 rounded-card border border-border bg-surface p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-[15px] font-semibold text-primary">{c.name}</h3>
@@ -1435,10 +1435,10 @@ export function SettingsView({
                     </Button>
                   </div>
                 </div>
-                <pre className="overflow-x-auto rounded-md border border-border bg-canvas p-3 font-mono text-[12px] leading-relaxed text-primary">
+                <pre className="overflow-x-auto rounded-control border border-border bg-canvas p-3 font-mono text-[12px] leading-relaxed text-primary">
                   {c.snippet}
                 </pre>
-                <pre className="overflow-x-auto rounded-md border border-border bg-canvas p-3 font-mono text-[12px] text-secondary">
+                <pre className="overflow-x-auto rounded-control border border-border bg-canvas p-3 font-mono text-[12px] text-secondary">
                   {c.cli}
                 </pre>
               </div>
@@ -1465,7 +1465,7 @@ export function SettingsView({
             ) : undefined
           }
         >
-          <div className="flex flex-col gap-5 rounded-lg border border-border bg-surface p-5">
+          <div className="flex flex-col gap-5 rounded-card border border-border bg-surface p-5">
             <div className="flex flex-col gap-2">
               <span className="text-[13.5px] font-medium text-primary">Theme</span>
               <div className="flex flex-wrap gap-2.5">
@@ -1547,10 +1547,10 @@ export function SettingsView({
           }
         >
           <div className="flex flex-col gap-5">
-            <div className="flex flex-col items-start gap-5 rounded-lg border border-border bg-surface p-5 sm:flex-row">
+            <div className="flex flex-col items-start gap-5 rounded-card border border-border bg-surface p-5 sm:flex-row">
               {qrRows.length > 0 ? (
                 <svg
-                  className="h-36 w-36 shrink-0 rounded-md border border-border bg-white p-2"
+                  className="h-36 w-36 shrink-0 rounded-control border border-border bg-white p-2"
                   viewBox={`0 0 ${qrRows.length + 4} ${qrRows.length + 4}`}
                   aria-label="Phone companion QR code"
                 >
@@ -1562,7 +1562,7 @@ export function SettingsView({
                   )}
                 </svg>
               ) : (
-                <div className="flex h-36 w-36 shrink-0 items-center justify-center rounded-md border border-border bg-raised text-muted">
+                <div className="flex h-36 w-36 shrink-0 items-center justify-center rounded-control border border-border bg-raised text-muted">
                   <QrCode size={28} />
                 </div>
               )}
@@ -1574,7 +1574,7 @@ export function SettingsView({
                       ? `Active link: Local LAN HTTPS (${phone.lan_ip || "0.0.0.0"}), no Tailscale required.`
                       : "Local loopback only right now. Choose Wi-Fi LAN mode or Tailscale below to open on your phone."}
                 </div>
-                <pre className="overflow-x-auto rounded-md border border-border bg-canvas p-3 font-mono text-[12.5px] text-primary">
+                <pre className="overflow-x-auto rounded-control border border-border bg-canvas p-3 font-mono text-[12.5px] text-primary">
                   {phoneUrl || "Start Studio with `horus studio --phone --lan` for a dedicated phone link."}
                 </pre>
                 <div className="flex flex-wrap gap-2">
@@ -1594,7 +1594,7 @@ export function SettingsView({
               </div>
             </div>
 
-            <div className="flex flex-col gap-4 rounded-lg border border-border bg-surface p-5">
+            <div className="flex flex-col gap-4 rounded-card border border-border bg-surface p-5">
               <div className="flex flex-wrap gap-2" role="tablist" aria-label="Phone connection mode">
                 <Button
                   size="sm"

@@ -377,7 +377,7 @@ export function App() {
   if (!token || sseState === "unauthorized") {
     return (
       <div className="flex min-h-screen items-center justify-center bg-canvas p-6 text-primary">
-        <div className="w-full max-w-md rounded-lg border border-border bg-surface p-7">
+        <div className="w-full max-w-md rounded-card border border-border bg-surface p-7">
           <h1 className="text-[20px] font-semibold tracking-tight text-primary">HORUS Studio</h1>
           <p className="mt-1.5 text-[14px] text-secondary">Enter the bearer token printed by `horus` in your terminal.</p>
           <div className="mt-5 flex gap-2.5">
@@ -672,7 +672,7 @@ export function App() {
               onClick={() => setNav("flight")}
               className="flex items-center gap-2.5 text-left cursor-pointer"
             >
-              <img src="/icon.svg" alt="" className="h-7 w-7 shrink-0 rounded-sm" />
+              <img src="/icon.svg" alt="" className="h-7 w-7 shrink-0 rounded-chip" />
               <span className="flex items-baseline gap-1.5">
                 <span className="text-[15.5px] font-semibold tracking-tight text-primary">HORUS</span>
                 <span className="text-[12.5px] text-muted">Studio</span>
@@ -683,7 +683,7 @@ export function App() {
             type="button"
             onClick={() => setSidebarCollapsed((c) => !c)}
             aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-sm text-secondary hover:bg-hover hover:text-primary cursor-pointer"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-chip text-secondary hover:bg-hover hover:text-primary cursor-pointer"
           >
             <PanelLeft size={16} strokeWidth={1.7} />
           </button>
@@ -717,7 +717,7 @@ export function App() {
                     type="button"
                     onClick={() => setNav(item.id)}
                     title={sidebarCollapsed ? item.label : undefined}
-                    className={`flex items-center justify-between gap-2.5 rounded-md px-3 py-2 text-[14px] font-medium transition-colors cursor-pointer ${
+                    className={`flex items-center justify-between gap-2.5 rounded-control px-3 py-2 text-[14px] font-medium transition-colors cursor-pointer ${
                       sidebarCollapsed ? "justify-center px-0" : ""
                     } ${active ? "bg-active text-primary" : "text-secondary hover:bg-hover hover:text-primary"}`}
                   >
@@ -756,7 +756,7 @@ export function App() {
                   title="Stop active session"
                   aria-label="Stop active session"
                   onClick={() => void handleStopSession()}
-                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-secondary hover:bg-hover hover:text-danger cursor-pointer"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-chip text-secondary hover:bg-hover hover:text-danger cursor-pointer"
                 >
                   <Square size={12} />
                 </button>
@@ -778,7 +778,7 @@ export function App() {
               onClick={cycleTheme}
               title={`Theme: ${theme}`}
               aria-label={`Switch theme (current: ${theme})`}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-sm text-secondary hover:bg-hover hover:text-primary cursor-pointer"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-chip text-secondary hover:bg-hover hover:text-primary cursor-pointer"
             >
               <ThemeIcon size={15} />
             </button>

@@ -544,7 +544,7 @@ export function FlightControlEngineSection({
           </StatusBadge>
         }
       >
-        <div className="flex flex-col gap-5 rounded-lg border border-border bg-surface p-5">
+        <div className="flex flex-col gap-5 rounded-card border border-border bg-surface p-5">
           <div>
             <h3 className="text-[14px] font-semibold text-primary">Flight mode</h3>
             <p className="mt-1 text-[12.5px] text-secondary">
@@ -557,7 +557,7 @@ export function FlightControlEngineSection({
               type="button"
               onClick={() => void handleSelectEngine("classic")}
               disabled={controlSystem === null || switchingMode !== null}
-              className={`flex flex-col items-start gap-2.5 rounded-lg border p-4 text-left transition-colors ${
+              className={`flex flex-col items-start gap-2.5 rounded-card border p-4 text-left transition-colors ${
                 controlSystem === null ? "cursor-wait opacity-80" : "cursor-pointer"
               } ${
                 controlSystem === "classic"
@@ -582,13 +582,13 @@ export function FlightControlEngineSection({
                 atomic moves (`take_off`, `goto`, `move`, `turn`, `look`), using optional YOLOv8n + OSNet.
               </p>
               <div className="flex flex-wrap gap-1.5 pt-1">
-                <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
+                <span className="rounded-mark bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
                   Step-by-Step Control
                 </span>
-                <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                <span className="rounded-mark bg-surface px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                   0 GB GPU VRAM
                 </span>
-                <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
+                <span className="rounded-mark bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
                   CPU Compatible
                 </span>
               </div>
@@ -602,7 +602,7 @@ export function FlightControlEngineSection({
               type="button"
               onClick={() => void handleSelectEngine("autonomy")}
               disabled={controlSystem === null || switchingMode !== null || !allPrereqsReady}
-              className={`flex flex-col items-start gap-2.5 rounded-lg border p-4 text-left transition-colors ${
+              className={`flex flex-col items-start gap-2.5 rounded-card border p-4 text-left transition-colors ${
                 controlSystem === null
                   ? "cursor-wait opacity-80"
                   : !allPrereqsReady
@@ -642,14 +642,14 @@ export function FlightControlEngineSection({
                 )}
               </p>
               <div className="flex flex-wrap gap-1.5 pt-1">
-                <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-accent">
+                <span className="rounded-mark bg-surface px-2 py-0.5 text-[11px] font-medium text-accent">
                   20 Hz Flight Loop
                 </span>
-                <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
+                <span className="rounded-mark bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
                   {usesGameTruth ? "Game truth (GTA)" : "SAM 2.1 + Depth V2"}
                 </span>
                 {!usesGameTruth && (
-                  <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                  <span className="rounded-mark bg-surface px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
                     &lt; 3 GB VRAM (GPU)
                   </span>
                 )}
@@ -661,7 +661,7 @@ export function FlightControlEngineSection({
           </div>
 
           {!allPrereqsReady && (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[12.5px] text-amber-800 dark:text-amber-300">
+            <div className="rounded-control border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[12.5px] text-amber-800 dark:text-amber-300">
               Autonomous Vision Mode prerequisites are incomplete. Check the readiness checklist below before enabling it.
             </div>
           )}
@@ -671,7 +671,7 @@ export function FlightControlEngineSection({
           {controlSystem === "autonomy" && (
             <div className="mt-4 flex flex-col gap-4">
               {/* Visual Spotter (own card) */}
-              <div className="flex flex-col gap-3 rounded-lg border border-border bg-surface p-5">
+              <div className="flex flex-col gap-3 rounded-card border border-border bg-surface p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <KeyRound size={15} className="text-secondary" />
@@ -756,7 +756,7 @@ export function FlightControlEngineSection({
                 )}
 
                 {spotter === "agent" ? (
-                  <div className="flex flex-col gap-2 rounded-md border border-border bg-canvas px-4 py-3 text-[12.5px] text-secondary">
+                  <div className="flex flex-col gap-2 rounded-control border border-border bg-canvas px-4 py-3 text-[12.5px] text-secondary">
                     <div className="font-medium text-primary">Direct Agent Coordinate Grounding Active</div>
                     <p>
                       Snapshots from <code className="font-mono text-primary">capture_snapshot</code>,{" "}
@@ -781,16 +781,16 @@ export function FlightControlEngineSection({
                     </p>
                   </div>
                 ) : spotter === "local" ? (
-                  <div className="flex flex-col gap-4 rounded-md border border-border bg-canvas p-4">
+                  <div className="flex flex-col gap-4 rounded-control border border-border bg-canvas p-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="inline-flex rounded-md border border-border bg-surface p-1">
+                      <div className="inline-flex horus-toolbar border border-border bg-surface p-1">
                         <button
                           type="button"
                           onClick={() => {
                             setLocalMode("managed");
                             void persistLocalSpotter({ mode: "managed" });
                           }}
-                          className={`rounded-sm px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                          className={`px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                             localMode === "managed"
                               ? "bg-accent text-on-accent shadow-xs"
                               : "text-secondary hover:text-primary"
@@ -804,7 +804,7 @@ export function FlightControlEngineSection({
                             setLocalMode("external");
                             void persistLocalSpotter({ mode: "external" });
                           }}
-                          className={`rounded-sm px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                          className={`px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                             localMode === "external"
                               ? "bg-accent text-on-accent shadow-xs"
                               : "text-secondary hover:text-primary"
@@ -864,7 +864,7 @@ export function FlightControlEngineSection({
                         </div>
 
                         {selectedDirInfo ? (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border bg-surface px-3 py-2 text-[12px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-chip border border-border bg-surface px-3 py-2 text-[12px]">
                             <span className="font-mono text-primary">
                               llama.cpp (managed :8081) | GGUF: {selectedDirInfo.model_file} | mmproj:{" "}
                               {selectedDirInfo.mmproj_file || "MISSING"}
@@ -876,7 +876,7 @@ export function FlightControlEngineSection({
                         ) : null}
 
                         {(!selectedDirInfo?.ready || !localInfo?.llama_server_ready) && (
-                          <div className="rounded-sm border border-border bg-surface px-3 py-2 text-[12px] text-secondary">
+                          <div className="rounded-chip border border-border bg-surface px-3 py-2 text-[12px] text-secondary">
                             Built-in mode uses <code className="font-mono text-primary">llama.cpp</code> (
                             <code className="font-mono text-primary">llama-server</code>) exclusively. Run:{" "}
                             <code className="font-mono text-primary">
@@ -896,7 +896,7 @@ export function FlightControlEngineSection({
                               setLocalBaseUrl(preset);
                               void persistLocalSpotter({ baseUrl: preset });
                             }}
-                            className="rounded border border-border bg-surface px-2.5 py-1 text-secondary hover:text-primary cursor-pointer"
+                            className="rounded-chip border border-border bg-surface px-2.5 py-1 text-secondary hover:text-primary cursor-pointer"
                           >
                             Ollama :11434
                           </button>
@@ -907,7 +907,7 @@ export function FlightControlEngineSection({
                               setLocalBaseUrl(preset);
                               void persistLocalSpotter({ baseUrl: preset });
                             }}
-                            className="rounded border border-border bg-surface px-2.5 py-1 text-secondary hover:text-primary cursor-pointer"
+                            className="rounded-chip border border-border bg-surface px-2.5 py-1 text-secondary hover:text-primary cursor-pointer"
                           >
                             llama-server :8080
                           </button>
@@ -1024,7 +1024,7 @@ export function FlightControlEngineSection({
                     )}
 
                     {activeKeyStatus?.configured && activeKeyStatus.masked_key && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-canvas px-3 py-2 text-[12.5px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-border bg-canvas px-3 py-2 text-[12.5px]">
                         <span className="font-mono text-primary">
                           Saved {spotter === "moondream" ? "Moondream" : "Gemini"} key: {activeKeyStatus.masked_key}
                         </span>
@@ -1089,7 +1089,7 @@ export function FlightControlEngineSection({
 
                 {testResult && (
                   <div
-                    className={`rounded-md border px-3.5 py-2.5 text-[12.5px] ${
+                    className={`rounded-control border px-3.5 py-2.5 text-[12.5px] ${
                       testResult.ok
                         ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                         : "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300"
@@ -1110,7 +1110,7 @@ export function FlightControlEngineSection({
                 )}
 
                 {spotter === "moondream" && (
-                  <div className="rounded-md border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
+                  <div className="rounded-control border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
                     <div className="font-medium text-primary">How to get a Moondream Cloud key</div>
                     <ol className="mt-2 list-decimal space-y-1 pl-5">
                       <li>Sign in at <code className="font-mono">console.moondream.ai</code>.</li>
@@ -1122,7 +1122,7 @@ export function FlightControlEngineSection({
                 )}
 
                 {spotter === "gemini" && (
-                  <div className="rounded-md border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
+                  <div className="rounded-control border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
                     <div className="font-medium text-primary">How to get a Gemini Robotics-ER 2 key</div>
                     <ol className="mt-2 list-decimal space-y-1 pl-5">
                       <li>Open Google AI Studio and create a key for your project.</li>
@@ -1135,7 +1135,7 @@ export function FlightControlEngineSection({
               </div>
 
               {/* Sub-section 2: Environment Mode */}
-              <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-surface p-5">
+              <div className="flex flex-col gap-2.5 rounded-card border border-border bg-surface p-5">
                 <span className="text-[14px] font-semibold text-primary">Environment Profile</span>
                 <p className="text-[12.5px] text-secondary">
                   Flight limits tuned for the space. Indoor is slower with earlier obstacle
@@ -1146,7 +1146,7 @@ export function FlightControlEngineSection({
                     type="button"
                     disabled={switchingEnv !== null}
                     onClick={() => void handleSelectEnv("indoor")}
-                    className={`rounded-md border p-3.5 text-left transition-colors cursor-pointer ${
+                    className={`rounded-control border p-3.5 text-left transition-colors cursor-pointer ${
                       envMode === "indoor"
                         ? "border-accent bg-canvas ring-1 ring-accent"
                         : "border-border bg-canvas hover:border-border-strong"
@@ -1161,7 +1161,7 @@ export function FlightControlEngineSection({
                     type="button"
                     disabled={switchingEnv !== null}
                     onClick={() => void handleSelectEnv("outdoor")}
-                    className={`rounded-md border p-3.5 text-left transition-colors cursor-pointer ${
+                    className={`rounded-control border p-3.5 text-left transition-colors cursor-pointer ${
                       envMode === "outdoor"
                         ? "border-accent bg-canvas ring-1 ring-accent"
                         : "border-border bg-canvas hover:border-border-strong"
@@ -1176,7 +1176,7 @@ export function FlightControlEngineSection({
               </div>
 
               {/* Readiness Checklist */}
-              <div className="rounded-lg border border-border bg-surface p-5 text-[13px]">
+              <div className="rounded-card border border-border bg-surface p-5 text-[13px]">
                 <div className="font-medium text-primary">Autonomous Vision Readiness Checklist</div>
                 <p className="mt-1 text-[12.5px] text-secondary">
                   Everything Autonomous Vision needs before it can fly. Green items are ready;
@@ -1231,7 +1231,7 @@ export function FlightControlEngineSection({
               </div>
 
               {/* Advanced Autonomous Vision Limits */}
-              <div className="rounded-lg border border-border bg-surface p-5 text-[13px] text-secondary">
+              <div className="rounded-card border border-border bg-surface p-5 text-[13px] text-secondary">
                 <div className="font-medium text-primary">Advanced Autonomous Vision Limits</div>
                 <p className="mt-1 text-[12.5px]">
                   Hard caps on how often the Visual Spotter may look, and how quickly it may
@@ -1310,7 +1310,7 @@ export function FlightControlEngineSection({
           )}
 
           {/* Classic Mode Open-Vocab Grounder Sidecar (unified target grounding config) */}
-          <div className="mt-4 rounded-lg border border-border bg-surface p-5 text-[13px] text-secondary">
+          <div className="mt-4 rounded-card border border-border bg-surface p-5 text-[13px] text-secondary">
             <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-primary">
               <span>Classic Mode Open-Vocab Grounder (`horus-grounder`, Optional)</span>
               <StatusBadge tone={grounder?.running ? "ok" : "neutral"}>
@@ -1346,7 +1346,7 @@ export function FlightControlEngineSection({
                   />
                 </Field>
               </div>
-              <div className="rounded-md border border-border bg-surface px-3.5 py-2.5 text-[12px] text-secondary">
+              <div className="rounded-control border border-border bg-surface px-3.5 py-2.5 text-[12px] text-secondary">
                 <div className="font-medium text-primary">Offline Grounder Setup</div>
                 <div className="mt-1 text-[12.5px]">
                   Only needed for fully offline free-text detection in Classic Mode. Cloud and

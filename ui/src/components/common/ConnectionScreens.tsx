@@ -95,7 +95,7 @@ export function LandingScreen({
           <img
             src="/icon.svg"
             alt=""
-            className="horus-landing-breathe absolute inset-0 m-auto h-16 w-16 rounded-xl"
+            className="horus-landing-breathe absolute inset-0 m-auto h-16 w-16 rounded-panel"
           />
         </div>
 

@@ -118,7 +118,7 @@ export function SystemPromptSection({ token, refreshNonce = 0, onSaved }: Props)
         </StatusBadge>
       }
     >
-      <div className="flex flex-col gap-5 rounded-lg border border-border bg-surface p-5">
+      <div className="flex flex-col gap-5 rounded-card border border-border bg-surface p-5">
         {PROMPT_EDITORS.map((editor) => {
           const draft = drafts[editor.kind];
           const defaultText = defaultFor(editor.kind) ?? "";
@@ -143,7 +143,7 @@ export function SystemPromptSection({ token, refreshNonce = 0, onSaved }: Props)
                 }
                 spellCheck={false}
                 aria-label={editor.label}
-                className="w-full resize-y rounded-md border border-border bg-canvas px-3.5 py-3 font-mono text-[12.5px] leading-relaxed text-primary outline-none transition-colors focus:border-accent"
+                className="w-full resize-y rounded-control border border-border bg-canvas px-3.5 py-3 font-mono text-[12.5px] leading-relaxed text-primary transition-colors focus:border-accent focus:outline-none"
                 placeholder="Loading system prompt..."
               />
               <div className="flex flex-wrap items-center justify-end gap-2">

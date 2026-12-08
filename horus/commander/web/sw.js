@@ -6,7 +6,7 @@
 // cache, so an unchanged version can keep clients on stale code across deploys.
 
 const CACHE_PREFIX = "horus-shell-";
-const CACHE = `${CACHE_PREFIX}v2`;
+const CACHE = `${CACHE_PREFIX}v3`;
 const SHELL = [
   "/",
   "/app.js",

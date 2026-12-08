@@ -173,7 +173,7 @@ export function VisualStage({
               mode === "3d" ? "3D World Spectator Camera" : mode === "depth" ? "Depth Anything view" : "Drone camera"
             }
             style={mode === "3d" ? { touchAction: "none" } : undefined}
-            className={`h-full w-full rounded-sm object-contain ${hasCanvasFrame ? "block" : "hidden"}`}
+            className={`h-full w-full rounded-chip object-contain ${hasCanvasFrame ? "block" : "hidden"}`}
           />
         )}
 
@@ -183,7 +183,7 @@ export function VisualStage({
             <img
               src={`data:${frame.mime_type || "image/jpeg"};base64,${frame.image_base64}`}
               alt="Drone camera"
-              className="h-full w-full rounded-sm object-contain"
+              className="h-full w-full rounded-chip object-contain"
             />
           ) : (
             <div className="flex flex-col items-center gap-2.5 text-muted">
@@ -214,13 +214,13 @@ export function VisualStage({
         )}
 
         {(mode === "camera" || mode === "depth" || mode === "3d") && streamFps !== null && hasCanvasFrame && (
-          <div className="pointer-events-none absolute bottom-3 left-3 font-mono text-[12px] font-bold text-green-400 tabular-nums drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+          <div className="pointer-events-none absolute bottom-3 left-3 font-mono text-[12px] font-bold text-green-400 tabular-nums drop-shadow-fps">
             {streamFps} fps
           </div>
         )}
 
         {mode === "3d" && has3d && (
-          <div className="absolute top-4 right-4 flex items-center gap-1.5 rounded-md border border-border bg-surface p-1">
+          <div className="absolute top-4 right-4 flex items-center gap-1.5 horus-toolbar border border-border bg-surface p-1">
             <Select
               aria-label="3D camera preset"
               value={preset}

@@ -11,19 +11,19 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLASSES: Record<NonNullable<ButtonProps["variant"]>, string> = {
   primary:
-    "bg-accent text-on-accent border-transparent shadow-[0_1px_2px_rgb(0_0_0/0.12)] hover:bg-accent/90 active:bg-accent/85 active:shadow-[inset_0_1px_2px_rgb(0_0_0/0.22)]",
+    "bg-accent text-on-accent border-transparent shadow-control-primary hover:bg-accent/90 active:bg-accent/85 active:shadow-control-primary-active",
   secondary:
-    "bg-raised text-primary border-border shadow-[0_1px_2px_rgb(0_0_0/0.06)] hover:bg-hover hover:border-border-strong active:bg-hover active:shadow-[inset_0_1px_2px_rgb(0_0_0/0.14)]",
+    "bg-raised text-primary border-border shadow-control-secondary hover:bg-hover hover:border-border-strong active:bg-hover active:shadow-control-secondary-active",
   ghost:
     "bg-transparent text-secondary border-transparent hover:bg-hover hover:text-primary active:bg-border/50",
   danger:
-    "bg-danger text-white border-transparent shadow-[0_1px_2px_rgb(0_0_0/0.14)] hover:bg-danger/90 active:bg-danger/85 active:shadow-[inset_0_1px_2px_rgb(0_0_0/0.24)]",
+    "bg-danger text-white border-transparent shadow-control-danger hover:bg-danger/90 active:bg-danger/85 active:shadow-control-danger-active",
 };
 
 const SIZE_CLASSES: Record<NonNullable<ButtonProps["size"]>, string> = {
-  sm: "h-9 px-3.5 text-[13.5px] rounded-md",
-  md: "h-10 px-4 text-[14px] rounded-md",
-  lg: "h-11 px-5 text-[14.5px] rounded-md",
+  sm: "h-9 px-3.5 text-[13.5px] rounded-control",
+  md: "h-10 px-4 text-[14px] rounded-control",
+  lg: "h-11 px-5 text-[14.5px] rounded-control",
 };
 
 export function Button({

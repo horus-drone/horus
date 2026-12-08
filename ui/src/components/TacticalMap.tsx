@@ -332,7 +332,7 @@ export function TacticalMap({ token, droneState, liveMap, onFlyTo, onUseInMissio
             setPxPerM((p) => Math.max(2, Math.min(80, p * (ev.deltaY < 0 ? 1.15 : 0.87))));
           }}
         />
-        <div className="absolute top-3 right-3 flex items-center gap-1 rounded-md border border-border bg-surface p-1">
+        <div className="absolute top-3 right-3 flex items-center gap-1 horus-toolbar border border-border bg-surface p-1">
           <Button size="sm" variant="ghost" aria-label="Zoom in" onClick={() => setPxPerM((p) => Math.min(80, p * 1.25))}>
             <Plus size={14} />
           </Button>
