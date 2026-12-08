@@ -2,9 +2,11 @@
 // HORUS control app service worker. Keeps only the app shell, network first: the page always
 // loads fresh from the laptop when it answers; the cached copy is only for starting offline.
 // Anything else (/api/*, /events, /task, /emergency, /reset, every non-GET) is never touched.
+// Bump CACHE on every UI release: with a slow network the 5s race below can answer from the
+// cache, so an unchanged version can keep clients on stale code across deploys.
 
 const CACHE_PREFIX = "horus-shell-";
-const CACHE = `${CACHE_PREFIX}v1`;
+const CACHE = `${CACHE_PREFIX}v2`;
 const SHELL = [
   "/",
   "/app.js",

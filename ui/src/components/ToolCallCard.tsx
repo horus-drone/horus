@@ -139,7 +139,7 @@ function AiViewImage({
 
   return (
     <figure className="min-w-0">
-      <div className="relative overflow-hidden rounded-[8px] border border-border bg-canvas">
+      <div className="relative overflow-hidden rounded-md border border-border bg-canvas">
         {url ? (
           <button
             type="button"
@@ -233,7 +233,7 @@ export function ToolCallCard({ token, call, className = "pl-0 pr-6", onOpenGalle
   return (
     <div className={className}>
       <div
-        className={`overflow-hidden rounded-[12px] border bg-canvas ${
+        className={`overflow-hidden rounded-lg border bg-canvas ${
           call.isError ? "border-red-500/40" : running ? "border-accent/50" : "border-border"
         }`}
       >
@@ -243,7 +243,7 @@ export function ToolCallCard({ token, call, className = "pl-0 pr-6", onOpenGalle
           aria-expanded={open}
           className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2 text-left"
         >
-          <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] ${CATEGORY_ACCENTS[desc.category]}`}>
+          <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md ${CATEGORY_ACCENTS[desc.category]}`}>
             {running ? <Loader2 size={15} className="animate-spin" /> : <Icon size={15} strokeWidth={1.9} />}
           </span>
           <span className="min-w-0 flex-1">
@@ -295,13 +295,13 @@ export function ToolCallCard({ token, call, className = "pl-0 pr-6", onOpenGalle
             {argsLines.length > 0 && (
               <div className="mb-2">
                 <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-muted">Arguments</div>
-                <pre className="overflow-x-auto rounded-[6px] bg-surface p-2 font-mono text-[11px] leading-relaxed text-secondary">{argsLines.join("\n")}</pre>
+                <pre className="overflow-x-auto rounded-sm bg-surface p-2 font-mono text-[11px] leading-relaxed text-secondary">{argsLines.join("\n")}</pre>
               </div>
             )}
             {resultText ? (
               <div>
                 <div className="mb-1 text-[10.5px] font-semibold uppercase tracking-wide text-muted">Result</div>
-                <pre className="max-h-56 overflow-auto rounded-[6px] bg-surface p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-secondary">
+                <pre className="max-h-56 overflow-auto rounded-sm bg-surface p-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-words text-secondary">
                   {resultText}
                 </pre>
               </div>

@@ -66,8 +66,8 @@ export function SystemLogsView({
   return (
     <div className="mx-auto flex w-full max-w-4xl flex-col gap-8 px-6 py-8">
       <PageHeader
-        title="System & Logs"
-        description="Inspect core standalone requirements, optional integrations, downloaded runtime assets, and flight logs."
+        title="Status"
+        description="Check core requirements, optional integrations, cached assets and recent flight logs."
         action={
           <div className="flex flex-wrap items-center gap-2">
             {studioStatus && !studioStatus.assets_ready && onBootstrap && (
@@ -87,7 +87,7 @@ export function SystemLogsView({
         title="Core Requirements"
         description="Everything needed for built-in 3D simulation, AI missions, and real drone telemetry."
       >
-        <div className="divide-y divide-border overflow-hidden rounded-[10px] border border-border bg-surface">
+        <div className="divide-y divide-border/70 overflow-hidden rounded-lg border border-border bg-surface">
           {coreCaps.map((cap) => (
             <CapabilityRequirements
               key={cap.id}
@@ -110,7 +110,7 @@ export function SystemLogsView({
             </StatusBadge>
           }
         >
-          <div className="divide-y divide-border overflow-hidden rounded-[10px] border border-border bg-surface">
+          <div className="divide-y divide-border/70 overflow-hidden rounded-lg border border-border bg-surface">
             {optionalCaps.map((cap) => (
               <CapabilityRequirements
                 key={cap.id}
@@ -128,7 +128,7 @@ export function SystemLogsView({
         title="Cached Assets"
         description="Downloaded ArduCopter SITL binary and ONNX perception models cached locally."
       >
-        <div className="divide-y divide-border overflow-hidden rounded-[10px] border border-border bg-surface text-[13.5px]">
+        <div className="divide-y divide-border/70 overflow-hidden rounded-lg border border-border bg-surface text-[13.5px]">
           {Object.entries(studioStatus?.assets || {}).map(([name, info]) => (
             <div key={name} className="flex items-center justify-between gap-4 px-5 py-3">
               <span className="truncate">
@@ -150,7 +150,7 @@ export function SystemLogsView({
         title="Recent Run Logs"
         description="Flight telemetry and mission logs saved from recent sessions."
       >
-        <div className="divide-y divide-border overflow-hidden rounded-[10px] border border-border bg-surface text-[13.5px]">
+        <div className="divide-y divide-border/70 overflow-hidden rounded-lg border border-border bg-surface text-[13.5px]">
           {runs.slice(0, 10).map((r) => (
             <div key={r.name} className="flex items-center justify-between gap-4 px-5 py-3 font-mono text-[13px]">
               <span className="truncate text-primary">{r.name}</span>

@@ -50,10 +50,10 @@ function CornerBrackets({ inset = "8%" }: { inset?: string }) {
   const corner = "absolute h-[22%] w-[22%] max-h-14 max-w-14 border-white";
   return (
     <div className="horus-bracket-in pointer-events-none absolute" style={{ inset }}>
-      <span className={`${corner} left-0 top-0 border-l-[3px] border-t-[3px] rounded-tl-[4px]`} />
-      <span className={`${corner} right-0 top-0 border-r-[3px] border-t-[3px] rounded-tr-[4px]`} />
-      <span className={`${corner} bottom-0 left-0 border-b-[3px] border-l-[3px] rounded-bl-[4px]`} />
-      <span className={`${corner} bottom-0 right-0 border-b-[3px] border-r-[3px] rounded-br-[4px]`} />
+      <span className={`${corner} left-0 top-0 border-l-[3px] border-t-[3px] rounded-tl-xs`} />
+      <span className={`${corner} right-0 top-0 border-r-[3px] border-t-[3px] rounded-tr-xs`} />
+      <span className={`${corner} bottom-0 left-0 border-b-[3px] border-l-[3px] rounded-bl-xs`} />
+      <span className={`${corner} bottom-0 right-0 border-b-[3px] border-r-[3px] rounded-br-xs`} />
     </div>
   );
 }
@@ -195,7 +195,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
           <>
             {box ? (
               <div
-                className="horus-zoom-box absolute rounded-[4px] border-2 border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.6)]"
+                className="horus-zoom-box absolute rounded-xs border-2 border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.6)]"
                 style={{
                   left: `${box[0] * 100}%`,
                   top: `${box[1] * 100}%`,
@@ -232,7 +232,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
                 }}
               >
                 <div
-                  className="horus-loupe-in overflow-hidden rounded-[10px] border-2 border-white/90 bg-black shadow-2xl"
+                  className="horus-loupe-in overflow-hidden rounded-lg border-2 border-white/90 bg-black shadow-2xl"
                   style={{ transformOrigin: zoomAbove ? "50% 100%" : "50% 0%" }}
                 >
                   <div className="flex items-center gap-1.5 bg-black/85 px-2 py-1 text-white">
@@ -356,7 +356,7 @@ export function CameraToolEffect({ effect, rect, token = "" }: Props) {
             )}
             {box && (
               <div
-                className="absolute rounded-[4px] border-2 border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.6)]"
+                className="absolute rounded-xs border-2 border-white shadow-[0_0_0_1.5px_rgba(0,0,0,0.6)]"
                 style={{
                   left: `${box[0] * 100}%`,
                   top: `${box[1] * 100}%`,

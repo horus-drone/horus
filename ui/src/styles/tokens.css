@@ -1,18 +1,48 @@
+@import "@fontsource/inter/latin-400.css";
+@import "@fontsource/inter/latin-500.css";
+@import "@fontsource/inter/latin-600.css";
+@import "@fontsource/inter/latin-700.css";
+@import "@fontsource/jetbrains-mono/latin-400.css";
+@import "@fontsource/jetbrains-mono/latin-500.css";
 @import "tailwindcss";
+
+/*
+ * HORUS Studio theme, ported from the Abogen web UI design system
+ * (frontend/src/styles/globals.css in the abogen project):
+ * - The left navigation panel is noticeably brighter than the main canvas:
+ *   light --ch-sidebar #ffffff on --ch-canvas #f5f5f3, dark sidebar #1f2229
+ *   on canvas #14161a. Container surfaces share the sidebar colour:
+ *   --ch-surface aliases --ch-sidebar in both modes, so every card and
+ *   panel container matches the left panel from this one token.
+ * - One accent only: --ch-accent is Abogen's terracotta (#c96442 light,
+ *   #d97757 dark) and drives primary buttons, selected pills, focus,
+ *   switches, range inputs and selection, with white --ch-on-accent text.
+ *   Semantic colours below stay separate and are never used as the accent.
+ * - Abogen's rgba hover/border overlays are flattened over the canvas colour
+ *   because these tokens are RGB triplets (Tailwind opacity modifiers need
+ *   rgb(var(--ch-...) / alpha)).
+ * - Semantic success/warning/danger/crew colours are HORUS's own and are
+ *   intentionally not part of the port.
+ * - Fonts follow Abogen (bundled Inter + JetBrains Mono) but ship only the
+ *   latin subsets, to keep the standalone build small.
+ */
 
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --ch-canvas: 255 255 255;
-  --ch-surface: 247 247 248;
-  --ch-raised: 255 255 255;
-  --ch-hover: 236 236 239;
-  --ch-border: 228 228 231;
-  --ch-border-strong: 200 200 206;
-  --ch-text-primary: 9 9 11;
-  --ch-text-secondary: 82 82 91;
-  --ch-text-muted: 113 113 122;
-  --ch-accent: 9 9 11;
+  --ch-canvas: 245 245 243;
+  --ch-sidebar: 255 255 255;
+  --ch-surface: var(--ch-sidebar);
+  --ch-raised: 239 239 236;
+  --ch-hover: 235 235 233;
+  --ch-active: 231 231 227;
+  --ch-border: 225 225 224;
+  --ch-border-strong: 208 208 207;
+  --ch-text-primary: 23 23 23;
+  --ch-text-secondary: 82 82 82;
+  --ch-text-muted: 118 118 118;
+  --ch-accent: 201 100 66;
+  --ch-accent-hover: 181 86 54;
   --ch-on-accent: 255 255 255;
   --ch-success: 21 128 61;
   --ch-warning: 161 98 7;
@@ -22,17 +52,20 @@
 }
 
 .dark {
-  --ch-canvas: 9 9 11;
-  --ch-surface: 17 17 19;
-  --ch-raised: 24 24 27;
-  --ch-hover: 34 34 38;
-  --ch-border: 36 36 40;
-  --ch-border-strong: 56 56 64;
-  --ch-text-primary: 250 250 250;
-  --ch-text-secondary: 161 161 170;
-  --ch-text-muted: 120 120 130;
-  --ch-accent: 250 250 250;
-  --ch-on-accent: 9 9 11;
+  --ch-canvas: 20 22 26;
+  --ch-sidebar: 31 34 41;
+  --ch-surface: var(--ch-sidebar);
+  --ch-raised: 37 41 50;
+  --ch-hover: 34 36 40;
+  --ch-active: 46 51 63;
+  --ch-border: 41 43 47;
+  --ch-border-strong: 60 62 65;
+  --ch-text-primary: 243 244 246;
+  --ch-text-secondary: 171 177 189;
+  --ch-text-muted: 126 133 148;
+  --ch-accent: 217 119 87;
+  --ch-accent-hover: 229 135 104;
+  --ch-on-accent: 255 255 255;
   --ch-success: 34 197 94;
   --ch-warning: 245 158 11;
   --ch-danger: 220 38 38;
@@ -41,23 +74,45 @@
 }
 
 @theme inline {
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-sans: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   --color-canvas: rgb(var(--ch-canvas));
+  --color-sidebar: rgb(var(--ch-sidebar));
   --color-surface: rgb(var(--ch-surface));
   --color-raised: rgb(var(--ch-raised));
   --color-hover: rgb(var(--ch-hover));
+  --color-active: rgb(var(--ch-active));
   --color-border: rgb(var(--ch-border));
   --color-border-strong: rgb(var(--ch-border-strong));
   --color-primary: rgb(var(--ch-text-primary));
   --color-secondary: rgb(var(--ch-text-secondary));
   --color-muted: rgb(var(--ch-text-muted));
   --color-accent: rgb(var(--ch-accent));
+  --color-accent-hover: rgb(var(--ch-accent-hover));
   --color-on-accent: rgb(var(--ch-on-accent));
   --color-success: rgb(var(--ch-success));
   --color-warning: rgb(var(--ch-warning));
   --color-danger: rgb(var(--ch-danger));
   --color-crew: rgb(var(--ch-crew));
+}
+
+/*
+ * Border radius and outline system (from Abogen's CORNER_RADIUS 6/8/12/16/20/24):
+ * xs 4px micro chips/swatches, sm 6px small chips and segmented inners,
+ * md 8px small buttons, lg 12px buttons/inputs/nav/small cards,
+ * xl 16px cards/panels, 2xl 20px large cards/modals, 3xl 24px sheets.
+ * Outlines: 1px --ch-border on containers, --ch-border-strong on interactive
+ * hover, a 2px --ch-accent focus-visible outline, and an accent border on
+ * input focus. Shadows are reserved for elevated cards and popovers.
+ */
+@theme {
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-2xl: 20px;
+  --radius-3xl: 24px;
 }
 
 @layer base {
@@ -77,8 +132,8 @@
   }
 
   *::-webkit-scrollbar {
-    width: 6px;
-    height: 6px;
+    width: 11px;
+    height: 11px;
   }
 
   *::-webkit-scrollbar-track {
@@ -86,13 +141,36 @@
   }
 
   *::-webkit-scrollbar-thumb {
+    /* The transparent border keeps the visible thumb inset from the popup edge. */
     background-color: rgb(var(--ch-border-strong));
+    background-clip: padding-box;
+    border: 3px solid transparent;
     border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: rgb(var(--ch-text-muted));
+    background-clip: padding-box;
   }
 
   body {
     margin: 0;
     overflow-x: clip;
+    background-color: rgb(var(--ch-canvas));
+    color: rgb(var(--ch-text-primary));
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  ::selection {
+    background: rgb(var(--ch-accent) / 0.28);
+  }
+
+  select,
+  select option,
+  select optgroup {
+    background-color: rgb(var(--ch-canvas));
+    color: rgb(var(--ch-text-primary));
   }
 
   input[type="range"] {
@@ -117,6 +195,10 @@
     background-color: transparent;
     overflow: hidden;
     overscroll-behavior: contain;
+  }
+
+  dialog.horus-provider-dialog::backdrop {
+    background-color: rgb(0 0 0 / 0.5);
   }
 
   dialog[data-state='closing']::backdrop {
@@ -156,9 +238,14 @@
     border-color: rgb(var(--ch-accent));
   }
 
+  input[type="checkbox"].horus-switch:checked:hover {
+    background-color: rgb(var(--ch-accent-hover));
+    border-color: rgb(var(--ch-accent-hover));
+  }
+
   input[type="checkbox"].horus-switch:checked::after {
     transform: translateX(16px);
-    background-color: rgb(var(--ch-on-accent));
+    background-color: rgb(255 255 255);
   }
 
   input[type="checkbox"].horus-switch:focus-visible {
@@ -255,6 +342,96 @@
   .animate-toast-out {
     animation-duration: 120ms;
     transform: none;
+  }
+}
+
+/* Native selects: designed chevron so dropdowns match segmented toggles. */
+select.horus-select {
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 24 24' fill='none' stroke='%23767676' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.625rem center;
+  background-size: 1rem;
+  padding-right: 2.25rem;
+}
+
+/* Landing and connection-lost screens (ConnectionScreens). */
+@keyframes horus-landing-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.horus-landing-in {
+  animation: horus-landing-in 450ms ease-out both;
+}
+
+@keyframes horus-landing-breathe {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.92;
+  }
+  50% {
+    transform: scale(1.05);
+    opacity: 1;
+  }
+}
+
+@keyframes horus-landing-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes horus-landing-shine {
+  from {
+    transform: translateX(-130%);
+  }
+  to {
+    transform: translateX(330%);
+  }
+}
+
+@keyframes horus-reconnect-dot {
+  0%,
+  60%,
+  100% {
+    opacity: 0.25;
+  }
+  30% {
+    opacity: 1;
+  }
+}
+
+.horus-landing-breathe {
+  animation: horus-landing-breathe 2.6s ease-in-out infinite;
+}
+
+.horus-landing-ring {
+  animation: horus-landing-spin 14s linear infinite;
+}
+
+.horus-landing-shine {
+  animation: horus-landing-shine 1.8s ease-in-out infinite;
+}
+
+.horus-reconnect-dot {
+  animation: horus-reconnect-dot 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .horus-landing-in,
+  .horus-landing-breathe,
+  .horus-landing-ring,
+  .horus-landing-shine,
+  .horus-reconnect-dot {
+    animation: none;
   }
 }
 

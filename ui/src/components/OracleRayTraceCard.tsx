@@ -142,7 +142,7 @@ export function OracleRayTraceCard({ token, running }: Props) {
                   disabled={busy}
                   onClick={() => void sendUpdate({ hidden: !hidden })}
                   title="Show boxes for entities blocked behind walls or terrain"
-                  className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                  className={`inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-[11px] transition-colors cursor-pointer ${
                     hidden
                       ? "border-border-strong bg-surface text-primary"
                       : "border-border bg-transparent text-muted hover:text-primary"
@@ -156,7 +156,7 @@ export function OracleRayTraceCard({ token, running }: Props) {
                   disabled={busy}
                   onClick={() => void sendUpdate({ forget: true })}
                   title="Reset seen history so out-of-view entities return to unseen"
-                  className="inline-flex items-center gap-1 rounded-[6px] border border-border px-2 py-0.5 text-[11px] text-secondary transition-colors hover:border-border-strong hover:text-primary cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-sm border border-border px-2 py-0.5 text-[11px] text-secondary transition-colors hover:border-border-strong hover:text-primary cursor-pointer"
                 >
                   <RotateCcw size={11} />
                   <span>Reset seen</span>
@@ -174,7 +174,7 @@ export function OracleRayTraceCard({ token, running }: Props) {
                     disabled={busy}
                     onClick={() => toggleClass(opt.id)}
                     aria-pressed={selected}
-                    className={`inline-flex items-center gap-1 rounded-[7px] border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
+                    className={`inline-flex items-center gap-1 rounded-sm border px-2.5 py-1 text-[12px] font-medium transition-colors cursor-pointer ${
                       selected
                         ? "border-accent/60 bg-accent/15 text-primary"
                         : "border-border bg-surface/60 text-muted hover:text-primary"
@@ -193,7 +193,7 @@ export function OracleRayTraceCard({ token, running }: Props) {
             {STATE_LEGEND.map((item) => (
               <span key={item.id} title={item.hint} className="inline-flex items-center gap-1.5">
                 <span
-                  className="inline-block h-2.5 w-2.5 rounded-[3px]"
+                  className="inline-block h-2.5 w-2.5 rounded-xs"
                   style={{ backgroundColor: colors[item.id] ?? DEFAULT_COLORS[item.id] }}
                 />
                 <span>{item.label}</span>
@@ -226,25 +226,25 @@ export function OracleRayTraceCard({ token, running }: Props) {
                 value={manualId}
                 onChange={(e) => setManualId(e.target.value)}
                 placeholder="Pick entity ID…"
-                className="h-7 min-w-0 flex-1 rounded-[7px] border border-border bg-surface px-2.5 font-mono text-[12px] text-primary placeholder:text-muted focus:border-border-strong focus:outline-none"
+                className="h-7 min-w-0 flex-1 rounded-sm border border-border bg-canvas px-2.5 font-mono text-[12px] text-primary placeholder:text-muted focus:border-border-strong focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={busy || !manualId.trim()}
-                className="inline-flex h-7 items-center gap-1 rounded-[7px] border border-border bg-surface px-2.5 text-[11.5px] font-medium text-primary transition-colors hover:bg-hover disabled:opacity-40 cursor-pointer"
+                className="inline-flex h-7 items-center gap-1 rounded-sm border border-border bg-surface px-2.5 text-[11.5px] font-medium text-primary transition-colors hover:bg-hover disabled:opacity-40 cursor-pointer"
               >
                 <Plus size={12} /> Add
               </button>
             </form>
 
             {entities.length === 0 ? (
-              <div className="rounded-[7px] border border-dashed border-border px-2.5 py-2 text-[11.5px] text-muted">
+              <div className="rounded-sm border border-dashed border-border px-2.5 py-2 text-[11.5px] text-muted">
                 {status.receiving
                   ? "No entities in camera view right now."
                   : "Waiting for the first GTA frame…"}
               </div>
             ) : (
-              <div className="max-h-36 overflow-y-auto rounded-[8px] border border-border bg-surface/60 divide-y divide-border/60">
+              <div className="max-h-36 overflow-y-auto rounded-md border border-border bg-surface/60 divide-y divide-border/60">
                 {entities.map((ent) => {
                   const swatch = colors[ent.state] ?? DEFAULT_COLORS[ent.state];
                   return (
@@ -259,7 +259,7 @@ export function OracleRayTraceCard({ token, running }: Props) {
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         <span
-                          className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border ${
+                          className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-xs border ${
                             ent.picked
                               ? "border-accent bg-accent text-on-accent"
                               : "border-border-strong bg-canvas"

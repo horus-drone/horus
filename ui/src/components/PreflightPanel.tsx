@@ -35,7 +35,7 @@ export function PreflightPanel({ items, loading, live, onRefresh }: Props) {
         </div>
       </div>
 
-      <div className="divide-y divide-border overflow-hidden rounded-[10px] border border-border bg-canvas">
+      <div className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-canvas">
         {items.map((item) => (
           <div key={item.id} className="flex items-center justify-between gap-3 px-4 py-3">
             <div className="min-w-0">

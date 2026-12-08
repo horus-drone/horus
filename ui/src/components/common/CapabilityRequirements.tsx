@@ -9,6 +9,8 @@ interface Props {
   mode?: "full" | "inline";
   isOptionalTier?: boolean;
   alwaysExpandWhenIncomplete?: boolean;
+  /** Always show every check (no collapsed disclosure). Used in Settings. */
+  forceExpanded?: boolean;
   actionLabel?: string;
   onAction?: () => void;
   onBootstrap?: () => Promise<void>;
@@ -37,7 +39,7 @@ function CheckRow({ check, compact }: { check: CapabilityCheck; compact: boolean
                     .then(() => toast.info("Command copied", cmdMatch[1]))
                     .catch(() => {});
                 }}
-                className="inline-flex items-center gap-1 rounded-[5px] border border-border bg-raised px-1.5 py-0.5 font-mono text-[11px] text-secondary hover:bg-hover hover:text-primary cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-xs border border-border bg-raised px-1.5 py-0.5 font-mono text-[11px] text-secondary hover:bg-hover hover:text-primary cursor-pointer"
               >
                 <Copy size={11} /> {cmdMatch[1]}
               </button>
@@ -57,6 +59,7 @@ export function CapabilityRequirements({
   mode = "inline",
   isOptionalTier = cap.tier === "optional",
   alwaysExpandWhenIncomplete = true,
+  forceExpanded = false,
   actionLabel = "Configure",
   onAction,
   onBootstrap,
@@ -86,7 +89,7 @@ export function CapabilityRequirements({
             </StatusBadge>
           </div>
         </div>
-        <div className="divide-y divide-border border-t border-border bg-canvas px-5">
+        <div className="divide-y divide-border/70 border-t border-border/70 px-5">
           {cap.checks.map((check) => (
             <CheckRow key={check.name} check={check} compact={false} />
           ))}
@@ -98,6 +101,45 @@ export function CapabilityRequirements({
   const okCount = cap.checks.filter((c) => c.ok).length;
   const totalCount = cap.checks.length;
   const optionalReadyCount = optionalChecks.filter((c) => c.ok).length;
+
+  if (forceExpanded) {
+    return (
+      <div className="py-2 text-[12.5px] text-secondary">
+        <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-primary">
+          <span className="inline-flex min-w-0 items-center gap-2">
+            {hasMissingRequired ? (
+              <AlertCircle size={14} className="shrink-0 text-secondary" />
+            ) : (
+              <CheckCircle2 size={14} className="shrink-0 text-success" />
+            )}
+            <span className="truncate">
+              {hasMissingRequired
+                ? `${cap.summary} (${okCount}/${totalCount} checks)`
+                : `Ready (${okCount}/${totalCount} checks)`}
+            </span>
+          </span>
+        </div>
+        <div className="mt-2 divide-y divide-border/70 border-t border-border/70 pt-1">
+          {cap.checks.map((check) => (
+            <CheckRow key={check.name} check={check} compact />
+          ))}
+        </div>
+        {optionalChecks.length > 0 && (
+          <div className="mt-2 border-t border-border/70 pt-2 text-[12px] text-muted">
+            <div className="font-medium text-secondary">
+              Optional extras ({optionalReadyCount}/{optionalChecks.length} available)
+            </div>
+            <div className="mt-1.5 divide-y divide-border/70">
+              {optionalChecks.map((check) => (
+                <CheckRow key={check.name} check={check} compact />
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const showExpanded = hasMissingRequired && alwaysExpandWhenIncomplete;
 
   if (!showExpanded) {
@@ -105,7 +147,7 @@ export function CapabilityRequirements({
       ? `${cap.summary} (${okCount}/${totalCount} checks)`
       : `Ready (${okCount}/${totalCount} checks)`;
     return (
-      <details className="rounded-[8px] border border-border bg-canvas px-3.5 py-2 text-[12.5px] text-secondary">
+      <details className="py-2 text-[12.5px] text-secondary">
         <summary className="flex cursor-pointer select-none items-center justify-between gap-2 font-medium text-primary">
           <span className="inline-flex min-w-0 items-center gap-2">
             {hasMissingRequired ? (
@@ -117,7 +159,7 @@ export function CapabilityRequirements({
           </span>
           <span className="shrink-0 text-[12px] font-normal text-muted">Details</span>
         </summary>
-        <div className="mt-2 divide-y divide-border border-t border-border pt-1">
+        <div className="mt-2 divide-y divide-border/70 border-t border-border/70 pt-1">
           {cap.checks.map((check) => (
             <CheckRow key={check.name} check={check} compact />
           ))}
@@ -127,7 +169,7 @@ export function CapabilityRequirements({
   }
 
   return (
-    <div className="rounded-[8px] border border-border bg-canvas p-3.5 text-[12.5px]">
+    <div className="pt-3 text-[12.5px]">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <AlertCircle size={14} className="shrink-0 text-warning" />
@@ -144,18 +186,18 @@ export function CapabilityRequirements({
         )}
       </div>
 
-      <div className="mt-2.5 divide-y divide-border border-t border-border pt-1">
+      <div className="mt-2.5 divide-y divide-border/70 border-t border-border/70 pt-1">
         {missingRequired.map((check) => (
           <CheckRow key={check.name} check={check} compact />
         ))}
       </div>
 
       {optionalChecks.length > 0 && (
-        <details className="mt-2 border-t border-border pt-2 text-[12px] text-muted">
+        <details className="mt-2 border-t border-border/70 pt-2 text-[12px] text-muted">
           <summary className="cursor-pointer select-none font-medium text-secondary hover:text-primary">
             Optional extras ({optionalReadyCount}/{optionalChecks.length} available)
           </summary>
-          <div className="mt-1.5 divide-y divide-border">
+          <div className="mt-1.5 divide-y divide-border/70">
             {optionalChecks.map((check) => (
               <CheckRow key={check.name} check={check} compact />
             ))}

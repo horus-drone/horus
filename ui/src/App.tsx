@@ -29,6 +29,7 @@ import { VisualStage } from "./components/VisualStage";
 import { WorldsView } from "./components/WorldsView";
 import { getAltitudeM, getBatteryPct, getGroundRangeM, getHorizontalSpeedMS } from "./telemetry";
 import { Button, StopSessionButton } from "./components/common/Button";
+import { ConnectionLostScreen, LandingScreen } from "./components/common/ConnectionScreens";
 import { CapabilityRequirements } from "./components/common/CapabilityRequirements";
 import { StatusBanner } from "./components/common/StatusBanner";
 import { StatusDot } from "./components/common/StatusDot";
@@ -52,6 +53,18 @@ import type {
 type StageTab = "camera" | "depth" | "3d" | "map";
 type FlightPanelTab = "mission" | "manual" | "preflight" | "settings";
 type ThemeMode = "system" | "dark" | "light";
+
+/** Theme resolution follows the Abogen web UI: a persisted system/light/dark
+ * mode, resolved live against the OS colour scheme. */
+function getSystemDark(): boolean {
+  if (typeof window === "undefined" || !window.matchMedia) return false;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+function normalizeThemeMode(value: unknown): ThemeMode {
+  if (value === "light" || value === "dark" || value === "system") return value;
+  return "system";
+}
 
 /** Avoid re-rendering the checklist when a silent refresh returns identical data. */
 function preflightEqual(a: PreflightItem[], b: PreflightItem[]): boolean {
@@ -83,7 +96,7 @@ const NAV_GROUPS: Array<{
     items: [
       { id: "bench", label: "Benchmarks", icon: <FlaskConical size={16} strokeWidth={1.7} /> },
       { id: "settings", label: "Settings", icon: <Sliders size={16} strokeWidth={1.7} /> },
-      { id: "system", label: "System & Logs", icon: <Settings size={16} strokeWidth={1.7} /> },
+      { id: "system", label: "Status", icon: <Settings size={16} strokeWidth={1.7} /> },
     ],
   },
 ];
@@ -118,13 +131,13 @@ export function App() {
   const [prefer3dView, setPrefer3dView] = useState(false);
   const [theme, setTheme] = useState<ThemeMode>(() => {
     try {
-      const saved = localStorage.getItem("horus:theme");
-      if (saved === "light" || saved === "dark" || saved === "system") return saved;
+      return normalizeThemeMode(localStorage.getItem("horus:theme"));
     } catch {
       // ignore storage failure
+      return "system";
     }
-    return "dark";
   });
+  const [systemDark, setSystemDark] = useState<boolean>(getSystemDark);
   const [bootstrapping, setBootstrapping] = useState(false);
   const [bootstrapProgress, setBootstrapProgress] = useState("");
   const [pendingEmergency, setPendingEmergency] = useState<"hold" | "land" | "rth" | null>(null);
@@ -139,10 +152,25 @@ export function App() {
   const [restoringLink, setRestoringLink] = useState(false);
   const [dismissedError, setDismissedError] = useState(false);
   const [hasConnectedOnce, setHasConnectedOnce] = useState(false);
+  const [landingDone, setLandingDone] = useState(false);
+  const [landingReady, setLandingReady] = useState(false);
+  const [landingStartedAt, setLandingStartedAt] = useState(() => Date.now());
+  const [connectionLostVisible, setConnectionLostVisible] = useState(false);
   const frameBackoffUntilRef = useRef(0);
   const toast = useToast();
 
   const isPhone = new URLSearchParams(window.location.search).get("view") === "phone";
+
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => setSystemDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const resolvedTheme: "light" | "dark" =
+    theme === "system" ? (systemDark ? "dark" : "light") : theme;
 
   useEffect(() => {
     try {
@@ -150,10 +178,8 @@ export function App() {
     } catch {
       // ignore
     }
-    const prefersDark = window.matchMedia?.("(prefers-color-scheme: dark)").matches;
-    const isDark = theme === "dark" || (theme === "system" && prefersDark);
-    document.documentElement.classList.toggle("dark", isDark);
-  }, [theme]);
+    document.documentElement.classList.toggle("dark", resolvedTheme === "dark");
+  }, [theme, resolvedTheme]);
 
   const cycleTheme = () => {
     setTheme((prev) => (prev === "dark" ? "light" : prev === "light" ? "system" : "dark"));
@@ -235,6 +261,39 @@ export function App() {
     setDismissedError(false);
   }, [studioStatus?.error]);
 
+  // The landing screen stays until the first live connection has loaded the
+  // studio status, with a short fallback so a failed status fetch cannot
+  // strand the user on it while the connection itself is live.
+  useEffect(() => {
+    if (!hasConnectedOnce) return;
+    if (studioStatus) {
+      setLandingReady(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setLandingReady(true), 1500);
+    return () => window.clearTimeout(timer);
+  }, [hasConnectedOnce, studioStatus]);
+
+  // Keep the landing screen up for a minimum moment so its staged progress
+  // is actually seen, even when the local service connects instantly.
+  useEffect(() => {
+    if (!landingReady) return;
+    const remaining = Math.max(0, landingStartedAt + 2200 - Date.now());
+    const timer = window.setTimeout(() => setLandingDone(true), remaining);
+    return () => window.clearTimeout(timer);
+  }, [landingReady, landingStartedAt]);
+
+  // Show the connection-lost screen only after the link has stayed down
+  // briefly, so a momentary SSE blip does not flash the whole UI away.
+  useEffect(() => {
+    if (!(landingDone && sseState === "reconnecting")) {
+      setConnectionLostVisible(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setConnectionLostVisible(true), 2500);
+    return () => window.clearTimeout(timer);
+  }, [landingDone, sseState]);
+
   useEffect(() => {
     frameBackoffUntilRef.current = 0;
     if (!token || sseState !== "live" || studioStatus?.lifecycle !== "running") {
@@ -302,10 +361,23 @@ export function App() {
     };
   }, [nav, token, sseState, studioStatus?.lifecycle, loadPreflight]);
 
+  const acceptToken = (value: string) => {
+    const next = value.trim();
+    if (!next) return;
+    saveToken(next);
+    setToken(next);
+    setSseState("reconnecting");
+    setHasConnectedOnce(false);
+    setLandingDone(false);
+    setLandingReady(false);
+    setLandingStartedAt(Date.now());
+    setStudioStatus(null);
+  };
+
   if (!token || sseState === "unauthorized") {
     return (
       <div className="flex min-h-screen items-center justify-center bg-canvas p-6 text-primary">
-        <div className="w-full max-w-md rounded-[10px] border border-border bg-surface p-7">
+        <div className="w-full max-w-md rounded-lg border border-border bg-surface p-7">
           <h1 className="text-[20px] font-semibold tracking-tight text-primary">HORUS Studio</h1>
           <p className="mt-1.5 text-[14px] text-secondary">Enter the bearer token printed by `horus` in your terminal.</p>
           <div className="mt-5 flex gap-2.5">
@@ -314,22 +386,11 @@ export function App() {
               value={tokenDraft}
               onChange={(e) => setTokenDraft(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && tokenDraft.trim()) {
-                  saveToken(tokenDraft.trim());
-                  setToken(tokenDraft.trim());
-                  setSseState("reconnecting");
-                }
+                if (e.key === "Enter") acceptToken(tokenDraft);
               }}
               placeholder="Paste bearer token"
             />
-            <Button
-              variant="primary"
-              onClick={() => {
-                saveToken(tokenDraft.trim());
-                setToken(tokenDraft.trim());
-                setSseState("reconnecting");
-              }}
-            >
+            <Button variant="primary" onClick={() => acceptToken(tokenDraft)}>
               Connect
             </Button>
           </div>
@@ -439,7 +500,7 @@ export function App() {
       if (res.ready) {
         toast.success("SITL & models ready", "Required standalone assets are verified.");
       } else {
-        toast.warning("Download finished with warnings", "Check System & Logs for missing assets.");
+        toast.warning("Download finished with warnings", "Check Status for missing assets.");
       }
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -497,6 +558,29 @@ export function App() {
 
   const running = sseState === "live" && studioStatus?.lifecycle === "running";
 
+  const handleUseDifferentToken = () => {
+    saveToken("");
+    setToken("");
+    setTokenDraft("");
+    setSseState("reconnecting");
+    setHasConnectedOnce(false);
+    setLandingDone(false);
+    setLandingReady(false);
+    setLandingStartedAt(Date.now());
+    setStudioStatus(null);
+  };
+
+  // Startup landing screen until the first live connection finishes loading,
+  // then a full connection-lost screen if that connection drops. The token
+  // screen (above) still takes precedence when there is no usable token.
+  const landingPhase = sseState === "live" ? (studioStatus ? 2 : 1) : 0;
+  if (!landingDone) {
+    return <LandingScreen phase={landingPhase} onUseDifferentToken={handleUseDifferentToken} />;
+  }
+  if (connectionLostVisible) {
+    return <ConnectionLostScreen onUseDifferentToken={handleUseDifferentToken} />;
+  }
+
   if (isPhone) {
     return (
       <PhoneView
@@ -534,7 +618,6 @@ export function App() {
 
   const linkDelayMs = studioStatus?.link_shaper.delay_ms ?? 0;
   const linkCut = Boolean(studioStatus?.link_shaper.link_cut);
-  const showDisconnectedBanner = sseState === "reconnecting" && hasConnectedOnce;
   const showOperatorLockBanner = Boolean(running && droneState?.operator_lock);
   const showLinkShaperBanner = Boolean(running && (linkCut || linkDelayMs > 0));
   const showBootstrapBanner = Boolean(bootstrapping && bootstrapProgress);
@@ -574,7 +657,7 @@ export function App() {
       {/* Grouped Left Sidebar */}
       <aside
         aria-label="HORUS Studio navigation"
-        className={`sticky top-0 hidden h-screen shrink-0 flex-col border-r border-border bg-surface transition-[width] duration-150 md:flex ${
+        className={`sticky top-0 hidden h-screen shrink-0 flex-col border-r border-border bg-sidebar transition-[width] duration-150 md:flex ${
           sidebarCollapsed ? "w-[64px]" : "w-[248px]"
         }`}
       >
@@ -589,7 +672,7 @@ export function App() {
               onClick={() => setNav("flight")}
               className="flex items-center gap-2.5 text-left cursor-pointer"
             >
-              <img src="/icon.svg" alt="" className="h-7 w-7 shrink-0 rounded-[7px]" />
+              <img src="/icon.svg" alt="" className="h-7 w-7 shrink-0 rounded-sm" />
               <span className="flex items-baseline gap-1.5">
                 <span className="text-[15.5px] font-semibold tracking-tight text-primary">HORUS</span>
                 <span className="text-[12.5px] text-muted">Studio</span>
@@ -600,7 +683,7 @@ export function App() {
             type="button"
             onClick={() => setSidebarCollapsed((c) => !c)}
             aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-[7px] text-secondary hover:bg-hover hover:text-primary cursor-pointer"
+            className="inline-flex h-8 w-8 items-center justify-center rounded-sm text-secondary hover:bg-hover hover:text-primary cursor-pointer"
           >
             <PanelLeft size={16} strokeWidth={1.7} />
           </button>
@@ -634,9 +717,9 @@ export function App() {
                     type="button"
                     onClick={() => setNav(item.id)}
                     title={sidebarCollapsed ? item.label : undefined}
-                    className={`flex items-center justify-between gap-2.5 rounded-[8px] px-3 py-2 text-[14px] font-medium transition-colors cursor-pointer ${
+                    className={`flex items-center justify-between gap-2.5 rounded-md px-3 py-2 text-[14px] font-medium transition-colors cursor-pointer ${
                       sidebarCollapsed ? "justify-center px-0" : ""
-                    } ${active ? "bg-raised text-primary" : "text-secondary hover:bg-hover hover:text-primary"}`}
+                    } ${active ? "bg-active text-primary" : "text-secondary hover:bg-hover hover:text-primary"}`}
                   >
                     <span className="flex min-w-0 items-center gap-3">
                       {item.icon}
@@ -673,7 +756,7 @@ export function App() {
                   title="Stop active session"
                   aria-label="Stop active session"
                   onClick={() => void handleStopSession()}
-                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-secondary hover:bg-hover hover:text-danger cursor-pointer"
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-sm text-secondary hover:bg-hover hover:text-danger cursor-pointer"
                 >
                   <Square size={12} />
                 </button>
@@ -695,7 +778,7 @@ export function App() {
               onClick={cycleTheme}
               title={`Theme: ${theme}`}
               aria-label={`Switch theme (current: ${theme})`}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-[7px] text-secondary hover:bg-hover hover:text-primary cursor-pointer"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-sm text-secondary hover:bg-hover hover:text-primary cursor-pointer"
             >
               <ThemeIcon size={15} />
             </button>
@@ -747,32 +830,18 @@ export function App() {
                 </dd>
               </div>
             </dl>
-            <button
-              type="button"
-              onClick={() => openSettings("engine")}
-              title="Click to switch Flight Control Engine in Settings"
-              className="hidden items-center gap-1.5 rounded-[6px] border border-border bg-surface px-2.5 py-1 text-[12px] font-medium text-secondary hover:border-border-strong hover:text-primary sm:inline-flex cursor-pointer"
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  (studioStatus?.autonomy?.control_system || autonomyStatus?.control_system) === "autonomy"
-                    ? "bg-emerald-500"
-                    : "bg-slate-400"
-                }`}
-              />
-              <span>
-                {(studioStatus?.autonomy?.control_system || autonomyStatus?.control_system) === "autonomy"
-                  ? `Autonomous Vision · ${
-                      (studioStatus?.autonomy?.environment_mode || autonomyStatus?.environment_mode) === "outdoor"
-                        ? "Outdoor"
-                        : "Indoor"
-                    }`
-                  : "Classic Mode"}
-              </span>
-            </button>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5 md:gap-2" role="group" aria-label="Emergency controls">
+            <Button
+              size="sm"
+              variant="primary"
+              disabled={!running}
+              title={running ? "Take off to 2 m" : "Start a session to enable takeoff"}
+              onClick={() => void manualMove("take_off", { altitude_m: 2.0, ttl_s: 90 })}
+            >
+              Take Off
+            </Button>
             <Button
               size="sm"
               variant="danger"
@@ -810,7 +879,7 @@ export function App() {
         {running && (
           <dl
             aria-label="Mobile live telemetry"
-            className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-surface px-3 py-1.5 font-mono text-[11.5px] text-secondary tabular-nums md:hidden"
+            className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-3 py-1.5 font-mono text-[11.5px] text-secondary tabular-nums md:hidden"
           >
             <span>
               <span className="text-muted">ALT </span>
@@ -841,19 +910,11 @@ export function App() {
           </dl>
         )}
 
-        {(showDisconnectedBanner ||
-          showOperatorLockBanner ||
+        {(showOperatorLockBanner ||
           showLinkShaperBanner ||
           showBootstrapBanner ||
           Boolean(persistentError)) && (
           <div className="sticky top-14 z-20 shrink-0">
-            {showDisconnectedBanner && (
-              <StatusBanner
-                tone="warning"
-                title="HORUS Studio disconnected"
-                detail="The backend server stopped or restarted. Run `horus` in your terminal to reconnect."
-              />
-            )}
             {showOperatorLockBanner && (
               <StatusBanner
                 tone="danger"
@@ -902,7 +963,7 @@ export function App() {
         >
           {nav === "flight" &&
             (!hasActiveSession ? (
-              <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col justify-center gap-6 px-5 py-9 sm:px-6 sm:py-10">
+              <div className="mx-auto flex w-full max-w-5xl flex-1 flex-col justify-center gap-6 px-5 py-9 sm:px-6 sm:py-10">
                 <div>
                   <h1 className="text-[24px] font-semibold tracking-tight text-primary">Ready to fly</h1>
                   <p className="mt-1.5 text-[14.5px] text-secondary">
@@ -935,15 +996,15 @@ export function App() {
                     AI &amp; Vision Settings
                   </Button>
                   <Button variant="ghost" onClick={() => setNav("system")}>
-                    System &amp; Logs ({readyCoreCapsCount}/{coreCaps.length || 3})
+                    Status ({readyCoreCapsCount}/{coreCaps.length || 3})
                   </Button>
                 </div>
               </div>
             ) : (
               <div className="grid min-h-0 flex-1 lg:grid-cols-[minmax(0,1.55fr)_minmax(360px,1fr)] lg:overflow-hidden">
                 {/* Left Unified Stage */}
-                <div className="flex min-h-0 min-w-0 flex-col overflow-hidden border-b border-border lg:border-r lg:border-b-0">
-                  <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border bg-surface px-5">
+                <div className="flex min-h-0 min-w-0 flex-col overflow-hidden border-b border-border/70 lg:border-r lg:border-b-0">
+                  <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border/70 bg-surface px-5">
                     <div className="flex gap-6" role="tablist" aria-label="Flight stage view">
                       {(
                         [
@@ -1016,7 +1077,7 @@ export function App() {
 
                 {/* Right Flight Control Panel: Mission | Manual | Status | Settings */}
                 <div className="flex min-h-[440px] flex-col bg-surface lg:min-h-0 lg:overflow-hidden">
-                  <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4">
+                  <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border/70 px-4">
                     <div className="flex gap-5" role="tablist" aria-label="Flight control panel">
                       <button
                         type="button"

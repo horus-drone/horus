@@ -5,11 +5,11 @@ import { SceneVisual, type SceneVisualVariant } from "./SceneVisual";
 import { Button } from "./common/Button";
 import { Input, StatusBadge } from "./common/Surface";
 
-const SCENE_TAG: Record<string, { variant: SceneVisualVariant; tag: string }> = {
-  indoor_sar: { variant: "indoor_sar", tag: "Indoor" },
-  forest_sar: { variant: "forest_sar", tag: "Outdoor" },
-  urban_plaza: { variant: "urban_plaza", tag: "Outdoor" },
-  procedural: { variant: "procedural", tag: "Seeded" },
+const SCENE_VARIANT: Record<string, SceneVisualVariant> = {
+  indoor_sar: "indoor_sar",
+  forest_sar: "forest_sar",
+  urban_plaza: "urban_plaza",
+  procedural: "procedural",
 };
 
 export const DEFAULT_BUILTIN_SCENES: SceneInfo[] = [
@@ -78,22 +78,22 @@ export function SceneCard({
   onSeedChange,
   onLaunch,
 }: SceneCardProps) {
-  const visual = SCENE_TAG[scene.name] || { variant: "procedural" as const, tag: "World" };
+  const visual = SCENE_VARIANT[scene.name] ?? "procedural";
 
   return (
-    <article className="group flex flex-col overflow-hidden rounded-[12px] border border-border bg-surface transition-colors hover:border-border-strong">
-      <SceneVisual variant={visual.variant} tag={visual.tag} active={isCurrent} />
+    <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+      <SceneVisual variant={visual} />
 
-      <div className="flex flex-1 flex-col justify-between gap-4 p-5">
+      <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
         <div>
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-[16px] font-semibold tracking-tight text-primary">{scene.title}</h3>
+            <h3 className="text-[15px] font-semibold tracking-tight text-primary">{scene.title}</h3>
             {isCurrent && <StatusBadge tone="ok">Running</StatusBadge>}
           </div>
-          <p className="mt-1.5 text-[13.5px] leading-relaxed text-secondary">{scene.subtitle}</p>
+          <p className="mt-1 text-[13px] leading-relaxed text-secondary">{scene.subtitle}</p>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-3">
           {scene.name === "procedural" ? (
             <label className="flex items-center gap-2 text-[13px] text-secondary">
               Seed
@@ -154,7 +154,7 @@ export function BuiltinScenesGrid({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="grid gap-5 sm:grid-cols-2">
+      <div className="grid gap-4 sm:grid-cols-2">
         {visibleScenes.map((sc) => (
           <SceneCard
             key={sc.name}

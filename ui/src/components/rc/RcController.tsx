@@ -39,6 +39,8 @@ export interface RcControllerProps {
   onCommand: (cmd: RcCommand) => Promise<boolean>;
   onTakeOff: () => void;
   onEmergency: (action: EmergencyAction) => void;
+  /** Hide the Land button. Used in the Flight Deck Manual tab, where the header LAND button is the same operator emergency. */
+  hideLandButton?: boolean;
   showCameraAligned?: { checked: boolean; disabled: boolean; onChange: (v: boolean) => void };
 }
 
@@ -76,6 +78,7 @@ export function RcController({
   onCommand,
   onTakeOff,
   onEmergency,
+  hideLandButton = false,
   showCameraAligned,
 }: RcControllerProps) {
   const [speed, setSpeed] = useState<SpeedSetting>("medium");
@@ -251,7 +254,7 @@ export function RcController({
   const disabledSticks = !running;
 
   return (
-    <div className="flex flex-col gap-3 rounded-[10px] border border-border bg-canvas p-3.5">
+    <div className="flex flex-col gap-3 rounded-lg border border-border bg-canvas p-3.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap gap-2">
           <Button size="sm" variant="primary" disabled={!running} onClick={() => latest.current.onTakeOff()}>
@@ -260,11 +263,13 @@ export function RcController({
           <Button size="sm" disabled={!running} onClick={() => emergencyNow("hold")}>
             Hold
           </Button>
-          <Button size="sm" variant="danger" disabled={!running} onClick={() => emergencyNow("land")}>
-            Land
-          </Button>
+          {!hideLandButton && (
+            <Button size="sm" variant="danger" disabled={!running} onClick={() => emergencyNow("land")}>
+              Land
+            </Button>
+          )}
         </div>
-        <div role="radiogroup" aria-label="Speed" className="flex overflow-hidden rounded-[8px] border border-border">
+        <div role="radiogroup" aria-label="Speed" className="flex overflow-hidden rounded-md border border-border">
           {SPEED_OPTIONS.map((o) => (
             <button
               key={o.value}

@@ -533,7 +533,7 @@ export function FlightControlEngineSection({
     <div id="settings-engine" className="scroll-mt-20 flex flex-col gap-6">
       <Section
         title="Flight Control Engine"
-        description="Choose how HORUS flies missions underneath your AI Pilot or external MCP agent (Claude Code, Codex, Cursor). This setting is independent from AI Pilot above/below."
+        description="How the drone is flown underneath whichever AI is in charge (the built-in pilot or an external MCP agent). Classic Mode flies one move at a time under direct AI control. Autonomous Vision Mode locks onto a target and closes the distance itself, using the Visual Spotter and tracker configured below. This choice is separate from the AI provider settings in AI Pilot."
         action={
           <StatusBadge tone={controlSystem === "autonomy" ? "ok" : "neutral"}>
             {controlSystem === null
@@ -544,14 +544,20 @@ export function FlightControlEngineSection({
           </StatusBadge>
         }
       >
-        <div className="flex flex-col gap-5 rounded-[10px] border border-border bg-surface p-5">
+        <div className="flex flex-col gap-5 rounded-lg border border-border bg-surface p-5">
+          <div>
+            <h3 className="text-[14px] font-semibold text-primary">Flight mode</h3>
+            <p className="mt-1 text-[12.5px] text-secondary">
+              Pick one mode below. You can switch any time; the new mode applies to the next mission.
+            </p>
+          </div>
           <div className="grid gap-4 md:grid-cols-2">
             {/* Classic Agent Mode Card */}
             <button
               type="button"
               onClick={() => void handleSelectEngine("classic")}
               disabled={controlSystem === null || switchingMode !== null}
-              className={`flex flex-col items-start gap-2.5 rounded-[10px] border p-4 text-left transition-colors ${
+              className={`flex flex-col items-start gap-2.5 rounded-lg border p-4 text-left transition-colors ${
                 controlSystem === null ? "cursor-wait opacity-80" : "cursor-pointer"
               } ${
                 controlSystem === "classic"
@@ -596,7 +602,7 @@ export function FlightControlEngineSection({
               type="button"
               onClick={() => void handleSelectEngine("autonomy")}
               disabled={controlSystem === null || switchingMode !== null || !allPrereqsReady}
-              className={`flex flex-col items-start gap-2.5 rounded-[10px] border p-4 text-left transition-colors ${
+              className={`flex flex-col items-start gap-2.5 rounded-lg border p-4 text-left transition-colors ${
                 controlSystem === null
                   ? "cursor-wait opacity-80"
                   : !allPrereqsReady
@@ -636,7 +642,7 @@ export function FlightControlEngineSection({
                 )}
               </p>
               <div className="flex flex-wrap gap-1.5 pt-1">
-                <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-blue-600 dark:text-blue-400">
+                <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-accent">
                   20 Hz Flight Loop
                 </span>
                 <span className="rounded bg-surface px-2 py-0.5 text-[11px] font-medium text-secondary">
@@ -655,15 +661,17 @@ export function FlightControlEngineSection({
           </div>
 
           {!allPrereqsReady && (
-            <div className="rounded-[8px] border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[12.5px] text-amber-800 dark:text-amber-300">
+            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-[12.5px] text-amber-800 dark:text-amber-300">
               Autonomous Vision Mode prerequisites are incomplete. Check the readiness checklist below before enabling it.
             </div>
           )}
 
+        </div>
+
           {controlSystem === "autonomy" && (
-            <div className="flex flex-col gap-5 border-t border-border pt-4">
-              {/* Sub-section 1: Visual Spotter Provider + Config */}
-              <div className="flex flex-col gap-3">
+            <div className="mt-4 flex flex-col gap-4">
+              {/* Visual Spotter (own card) */}
+              <div className="flex flex-col gap-3 rounded-lg border border-border bg-surface p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <KeyRound size={15} className="text-secondary" />
@@ -673,8 +681,13 @@ export function FlightControlEngineSection({
                   </div>
                   <StatusBadge tone={badge.tone}>{badge.label}</StatusBadge>
                 </div>
+                <p className="text-[12.5px] text-secondary">
+                  Who finds the target in Autonomous Vision Mode, and how its position is
+                  measured. The AI agent itself is recommended; cloud and local spotters are
+                  optional alternatives.
+                </p>
 
-                <div className="grid gap-4 md:grid-cols-[260px_1fr]">
+                <div className="flex flex-col gap-2">
                   <Field label="Target Grounding Mode">
                     <Select
                       value={spotter}
@@ -698,7 +711,7 @@ export function FlightControlEngineSection({
                       <option value="local">Local VLM (PC, Optional Spotter)</option>
                     </Select>
                   </Field>
-                  <div className="flex items-end pb-1 text-[12.5px] text-secondary">
+                  <div className="text-[12.5px] text-secondary">
                     {spotter === "agent"
                       ? usesGameTruth
                         ? "Your multimodal AI Pilot or external MCP agent inspects clean 0.0..1.0 coordinate frames and locks GTA game-truth entities via lock_target()."
@@ -716,7 +729,7 @@ export function FlightControlEngineSection({
                     <p className="text-[13px] font-medium text-primary">Game truth (GTA)</p>
                   </Field>
                 ) : (
-                  <div className="grid gap-4 md:grid-cols-[260px_1fr]">
+                  <div className="flex flex-col gap-2">
                     <Field label="SAM 2.1 Tracker Model">
                       <Select
                         value={sam2Size}
@@ -735,7 +748,7 @@ export function FlightControlEngineSection({
                         <option value="sam2.1-hiera-base-plus">sam2.1-hiera-base-plus (Highest Accuracy)</option>
                       </Select>
                     </Field>
-                    <div className="flex items-end pb-1 text-[12.5px] text-secondary">
+                    <div className="text-[12.5px] text-secondary">
                       DAM4SAM runs SAM 2.1 mask propagation with Distractor-Aware and Recent Appearance
                       memory and pauses cleanly when a target leaves the camera view.
                     </div>
@@ -743,7 +756,7 @@ export function FlightControlEngineSection({
                 )}
 
                 {spotter === "agent" ? (
-                  <div className="flex flex-col gap-2 rounded-[8px] border border-border bg-canvas px-4 py-3 text-[12.5px] text-secondary">
+                  <div className="flex flex-col gap-2 rounded-md border border-border bg-canvas px-4 py-3 text-[12.5px] text-secondary">
                     <div className="font-medium text-primary">Direct Agent Coordinate Grounding Active</div>
                     <p>
                       Snapshots from <code className="font-mono text-primary">capture_snapshot</code>,{" "}
@@ -768,16 +781,16 @@ export function FlightControlEngineSection({
                     </p>
                   </div>
                 ) : spotter === "local" ? (
-                  <div className="flex flex-col gap-4 rounded-[8px] border border-border bg-canvas p-4">
+                  <div className="flex flex-col gap-4 rounded-md border border-border bg-canvas p-4">
                     <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="inline-flex rounded-[8px] border border-border bg-surface p-1">
+                      <div className="inline-flex rounded-md border border-border bg-surface p-1">
                         <button
                           type="button"
                           onClick={() => {
                             setLocalMode("managed");
                             void persistLocalSpotter({ mode: "managed" });
                           }}
-                          className={`rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                          className={`rounded-sm px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                             localMode === "managed"
                               ? "bg-accent text-on-accent shadow-xs"
                               : "text-secondary hover:text-primary"
@@ -791,7 +804,7 @@ export function FlightControlEngineSection({
                             setLocalMode("external");
                             void persistLocalSpotter({ mode: "external" });
                           }}
-                          className={`rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+                          className={`rounded-sm px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                             localMode === "external"
                               ? "bg-accent text-on-accent shadow-xs"
                               : "text-secondary hover:text-primary"
@@ -851,7 +864,7 @@ export function FlightControlEngineSection({
                         </div>
 
                         {selectedDirInfo ? (
-                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-border bg-surface px-3 py-2 text-[12px]">
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border border-border bg-surface px-3 py-2 text-[12px]">
                             <span className="font-mono text-primary">
                               llama.cpp (managed :8081) | GGUF: {selectedDirInfo.model_file} | mmproj:{" "}
                               {selectedDirInfo.mmproj_file || "MISSING"}
@@ -863,7 +876,7 @@ export function FlightControlEngineSection({
                         ) : null}
 
                         {(!selectedDirInfo?.ready || !localInfo?.llama_server_ready) && (
-                          <div className="rounded-[6px] border border-border bg-surface px-3 py-2 text-[12px] text-secondary">
+                          <div className="rounded-sm border border-border bg-surface px-3 py-2 text-[12px] text-secondary">
                             Built-in mode uses <code className="font-mono text-primary">llama.cpp</code> (
                             <code className="font-mono text-primary">llama-server</code>) exclusively. Run:{" "}
                             <code className="font-mono text-primary">
@@ -1011,7 +1024,7 @@ export function FlightControlEngineSection({
                     )}
 
                     {activeKeyStatus?.configured && activeKeyStatus.masked_key && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border bg-canvas px-3 py-2 text-[12.5px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-canvas px-3 py-2 text-[12.5px]">
                         <span className="font-mono text-primary">
                           Saved {spotter === "moondream" ? "Moondream" : "Gemini"} key: {activeKeyStatus.masked_key}
                         </span>
@@ -1076,7 +1089,7 @@ export function FlightControlEngineSection({
 
                 {testResult && (
                   <div
-                    className={`rounded-[8px] border px-3.5 py-2.5 text-[12.5px] ${
+                    className={`rounded-md border px-3.5 py-2.5 text-[12.5px] ${
                       testResult.ok
                         ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                         : "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300"
@@ -1097,43 +1110,43 @@ export function FlightControlEngineSection({
                 )}
 
                 {spotter === "moondream" && (
-                  <details className="rounded-[8px] border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
-                    <summary className="cursor-pointer select-none font-medium text-primary">
-                      How to get a Moondream Cloud key
-                    </summary>
+                  <div className="rounded-md border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
+                    <div className="font-medium text-primary">How to get a Moondream Cloud key</div>
                     <ol className="mt-2 list-decimal space-y-1 pl-5">
                       <li>Sign in at <code className="font-mono">console.moondream.ai</code>.</li>
                       <li>Open API Keys and create a new token.</li>
                       <li>Paste the key above and click <strong>Save Key</strong>.</li>
                       <li>Click <strong>Test Connection</strong> to verify access to <code className="font-mono">moondream3.1-9B-A2B</code>.</li>
                     </ol>
-                  </details>
+                  </div>
                 )}
 
                 {spotter === "gemini" && (
-                  <details className="rounded-[8px] border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
-                    <summary className="cursor-pointer select-none font-medium text-primary">
-                      How to get a Gemini Robotics-ER 2 key
-                    </summary>
+                  <div className="rounded-md border border-border bg-canvas px-3.5 py-2.5 text-[12.5px] text-secondary">
+                    <div className="font-medium text-primary">How to get a Gemini Robotics-ER 2 key</div>
                     <ol className="mt-2 list-decimal space-y-1 pl-5">
                       <li>Open Google AI Studio and create a key for your project.</li>
                       <li>Paste it into <strong>Gemini Vision API Key</strong> above (or AI Pilot Settings).</li>
                       <li>Click <strong>Test Connection</strong> to verify <code className="font-mono">gemini-robotics-er-2-preview</code> on <code className="font-mono">v1beta</code>.</li>
                       <li>If you see <strong>restricted_key</strong> (HTTP 403), allow Generative Language API in Cloud Console.</li>
                     </ol>
-                  </details>
+                  </div>
                 )}
               </div>
 
               {/* Sub-section 2: Environment Mode */}
-              <div className="flex flex-col gap-2.5 border-t border-border pt-4">
+              <div className="flex flex-col gap-2.5 rounded-lg border border-border bg-surface p-5">
                 <span className="text-[14px] font-semibold text-primary">Environment Profile</span>
+                <p className="text-[12.5px] text-secondary">
+                  Flight limits tuned for the space. Indoor is slower with earlier obstacle
+                  braking for tight rooms; Outdoor allows faster flight in open space.
+                </p>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <button
                     type="button"
                     disabled={switchingEnv !== null}
                     onClick={() => void handleSelectEnv("indoor")}
-                    className={`rounded-[8px] border p-3.5 text-left transition-colors cursor-pointer ${
+                    className={`rounded-md border p-3.5 text-left transition-colors cursor-pointer ${
                       envMode === "indoor"
                         ? "border-accent bg-canvas ring-1 ring-accent"
                         : "border-border bg-canvas hover:border-border-strong"
@@ -1148,7 +1161,7 @@ export function FlightControlEngineSection({
                     type="button"
                     disabled={switchingEnv !== null}
                     onClick={() => void handleSelectEnv("outdoor")}
-                    className={`rounded-[8px] border p-3.5 text-left transition-colors cursor-pointer ${
+                    className={`rounded-md border p-3.5 text-left transition-colors cursor-pointer ${
                       envMode === "outdoor"
                         ? "border-accent bg-canvas ring-1 ring-accent"
                         : "border-border bg-canvas hover:border-border-strong"
@@ -1163,15 +1176,17 @@ export function FlightControlEngineSection({
               </div>
 
               {/* Readiness Checklist */}
-              <details className="rounded-[8px] border border-border bg-canvas px-3.5 py-2.5 text-[13px]" open>
-                <summary className="cursor-pointer select-none font-medium text-primary">
-                  Autonomous Vision Readiness Checklist
-                </summary>
+              <div className="rounded-lg border border-border bg-surface p-5 text-[13px]">
+                <div className="font-medium text-primary">Autonomous Vision Readiness Checklist</div>
+                <p className="mt-1 text-[12.5px] text-secondary">
+                  Everything Autonomous Vision needs before it can fly. Green items are ready;
+                  amber items need attention first.
+                </p>
                 <div className="mt-3 grid gap-2 sm:grid-cols-2">
                   {readinessItems.map((item) => (
                     <div
                       key={item.id}
-                      className="flex items-start gap-2 rounded-[6px] border border-border bg-surface px-3 py-2"
+                      className="flex items-start gap-2 py-1"
                     >
                       {item.ok ? (
                         <CheckCircle2 size={15} className="mt-0.5 shrink-0 text-emerald-500" />
@@ -1186,7 +1201,7 @@ export function FlightControlEngineSection({
                       </div>
                     </div>
                   ))}
-                  <div className="flex items-start gap-2 rounded-[6px] border border-border bg-surface px-3 py-2">
+                  <div className="flex items-start gap-2 py-1">
                     <CheckCircle2
                       size={15}
                       className={`mt-0.5 shrink-0 ${rangeActive ? "text-emerald-500" : "text-amber-500"}`}
@@ -1198,7 +1213,7 @@ export function FlightControlEngineSection({
                       </div>
                     </div>
                   </div>
-                  <div className="flex items-start gap-2 rounded-[6px] border border-border bg-surface px-3 py-2">
+                  <div className="flex items-start gap-2 py-1">
                     <CheckCircle2
                       size={15}
                       className={`mt-0.5 shrink-0 ${
@@ -1213,80 +1228,106 @@ export function FlightControlEngineSection({
                     </div>
                   </div>
                 </div>
-              </details>
+              </div>
 
-              {/* Collapsible Advanced Autonomous Vision Limits */}
-              <details className="rounded-[8px] border border-border bg-canvas px-3.5 py-2.5 text-[13px] text-secondary">
-                <summary className="cursor-pointer select-none font-medium text-primary">
-                  Advanced Autonomous Vision Limits
-                </summary>
-                <div className="mt-3 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                  <Field label="Max Spotter Calls / Skill" hint="1 to 50 (default 8)">
-                    <Input
-                      type="number"
-                      min={1}
-                      max={50}
-                      value={maxSkillCalls}
-                      onChange={(e) => setMaxSkillCalls(Number(e.target.value))}
-                    />
-                  </Field>
-                  <Field label="Max Spotter Calls / Mission" hint="1 to 200 (default 25)">
-                    <Input
-                      type="number"
-                      min={1}
-                      max={200}
-                      value={maxMissionCalls}
-                      onChange={(e) => setMaxMissionCalls(Number(e.target.value))}
-                    />
-                  </Field>
-                  <Field label="Re-anchor Cooldown (s)" hint="1 to 60s (default 6s)">
-                    <Input
-                      type="number"
-                      min={1}
-                      max={60}
-                      value={reanchorCooldownS}
-                      onChange={(e) => setReanchorCooldownS(Number(e.target.value))}
-                    />
-                  </Field>
-                  <Field label="Mid-flight Verify (s)" hint="0 disables (default 10s)">
-                    <Input
-                      type="number"
-                      min={0}
-                      max={120}
-                      value={verifyIntervalS}
-                      onChange={(e) => setVerifyIntervalS(Number(e.target.value))}
-                    />
-                  </Field>
+              {/* Advanced Autonomous Vision Limits */}
+              <div className="rounded-lg border border-border bg-surface p-5 text-[13px] text-secondary">
+                <div className="font-medium text-primary">Advanced Autonomous Vision Limits</div>
+                <p className="mt-1 text-[12.5px]">
+                  Hard caps on how often the Visual Spotter may look, and how quickly it may
+                  re-check a target mid-flight. The defaults are a good starting point; raise
+                  them only if missions are running out of spotter calls.
+                </p>
+                <div className="mt-3 divide-y divide-border/70 border-y border-border/70">
+                  <div className="flex items-center justify-between gap-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-primary">Max Spotter Calls / Skill</div>
+                      <div className="text-[12px] text-muted">1 to 50 (default 8)</div>
+                    </div>
+                    <div className="w-32 shrink-0">
+                      <Input
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={maxSkillCalls}
+                        onChange={(e) => setMaxSkillCalls(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-primary">Max Spotter Calls / Mission</div>
+                      <div className="text-[12px] text-muted">1 to 200 (default 25)</div>
+                    </div>
+                    <div className="w-32 shrink-0">
+                      <Input
+                        type="number"
+                        min={1}
+                        max={200}
+                        value={maxMissionCalls}
+                        onChange={(e) => setMaxMissionCalls(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-primary">Re-anchor Cooldown (s)</div>
+                      <div className="text-[12px] text-muted">1 to 60s (default 6s)</div>
+                    </div>
+                    <div className="w-32 shrink-0">
+                      <Input
+                        type="number"
+                        min={1}
+                        max={60}
+                        value={reanchorCooldownS}
+                        onChange={(e) => setReanchorCooldownS(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-4 py-3">
+                    <div>
+                      <div className="text-[13px] font-medium text-primary">Mid-flight Verify (s)</div>
+                      <div className="text-[12px] text-muted">0 disables (default 10s)</div>
+                    </div>
+                    <div className="w-32 shrink-0">
+                      <Input
+                        type="number"
+                        min={0}
+                        max={120}
+                        value={verifyIntervalS}
+                        onChange={(e) => setVerifyIntervalS(Number(e.target.value))}
+                      />
+                    </div>
+                  </div>
                 </div>
                 <div className="mt-3 flex justify-end">
                   <Button size="sm" variant="primary" loading={savingLimits} onClick={() => void handleSaveLimits()}>
                     <Save size={13} /> Save Limits
                   </Button>
                 </div>
-              </details>
+              </div>
             </div>
           )}
 
           {/* Classic Mode Open-Vocab Grounder Sidecar (unified target grounding config) */}
-          <details
-            className="rounded-[8px] border border-border bg-canvas px-4 py-3 text-[13px] text-secondary"
-            open={controlSystem === "classic"}
-          >
-            <summary className="flex cursor-pointer select-none flex-wrap items-center justify-between gap-2 font-medium text-primary">
+          <div className="mt-4 rounded-lg border border-border bg-surface p-5 text-[13px] text-secondary">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-medium text-primary">
               <span>Classic Mode Open-Vocab Grounder (`horus-grounder`, Optional)</span>
               <StatusBadge tone={grounder?.running ? "ok" : "neutral"}>
                 {grounder?.running
                   ? `Running (PID ${grounder.pid}${grounder.backend ? ` | ${grounder.backend}` : ""})`
                   : "Stopped"}
               </StatusBadge>
-            </summary>
+            </div>
             <div className="mt-3 flex flex-col gap-4 border-t border-border pt-3">
               <p className="text-[12.5px] text-secondary">
-                Adds free-text open-vocab detection to Classic Agent Mode (`set_vocabulary` / Manual tab) alongside
-                YOLO. Autonomous Vision Mode uses the Visual Spotter configured above instead.
+                Optional add-on for Classic Mode only. It lets the pilot find things by free-text
+                description (for example, a red car) instead of only the fixed camera labels. It
+                runs as a separate service; Autonomous Vision Mode does not use it and relies on
+                the Visual Spotter above instead.
               </p>
               {grounderCap && (
-                <CapabilityRequirements cap={grounderCap} mode="inline" alwaysExpandWhenIncomplete={false} />
+                <CapabilityRequirements cap={grounderCap} mode="inline" alwaysExpandWhenIncomplete={false} forceExpanded />
               )}
               <div className="grid gap-4 sm:grid-cols-2">
                 <Field label="Detection Backend" hint="Cloud VLM needs no local GPU">
@@ -1305,15 +1346,17 @@ export function FlightControlEngineSection({
                   />
                 </Field>
               </div>
-              <details className="rounded-[8px] border border-border bg-surface px-3.5 py-2.5 text-[12px] text-secondary">
-                <summary className="cursor-pointer select-none font-medium text-primary">
-                  Offline Grounder Setup
-                </summary>
+              <div className="rounded-md border border-border bg-surface px-3.5 py-2.5 text-[12px] text-secondary">
+                <div className="font-medium text-primary">Offline Grounder Setup</div>
+                <div className="mt-1 text-[12.5px]">
+                  Only needed for fully offline free-text detection in Classic Mode. Cloud and
+                  local-model backends above do not need this install.
+                </div>
                 <div className="mt-2 flex flex-col gap-1.5">
                   <span>Install optional Torch/Transformers weights only for offline Classic open-vocab:</span>
                   <CopyCommand command='pip install -e ".[grounder]"' label="grounder extra" />
                 </div>
-              </details>
+              </div>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap gap-2">
                   <Button
@@ -1345,8 +1388,7 @@ export function FlightControlEngineSection({
                 </Button>
               </div>
             </div>
-          </details>
-        </div>
+          </div>
       </Section>
     </div>
   );

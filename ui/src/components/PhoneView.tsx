@@ -276,7 +276,7 @@ export function PhoneView({
         )}
       </main>
 
-      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-border bg-surface pb-[env(safe-area-inset-bottom,0px)]">
+      <nav className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-4 border-t border-border bg-sidebar pb-[env(safe-area-inset-bottom,0px)]">
         {[
           { id: "feed" as const, label: "Feed", icon: <MessageSquare size={17} /> },
           { id: "map" as const, label: "Map", icon: <MapIcon size={17} /> },
@@ -288,7 +288,7 @@ export function PhoneView({
             type="button"
             onClick={() => setTab(item.id)}
             className={`flex flex-col items-center justify-center gap-1 py-2.5 text-[12px] font-medium cursor-pointer ${
-              tab === item.id ? "text-primary" : "text-muted hover:text-secondary"
+              tab === item.id ? "text-accent" : "text-muted hover:text-secondary"
             }`}
           >
             {item.icon}

@@ -110,7 +110,7 @@ class StudioSettings:
     omp_thinking: str = ""
     default_scene: str = "indoor_sar"
     prefer_3d_view: bool = False
-    theme: str = "dark"
+    theme: str = "system"  # system | dark | light
     # Flight & Vision tuning applied to Studio-launched sessions
     flight_speed_m_s: float = 2.5
     vertical_speed_m_s: float = 1.5
@@ -218,7 +218,11 @@ class StudioSettings:
             omp_thinking=str(data.get("omp_thinking", "") or ""),
             default_scene=str(data.get("default_scene", "indoor_sar") or "indoor_sar"),
             prefer_3d_view=bool(data.get("prefer_3d_view", False)),
-            theme="light" if data.get("theme") == "light" else "dark",
+            theme=(
+                data.get("theme")
+                if data.get("theme") in {"light", "dark", "system"}
+                else "system"
+            ),
             flight_speed_m_s=_num("flight_speed_m_s", 2.5, 0.3, 12.0),
             vertical_speed_m_s=_num("vertical_speed_m_s", 1.5, 0.2, 3.0),
             turn_rate_deg_s=_num("turn_rate_deg_s", 45.0, 10.0, 120.0),

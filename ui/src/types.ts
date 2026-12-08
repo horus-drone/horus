@@ -378,7 +378,7 @@ export interface StudioSettingsData {
   omp_thinking: string;
   default_scene: string;
   prefer_3d_view: boolean;
-  theme: "dark" | "light";
+  theme: "dark" | "light" | "system";
   flight_speed_m_s: number;
   vertical_speed_m_s?: number;
   turn_rate_deg_s?: number;

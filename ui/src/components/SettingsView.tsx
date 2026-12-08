@@ -1,15 +1,21 @@
 import {
+  Bot,
   Check,
+  ChevronRight,
+  Compass,
   Copy,
   Globe,
   KeyRound,
+  type LucideIcon,
   Monitor,
   Moon,
   PlugZap,
   QrCode,
+  Search,
   Smartphone,
   Sun,
   Wifi,
+  X,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { horusApi } from "../api";
@@ -27,6 +33,7 @@ import type {
 import { FlightControlEngineSection } from "./FlightControlEngineSection";
 import { SystemPromptSection } from "./SystemPromptSection";
 import { Button } from "./common/Button";
+import { StatusDot } from "./common/StatusDot";
 import { CapabilityRequirements } from "./common/CapabilityRequirements";
 import { CopyCommand } from "./common/CopyCommand";
 import { ModelCombobox } from "./common/ModelCombobox";
@@ -35,9 +42,207 @@ import { useToast } from "./common/Toast";
 
 type ThemeMode = "system" | "dark" | "light";
 
-function scrollToSettingsSection(id: string) {
-  document.getElementById(`settings-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+/**
+ * Settings categories, following the Abogen web UI pattern: a left rail of
+ * categories with only the active one shown, plus instant search. Categories
+ * are grouped by task (what am I trying to do): General, Flight & Vision,
+ * AI Pilot, External Agents (connecting an external MCP agent is its own
+ * setup job, separate from configuring the built-in pilot), and Phone App.
+ * Category ids reuse SettingsTab so deep links (openSettings("mcp"), ...)
+ * land in the right place.
+ */
+type SettingsCategoryId = SettingsTab;
+
+function categoryForTab(tab: SettingsTab | undefined): SettingsCategoryId {
+  return tab ?? "general";
 }
+
+function scrollToSettingsId(id: string) {
+  document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+const SETTINGS_CATEGORIES: Array<{
+  id: SettingsCategoryId;
+  label: string;
+  description: string;
+  icon: LucideIcon;
+}> = [
+  {
+    id: "general",
+    label: "General",
+    description: "Theme and startup defaults: what HORUS Studio looks like and what it opens first when you launch a world.",
+    icon: Monitor,
+  },
+  {
+    id: "engine",
+    label: "Flight & Vision",
+    description: "How the drone is flown underneath the AI: the Flight Control Engine, the Visual Spotter that finds targets, and the optional Classic grounder.",
+    icon: Compass,
+  },
+  {
+    id: "ai",
+    label: "AI Providers",
+    description: "Built-in AI providers: pick the default, configure its model and key, set limits, and edit its system prompt.",
+    icon: Bot,
+  },
+  {
+    id: "mcp",
+    label: "MCP Setup",
+    description: "Connect an external AI agent (Claude Code, Codex, Cursor or any MCP client) so it can fly the drone instead of, or alongside, the built-in pilot.",
+    icon: PlugZap,
+  },
+  {
+    id: "phone",
+    label: "Phone App",
+    description: "Open HORUS Studio on your phone over local Wi-Fi or Tailscale, with a QR code for the link.",
+    icon: Smartphone,
+  },
+];
+
+/** Built-in AI providers shown as selectable rows in AI Providers. */
+const AI_PROVIDERS: Array<{ id: string; label: string; description: string }> = [
+  { id: "auto", label: "Auto-detect", description: "Chooses a configured provider from saved keys and environment variables." },
+  { id: "openai", label: "OpenAI", description: "Cloud models from OpenAI." },
+  { id: "anthropic", label: "Anthropic", description: "Cloud models from Anthropic (Claude)." },
+  { id: "gemini", label: "Google Gemini", description: "Cloud models from Google AI." },
+  { id: "openrouter", label: "OpenRouter", description: "Many cloud models behind one OpenAI-compatible API." },
+  { id: "groq", label: "Groq", description: "Fast cloud inference from Groq." },
+  { id: "custom", label: "Ollama / Custom OpenAI URL", description: "A local or self-hosted OpenAI-compatible server (Ollama, vLLM, proxies)." },
+  { id: "omp", label: "OMP / Pi Agent CLI", description: "Runs the omp or pi coding-agent CLI on this computer; no API key needed." },
+  { id: "claude-code", label: "Claude Code CLI", description: "Runs Claude Code on this computer using its own sign-in; no API key needed." },
+];
+
+interface ProviderDraft {
+  provider: string;
+  model: string;
+  baseUrl: string;
+  effort: string;
+  apiKey: string;
+  ompCommand: string;
+  ompModel: string;
+  ompThinking: string;
+  claudeCommand: string;
+  claudeEffort: string;
+}
+
+interface SettingsSearchEntry {
+  id: string;
+  categoryId: SettingsCategoryId;
+  title: string;
+  description: string;
+  keywords: string;
+  scrollToId?: string;
+}
+
+/** Jump-to-category search index, like Abogen's custom settings search items. */
+const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
+  {
+    id: "theme",
+    categoryId: "general",
+    title: "Theme",
+    description: "Dark, light, or match your system colour scheme.",
+    keywords: "theme dark light system appearance mode colour scheme",
+  },
+  {
+    id: "starting-world",
+    categoryId: "general",
+    title: "Starting World and Starting View",
+    description: "The 3D world suggested first, and whether a world opens on the camera feed or the 3D view.",
+    keywords: "starting world view startup default scene camera 3d spectator",
+  },
+  {
+    id: "flight-engine",
+    categoryId: "engine",
+    title: "Flight Control Engine",
+    description: "Classic Agent Mode or Autonomous Vision Mode, and its readiness checklist.",
+    keywords: "flight control engine classic autonomous vision mode dam4sam switch engine",
+  },
+  {
+    id: "visual-spotter",
+    categoryId: "engine",
+    title: "Visual Spotter (Target Grounding)",
+    description: "Grounding provider, SAM 2.1 tracker model, and depth options for Autonomous Vision.",
+    keywords: "visual spotter grounding sam tracker depth gemini local moondream agent lock target",
+  },
+  {
+    id: "autonomy-limits",
+    categoryId: "engine",
+    title: "Autonomous Vision Limits",
+    description: "Advanced approach limits and readiness checks for Autonomous Vision Mode.",
+    keywords: "autonomous limits readiness advanced approach rangefinder tof proximity",
+  },
+  {
+    id: "grounder",
+    categoryId: "engine",
+    title: "Classic Open-Vocab Grounder",
+    description: "The optional horus-grounder sidecar for free-text detection in Classic mode.",
+    keywords: "grounder grounding dino owlv2 open vocab sidecar vocabulary yolo set_vocabulary",
+  },
+  {
+    id: "ai-provider",
+    categoryId: "ai",
+    title: "AI Provider and Model",
+    description: "Pick the provider and model (or your own omp / Claude binary), server URL, and thinking effort.",
+    keywords: "provider model openai anthropic gemini openrouter custom ollama omp claude code binary effort base url",
+  },
+  {
+    id: "ai-key",
+    categoryId: "ai",
+    title: "AI API Key",
+    description: "The provider API key. It stays on this computer and is never shown again.",
+    keywords: "api key secret token apikey credential password",
+  },
+  {
+    id: "ai-limits",
+    categoryId: "ai",
+    title: "AI Pilot Limits",
+    description: "Max output tokens, turn timeout, and max agent turns per mission.",
+    keywords: "limits tokens timeout turns max output agent turns",
+  },
+  {
+    id: "ai-system-prompt",
+    categoryId: "ai",
+    scrollToId: "settings-prompt",
+    title: "AI Pilot System Prompt",
+    description: "The custom system instructions for the Classic and Autonomous pilots.",
+    keywords: "system prompt custom instructions pilot prompt classic autonomy",
+  },
+  {
+    id: "mcp-snippets",
+    categoryId: "mcp",
+    title: "Connect External Agents (MCP)",
+    description: "Copyable config and CLI snippets for Claude Code, Codex, Cursor, and other MCP agents.",
+    keywords: "mcp external agent claude codex cursor snippet config cli connect endpoint drone board",
+  },
+  {
+    id: "mcp-token",
+    categoryId: "mcp",
+    title: "Bearer Token in Snippets",
+    description: "Choose whether copyable MCP snippets embed the persistent bearer token.",
+    keywords: "bearer token include embed snippet secret",
+  },
+  {
+    id: "phone-qr",
+    categoryId: "phone",
+    title: "Phone App Link and QR Code",
+    description: "Open HORUS Studio on your phone: active link, QR code, and copyable URL.",
+    keywords: "phone qr code url mobile pwa home screen companion",
+  },
+  {
+    id: "phone-lan",
+    categoryId: "phone",
+    title: "Phone by Local Wi-Fi (LAN)",
+    description: "Offline field mode over Wi-Fi or hotspot with a built-in HTTPS certificate.",
+    keywords: "lan wifi wi-fi hotspot offline local certificate phone --lan",
+  },
+  {
+    id: "phone-tailscale",
+    categoryId: "phone",
+    title: "Phone by Tailscale (Remote)",
+    description: "Reach your phone app from anywhere over your private Tailscale tailnet.",
+    keywords: "tailscale remote serve magicdns https certs cellular phone --phone",
+  },
+];
 
 interface Props {
   focusSection?: SettingsTab;
@@ -70,6 +275,22 @@ export function SettingsView({
   const [defaultScene, setDefaultScene] = useState("indoor_sar");
   const [prefer3dView, setPrefer3dView] = useState(false);
   const [generalSaveState, setGeneralSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>(() =>
+    categoryForTab(focusSection)
+  );
+  const [searchQuery, setSearchQuery] = useState("");
+  const [providerDialogOpen, setProviderDialogOpen] = useState(false);
+  const [dialogProvider, setDialogProvider] = useState<string | null>(null);
+  const [providerDraft, setProviderDraft] = useState<ProviderDraft | null>(null);
+  const providerDialogRef = useRef<HTMLDialogElement>(null);
+  const settingsTopRef = useRef<HTMLDivElement>(null);
+
+  const selectCategory = (next: SettingsCategoryId) => {
+    setActiveCategory(next);
+    window.requestAnimationFrame(() => {
+      settingsTopRef.current?.scrollIntoView({ block: "start" });
+    });
+  };
   const generalSavedTimerRef = useRef<number | null>(null);
   const generalSaveSeqRef = useRef(0);
 
@@ -135,7 +356,10 @@ export function SettingsView({
 
   useEffect(() => {
     if (!focusSection || focusNonce <= 0) return;
-    scrollToSettingsSection(focusSection);
+    selectCategory(categoryForTab(focusSection));
+    setSearchQuery("");
+    // selectCategory is stable enough for this one-shot deep-link scroll.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focusSection, focusNonce]);
 
   useEffect(() => {
@@ -275,7 +499,7 @@ export function SettingsView({
         const updated = await horusApi.putStudioSettings(token, {
           default_scene: nextScene,
           prefer_3d_view: nextPrefer3d,
-          theme: nextTheme === "light" ? "light" : "dark",
+          theme: nextTheme,
         });
         if (seq !== generalSaveSeqRef.current) return;
         setView(updated);
@@ -395,6 +619,100 @@ export function SettingsView({
     void persistAiSettings({ provider: nextProvider, model: nextModel, apiKey: "" });
   };
 
+  const handleConfigureProvider = (nextProvider: string) => {
+    setDialogProvider(nextProvider);
+    setProviderDraft(
+      nextProvider === provider
+        ? {
+            provider: nextProvider,
+            model,
+            baseUrl,
+            effort,
+            apiKey: apiKeyInput,
+            ompCommand,
+            ompModel,
+            ompThinking,
+            claudeCommand,
+            claudeEffort,
+          }
+        : {
+            provider: nextProvider,
+            model: draftModelsRef.current[nextProvider] ?? "",
+            baseUrl: "",
+            effort: "",
+            apiKey: "",
+            ompCommand,
+            ompModel,
+            ompThinking,
+            claudeCommand,
+            claudeEffort,
+          }
+    );
+    setProviderDialogOpen(true);
+    void fetchProviderModels(
+      nextProvider,
+      nextProvider === provider ? baseUrl : "",
+      nextProvider === provider ? apiKeyInput : ""
+    );
+  };
+
+  const handleProviderDialogDone = () => {
+    if (!providerDraft || !dialogProvider) return;
+    const draft = providerDraft;
+    draftModelsRef.current[dialogProvider] = draft.model;
+    setProvider(dialogProvider);
+    setModel(draft.model);
+    setBaseUrl(draft.baseUrl);
+    setEffort(draft.effort);
+    setOmpCommand(draft.ompCommand);
+    setOmpModel(draft.ompModel);
+    setOmpThinking(draft.ompThinking);
+    setClaudeCommand(draft.claudeCommand);
+    setClaudeEffort(draft.claudeEffort);
+    setApiKeyInput("");
+    aiDraftRef.current = {
+      ...aiDraftRef.current,
+      provider: dialogProvider,
+      model: draft.model,
+      baseUrl: draft.baseUrl,
+      effort: draft.effort,
+      ompCommand: draft.ompCommand,
+      ompModel: draft.ompModel,
+      ompThinking: draft.ompThinking,
+      claudeCommand: draft.claudeCommand,
+      claudeEffort: draft.claudeEffort,
+      apiKey: draft.apiKey,
+    };
+    void persistAiSettings({
+      provider: dialogProvider,
+      model: draft.model,
+      baseUrl: draft.baseUrl,
+      effort: draft.effort,
+      ompCommand: draft.ompCommand,
+      ompModel: draft.ompModel,
+      ompThinking: draft.ompThinking,
+      claudeCommand: draft.claudeCommand,
+      claudeEffort: draft.claudeEffort,
+      apiKey: draft.apiKey,
+    });
+    setProviderDialogOpen(false);
+    setProviderDraft(null);
+    setDialogProvider(null);
+  };
+
+  const handleProviderDialogCancel = () => {
+    setProviderDialogOpen(false);
+    setProviderDraft(null);
+    setDialogProvider(null);
+  };
+
+  useEffect(() => {
+    const dialog = providerDialogRef.current;
+    if (!dialog) return;
+    if (providerDialogOpen && !dialog.open) dialog.showModal();
+    else if (!providerDialogOpen && dialog.open) dialog.close();
+  }, [providerDialogOpen]);
+
   const handleSelectModel = (nextModel: string) => {
     setModel(nextModel);
     draftModelsRef.current[provider] = nextModel;
@@ -443,7 +761,6 @@ export function SettingsView({
       .catch(() => {});
   };
 
-  const agentsCap = caps.find((c) => c.id === "agents");
   const grounderCap = caps.find((c) => c.id === "grounder");
   const phoneCap = caps.find((c) => c.id === "phone_pwa");
 
@@ -452,14 +769,177 @@ export function SettingsView({
   const qrRows = phoneUrl ? buildQrMatrix(phoneUrl) : [];
   const hasLiveMcpSession = Boolean(mcpConfigs?.live_session);
 
+  const searchTerms = searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const searchResults =
+    searchTerms.length === 0
+      ? []
+      : SETTINGS_SEARCH_INDEX.filter((entry) => {
+          const categoryLabel =
+            SETTINGS_CATEGORIES.find((c) => c.id === entry.categoryId)?.label ?? "";
+          const hay = [entry.title, entry.description, categoryLabel, entry.keywords]
+            .join(" ")
+            .toLowerCase();
+          return searchTerms.every((term) => hay.includes(term));
+        });
+  const isSearching = searchQuery.trim().length > 0;
+  const activeCategoryMeta =
+    SETTINGS_CATEGORIES.find((c) => c.id === activeCategory) ?? SETTINGS_CATEGORIES[0];
+  const resolvedProvider =
+    view?.ai_status?.effective_provider || view?.ai_status?.provider || "";
+  const resolvedProviderLabel =
+    AI_PROVIDERS.find((p) => p.id === resolvedProvider)?.label ?? "";
+  const activeProviderLabel =
+    AI_PROVIDERS.find((p) => p.id === provider)?.label ?? provider;
+  const dialogProviderLabel =
+    AI_PROVIDERS.find((p) => p.id === dialogProvider)?.label ?? dialogProvider ?? "";
+  const dialogSecretKey = dialogProvider ? secretKeyForProvider(dialogProvider) : null;
+  const resolvedEnvKey = resolvedProvider ? secretKeyForProvider(resolvedProvider) : null;
+  const resolvedHasSavedKey = Boolean(
+    resolvedEnvKey && view?.secrets_configured?.[resolvedEnvKey]
+  );
+
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-col gap-10 px-6 py-8">
+    <div ref={settingsTopRef} className="mx-auto flex w-full max-w-6xl scroll-mt-14 flex-col gap-6 px-4 py-8 sm:px-6">
       <PageHeader
         title="Settings"
-        description="Choose the Flight Control Engine, configure your AI Pilot, and connect external MCP agents."
+        description="Theme and startup, flight and vision, AI providers, MCP setup, and the phone app. Pick a category on the left, or search for a setting."
       />
 
-      {/* 1. FLIGHT CONTROL ENGINE (Layer 2 + Unified Target Grounding) */}
+      {/* Instant settings search (Abogen pattern): results jump to their category. */}
+      <div className="flex h-11 items-center gap-2.5 rounded-lg border border-border bg-canvas px-3.5 transition-colors hover:border-border-strong focus-within:border-accent">
+        <Search size={16} className="shrink-0 text-muted" />
+        <input
+          value={searchQuery}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          placeholder="Search settings: theme, grounder, API key, MCP, phone..."
+          aria-label="Search settings"
+          className="min-w-0 flex-1 bg-transparent text-[14px] text-primary placeholder:text-muted focus:outline-none"
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            onClick={() => setSearchQuery("")}
+            aria-label="Clear settings search"
+            className="shrink-0 rounded-sm p-1 text-muted hover:text-primary cursor-pointer"
+          >
+            <X size={16} />
+          </button>
+        )}
+      </div>
+
+      {isSearching ? (
+        <div className="flex flex-col gap-4">
+          <div className="flex flex-wrap items-end justify-between gap-3 px-0.5">
+            <div>
+              <h2 className="text-[16px] font-semibold text-primary">
+                Results for {`"${searchQuery.trim()}"`}
+              </h2>
+              <p className="mt-0.5 text-[12px] text-secondary">
+                {searchResults.length} matching {searchResults.length === 1 ? "setting" : "settings"}
+              </p>
+            </div>
+            <Button size="sm" variant="ghost" onClick={() => setSearchQuery("")}>
+              Clear search
+            </Button>
+          </div>
+
+          <div className="rounded-lg border border-border bg-surface p-5">
+            {searchResults.length === 0 ? (
+              <div className="py-10 text-center text-[13.5px] text-muted">
+                No settings matched {`"${searchQuery.trim()}"`}. Try fewer words, for example just
+                {" "}theme, grounder, token, or phone.
+              </div>
+            ) : (
+              <div className="divide-y divide-border">
+                {searchResults.map((entry) => {
+                  const categoryLabel =
+                    SETTINGS_CATEGORIES.find((c) => c.id === entry.categoryId)?.label ?? "";
+                  return (
+                    <div
+                      key={entry.id}
+                      className="flex flex-col gap-3 py-3.5 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0 flex-1 sm:pr-6">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[13.5px] font-medium text-primary">{entry.title}</span>
+                          <StatusBadge>{categoryLabel}</StatusBadge>
+                        </div>
+                        <p className="mt-1 max-w-xl text-[12.5px] leading-relaxed text-secondary">
+                          {entry.description}
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="shrink-0"
+                        onClick={() => {
+                          selectCategory(entry.categoryId);
+                          setSearchQuery("");
+                          if (entry.scrollToId) {
+                            const targetId = entry.scrollToId;
+                            window.setTimeout(() => scrollToSettingsId(targetId), 80);
+                          }
+                        }}
+                      >
+                        Open in {categoryLabel} <ChevronRight size={14} />
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 gap-5 md:grid-cols-12">
+          {/* Settings category rail: horizontal chips on mobile, sticky rail on desktop. */}
+          <nav aria-label="Settings categories" className="md:col-span-3">
+            <div className="flex gap-1 overflow-x-auto pb-1 md:sticky md:top-20 md:flex-col md:overflow-visible md:pb-0">
+              {SETTINGS_CATEGORIES.map((category) => {
+                const Icon = category.icon;
+                const active = activeCategory === category.id;
+                return (
+                  <button
+                    key={category.id}
+                    type="button"
+                    onClick={() => selectCategory(category.id)}
+                    title={category.description}
+                    aria-current={active ? "true" : undefined}
+                    className={`flex shrink-0 items-center gap-2.5 rounded-lg px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors cursor-pointer md:w-full ${
+                      active
+                        ? "bg-active text-primary"
+                        : "text-secondary hover:bg-hover hover:text-primary"
+                    }`}
+                  >
+                    <Icon size={16} className={active ? "shrink-0 text-accent" : "shrink-0 text-muted"} />
+                    <span className="whitespace-nowrap">{category.label}</span>
+                    {category.id === "ai" && (
+                      <StatusDot
+                        status={view?.ai_status.configured ? "ok" : "warn"}
+                        className="ml-auto shrink-0"
+                      />
+                    )}
+                    {category.id === "phone" && (
+                      <StatusDot
+                        status={phone?.serve_active || phone?.tls_enabled ? "ok" : "idle"}
+                        className="ml-auto shrink-0"
+                      />
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </nav>
+
+          <div className="min-w-0 md:col-span-9">
+            <p className="mb-4 px-0.5 text-[12.5px] text-secondary">
+              <span className="font-medium text-primary">{activeCategoryMeta.label}:</span>{" "}
+              {activeCategoryMeta.description}
+            </p>
+
+      {/* FLIGHT & VISION (Layer 2 + Unified Target Grounding). Panels stay
+          mounted but hidden, so in-progress edits survive category switches. */}
+      <div className={activeCategory === "engine" ? "flex flex-col gap-6" : "hidden"}>
       <FlightControlEngineSection
         token={token}
         initialStatus={autonomyStatus}
@@ -470,50 +950,142 @@ export function SettingsView({
           onUpdated();
         }}
       />
+      </div>
 
-      {/* 2. AI PILOT (Layer 1) */}
-      <div id="settings-ai" className="scroll-mt-20 flex flex-col gap-8">
+      {/* AI PILOT (Layer 1) */}
+      <div id="settings-ai" className={`scroll-mt-20 flex-col gap-8 ${activeCategory === "ai" ? "flex" : "hidden"}`}>
         <Section
-          title="AI Pilot"
-          description="The AI that flies the drone when you type in the Mission chat. Pick a provider and add its API key. Keys stay on this computer and are never shown again."
+          title="AI Providers"
+          description="Choose the default AI provider and configure it below. The default provider is the AI that flies the drone from the Mission chat. Each provider shows whether it is ready; use Configure to set its model, server URL and API key. Keys stay on this computer, are never shown again, and changes save automatically."
           action={
             <StatusBadge tone={view?.ai_status.configured ? "ok" : "neutral"}>
               {view?.ai_status.configured ? `${view.ai_status.provider} ready` : "Needs setup"}
             </StatusBadge>
           }
         >
-          <div className="flex flex-col gap-5 rounded-[10px] border border-border bg-surface p-5">
-            {agentsCap && <CapabilityRequirements cap={agentsCap} mode="inline" />}
-
-            <div className="rounded-[8px] border border-border bg-canvas px-3.5 py-3 text-[13px] text-secondary">
-              Prefer your own AI agent? You can also navigate to the{" "}
-              <button
-                type="button"
-                onClick={() => scrollToSettingsSection("mcp")}
-                className="font-medium text-blue-600 underline-offset-2 hover:underline cursor-pointer dark:text-blue-400"
-              >
-                Connect External Agents (MCP)
-              </button>{" "}
-              section below and set up MCP for your agents too, so Claude Code, Codex, Cursor, or any
-              MCP-capable harness can fly the drone alongside the built-in pilot.
+          <div className="flex flex-col gap-5 rounded-lg border border-border bg-surface p-5">
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[13.5px] font-medium text-primary">Providers</span>
+                <span className="text-[12px] text-muted">
+                  The default provider flies missions from the Mission chat.
+                </span>
+              </div>
+              <div className="mt-2 divide-y divide-border/70 border-y border-border/70">
+                {AI_PROVIDERS.map((p) => {
+                  const isDefault = provider === p.id;
+                  const envKey = secretKeyForProvider(p.id);
+                  const keySaved = Boolean(envKey && view?.secrets_configured?.[envKey]);
+                  const isResolvedFromEnv =
+                    provider === "auto" && resolvedProvider === p.id && !keySaved && p.id !== "auto";
+                  const stateText =
+                    p.id === "auto"
+                      ? resolvedProviderLabel && resolvedProvider !== "auto"
+                        ? resolvedHasSavedKey
+                          ? `Currently using ${resolvedProviderLabel} (your saved key)`
+                          : `Currently using ${resolvedProviderLabel} (from environment variables, not configured in HORUS)`
+                        : "Picks a configured provider for you"
+                      : p.id === "omp"
+                        ? `Runs the "${ompCommand}" command on this computer`
+                        : p.id === "claude-code"
+                          ? "Runs Claude Code on this computer"
+                          : keySaved
+                            ? "API key saved"
+                            : isResolvedFromEnv
+                              ? "Key detected in environment"
+                              : "No API key saved yet";
+                  return (
+                    <div key={p.id} className="py-3.5">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[13.5px] font-medium text-primary">{p.label}</span>
+                            {isDefault && (
+                              <span className="rounded-full bg-accent px-2 py-0.5 text-[11px] font-medium text-on-accent">
+                                Default
+                              </span>
+                            )}
+                            {provider === "auto" && resolvedProvider === p.id && p.id !== "auto" && (
+                              <span className="rounded-full border border-accent px-2 py-0.5 text-[11px] font-medium text-accent">
+                                {resolvedHasSavedKey ? "In use via Auto" : "From environment"}
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-[12.5px] text-secondary">{p.description}</p>
+                          <p
+                            className={
+                              keySaved
+                                ? "mt-0.5 text-[12px] font-medium text-success"
+                                : "mt-0.5 text-[12px] text-muted"
+                            }
+                          >
+                            {stateText}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          {!isDefault && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              onClick={() => handleSelectProvider(p.id)}
+                            >
+                              Use as default
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => handleConfigureProvider(p.id)}
+                          >
+                            Configure
+                          </Button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Provider" hint="where the AI runs">
-                <Select value={provider} onChange={(e) => handleSelectProvider(e.target.value)}>
-                  <option value="auto">Auto-detect (from env or saved keys)</option>
-                  <option value="openai">OpenAI</option>
-                  <option value="anthropic">Anthropic</option>
-                  <option value="gemini">Google Gemini</option>
-                  <option value="openrouter">OpenRouter</option>
-                  <option value="groq">Groq</option>
-                  <option value="custom">Ollama / Custom OpenAI URL</option>
-                  <option value="omp">OMP / Pi Agent CLI</option>
-                  <option value="claude-code">Claude Code CLI</option>
-                </Select>
-              </Field>
-
-              {provider !== "omp" && provider !== "claude-code" && (
+            {providerDialogOpen && providerDraft && dialogProvider && (
+              <dialog
+                ref={providerDialogRef}
+                onClose={() => setProviderDialogOpen(false)}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setProviderDialogOpen(false);
+                }}
+                aria-label={`Configure ${dialogProviderLabel}`}
+                className="horus-provider-dialog m-auto max-h-[88vh] w-[min(92vw,560px)] overflow-y-auto rounded-xl border border-border bg-surface p-0 text-primary shadow-xl"
+              >
+                <div className="flex items-start justify-between gap-3 px-5 pt-5">
+                  <div>
+                    <h3 className="text-[15px] font-semibold text-primary">{dialogProviderLabel}</h3>
+                    <p className="mt-0.5 text-[12.5px] text-secondary">
+                      {AI_PROVIDERS.find((p) => p.id === dialogProvider)?.description}
+                    </p>
+                  </div>
+                  {dialogProvider === provider ? (
+                    <span className="rounded-full bg-accent px-2 py-0.5 text-[11px] font-medium text-on-accent">
+                      Default
+                    </span>
+                  ) : (
+                    <span className="rounded-full border border-border px-2 py-0.5 text-[11px] font-medium text-muted">
+                      Not default yet
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-col gap-4 px-5 pb-5 pt-4">
+                  <p className="text-[12.5px] leading-relaxed text-secondary">
+                    {dialogProvider === "omp"
+                      ? `Runs the "${providerDraft.ompCommand}" coding-agent CLI already installed on this computer. No API key is needed; choose the command variant and model pattern below.`
+                      : dialogProvider === "claude-code"
+                        ? "Runs Claude Code on this computer with its own sign-in. No API key is needed; set the Claude binary and effort below."
+                        : dialogProvider === "auto"
+                          ? "Auto-detect picks a configured provider from your saved keys and environment variables. You can still pin a model and thinking effort here."
+                          : `Paste an API key for ${dialogProviderLabel} and pick its model below. The key is saved only on this computer and is never shown again.`}
+                  </p>
+            <div className="flex flex-col gap-4">
+              {dialogProvider !== "omp" && dialogProvider !== "claude-code" && (
                 <Field
                   label="Model"
                   hint={
@@ -523,12 +1095,17 @@ export function SettingsView({
                   }
                 >
                   <ModelCombobox
-                    value={model}
+                    value={providerDraft.model}
                     defaultModel={liveDefaultModel}
                     options={liveModels}
                     loading={loadingModels}
-                    onChange={handleSelectModel}
-                    onRefresh={() => void fetchProviderModels(provider, baseUrl, apiKeyInput)}
+                    onChange={(nextModel) => {
+                      if (dialogProvider) draftModelsRef.current[dialogProvider] = nextModel;
+                      setProviderDraft((prev) => (prev ? { ...prev, model: nextModel } : prev));
+                    }}
+                    onRefresh={() =>
+                      void fetchProviderModels(dialogProvider ?? provider, providerDraft.baseUrl, providerDraft.apiKey)
+                    }
                     statusHint={
                       liveModelSource === "live"
                         ? `Live ${provider} catalog (${liveModels.length} models)`
@@ -538,30 +1115,25 @@ export function SettingsView({
                 </Field>
               )}
 
-              {(provider === "custom" || provider === "openai" || provider === "anthropic") && (
+              {(dialogProvider === "custom" || dialogProvider === "openai" || dialogProvider === "anthropic") && (
                 <Field label="Server URL" hint="only for Ollama, vLLM, or proxies">
                   <Input
-                    value={baseUrl}
-                    onChange={(e) => {
-                      const nextUrl = e.target.value;
-                      setBaseUrl(nextUrl);
-                      scheduleAiSave({ baseUrl: nextUrl }, 550);
-                    }}
-                    onBlur={() => void flushAiSave()}
+                    value={providerDraft.baseUrl}
+                    onChange={(e) =>
+                      setProviderDraft((prev) => (prev ? { ...prev, baseUrl: e.target.value } : prev))
+                    }
                     placeholder="http://127.0.0.1:11434/v1"
                   />
                 </Field>
               )}
 
-              {provider !== "omp" && provider !== "claude-code" && (
+              {dialogProvider !== "omp" && dialogProvider !== "claude-code" && (
                 <Field label="Thinking Effort" hint="higher = slower but more careful">
                   <Select
-                    value={effort}
-                    onChange={(e) => {
-                      const nextEffort = e.target.value;
-                      setEffort(nextEffort);
-                      void persistAiSettings({ effort: nextEffort });
-                    }}
+                    value={providerDraft.effort}
+                    onChange={(e) =>
+                      setProviderDraft((prev) => (prev ? { ...prev, effort: e.target.value } : prev))
+                    }
                   >
                     <option value="">Default</option>
                     <option value="low">Low (faster)</option>
@@ -572,84 +1144,77 @@ export function SettingsView({
               )}
             </div>
 
-            {secretKey && (
+            {dialogSecretKey && (
               <Field
-                label={`API Key (${secretKey})`}
-                hint={view?.secrets_hints[secretKey] ? `saved ${view.secrets_hints[secretKey]}` : "write-only 0600"}
+                label={`API Key (${dialogSecretKey})`}
+                hint={view?.secrets_hints[dialogSecretKey] ? `saved ${view.secrets_hints[dialogSecretKey]}` : "write-only 0600"}
               >
                 <Input
                   type="password"
-                  value={apiKeyInput}
-                  onChange={(e) => {
-                    const nextKey = e.target.value;
-                    setApiKeyInput(nextKey);
-                    scheduleAiSave({ apiKey: nextKey }, 550);
-                  }}
-                  onBlur={() => void flushAiSave()}
+                  value={providerDraft.apiKey}
+                  onChange={(e) =>
+                    setProviderDraft((prev) => (prev ? { ...prev, apiKey: e.target.value } : prev))
+                  }
                   placeholder="Paste API key to save or replace"
                 />
               </Field>
             )}
 
-            {provider === "omp" && (
-              <div className="flex flex-col gap-4 border-t border-border pt-4">
+            {dialogProvider === "omp" && (
+              <div className="flex flex-col gap-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[14px] font-medium text-primary">OMP / Pi CLI Settings</span>
                   <div className="flex gap-2">
                     <Button
                       size="sm"
-                      variant={ompCommand === "omp" ? "primary" : "secondary"}
-                      onClick={() => {
-                        setOmpCommand("omp");
-                        void persistAiSettings({ ompCommand: "omp" });
-                      }}
+                      variant={providerDraft.ompCommand === "omp" ? "primary" : "secondary"}
+                      onClick={() =>
+                        setProviderDraft((prev) => (prev ? { ...prev, ompCommand: "omp" } : prev))
+                      }
                     >
                       Use omp
                     </Button>
                     <Button
                       size="sm"
-                      variant={ompCommand === "pi" ? "primary" : "secondary"}
-                      onClick={() => {
-                        setOmpCommand("pi");
-                        void persistAiSettings({ ompCommand: "pi" });
-                      }}
+                      variant={providerDraft.ompCommand === "pi" ? "primary" : "secondary"}
+                      onClick={() =>
+                        setProviderDraft((prev) => (prev ? { ...prev, ompCommand: "pi" } : prev))
+                      }
                     >
                       Use pi
                     </Button>
                   </div>
                 </div>
-                <div className="grid gap-4 sm:grid-cols-3">
+                <div className="flex flex-col gap-4">
                   <Field label="Binary Command" hint="executable on PATH">
                     <Input
-                      value={ompCommand}
-                      onChange={(e) => {
-                        const nextCmd = e.target.value;
-                        setOmpCommand(nextCmd);
-                        scheduleAiSave({ ompCommand: nextCmd }, 550);
-                      }}
-                      onBlur={() => void flushAiSave()}
+                      value={providerDraft.ompCommand}
+                      onChange={(e) =>
+                        setProviderDraft((prev) =>
+                          prev ? { ...prev, ompCommand: e.target.value } : prev
+                        )
+                      }
                     />
                   </Field>
                   <Field label="Model Pattern" hint="optional override">
                     <Input
-                      value={ompModel}
-                      onChange={(e) => {
-                        const nextOmpModel = e.target.value;
-                        setOmpModel(nextOmpModel);
-                        scheduleAiSave({ ompModel: nextOmpModel }, 550);
-                      }}
-                      onBlur={() => void flushAiSave()}
+                      value={providerDraft.ompModel}
+                      onChange={(e) =>
+                        setProviderDraft((prev) =>
+                          prev ? { ...prev, ompModel: e.target.value } : prev
+                        )
+                      }
                       placeholder="CLI default"
                     />
                   </Field>
                   <Field label="Thinking Level">
                     <Select
-                      value={ompThinking}
-                      onChange={(e) => {
-                        const nextThinking = e.target.value;
-                        setOmpThinking(nextThinking);
-                        void persistAiSettings({ ompThinking: nextThinking });
-                      }}
+                      value={providerDraft.ompThinking}
+                      onChange={(e) =>
+                        setProviderDraft((prev) =>
+                          prev ? { ...prev, ompThinking: e.target.value } : prev
+                        )
+                      }
                     >
                       <option value="">Default</option>
                       <option value="off">off</option>
@@ -665,27 +1230,26 @@ export function SettingsView({
               </div>
             )}
 
-            {provider === "claude-code" && (
-              <div className="grid gap-4 border-t border-border pt-4 sm:grid-cols-2">
+            {dialogProvider === "claude-code" && (
+              <div className="flex flex-col gap-4">
                 <Field label="Claude Binary" hint="executable on PATH">
                   <Input
-                    value={claudeCommand}
-                    onChange={(e) => {
-                      const nextCmd = e.target.value;
-                      setClaudeCommand(nextCmd);
-                      scheduleAiSave({ claudeCommand: nextCmd }, 550);
-                    }}
-                    onBlur={() => void flushAiSave()}
+                    value={providerDraft.claudeCommand}
+                    onChange={(e) =>
+                      setProviderDraft((prev) =>
+                        prev ? { ...prev, claudeCommand: e.target.value } : prev
+                      )
+                    }
                   />
                 </Field>
                 <Field label="Effort" hint="Claude reasoning level">
                   <Select
-                    value={claudeEffort}
-                    onChange={(e) => {
-                      const nextClaudeEffort = e.target.value;
-                      setClaudeEffort(nextClaudeEffort);
-                      void persistAiSettings({ claudeEffort: nextClaudeEffort });
-                    }}
+                    value={providerDraft.claudeEffort}
+                    onChange={(e) =>
+                      setProviderDraft((prev) =>
+                        prev ? { ...prev, claudeEffort: e.target.value } : prev
+                      )
+                    }
                   >
                     <option value="">Default</option>
                     <option value="low">low</option>
@@ -696,56 +1260,108 @@ export function SettingsView({
                 </Field>
               </div>
             )}
+                </div>
+                <div className="flex items-center justify-between gap-3 border-t border-border px-5 py-3">
+                  <span className="text-[12px] text-muted">
+                    {dialogProvider === provider
+                      ? "Changes save when you click Done."
+                      : "Nothing is saved yet. Done makes this the default provider."}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="ghost" onClick={handleProviderDialogCancel}>
+                      Cancel
+                    </Button>
+                    <Button size="sm" variant="primary" onClick={handleProviderDialogDone}>
+                      Done
+                    </Button>
+                  </div>
+                </div>
+              </dialog>
+            )}
 
-            <details className="rounded-[8px] border border-border bg-canvas px-3.5 py-2.5 text-[13px] text-secondary">
-              <summary className="cursor-pointer select-none font-medium text-primary">
-                Advanced limits
-              </summary>
-              <div className="mt-3 grid gap-4 sm:grid-cols-3">
-                <Field label="Max Output Tokens" hint="1000 to 32000">
-                  <Input
-                    type="number"
-                    min={1000}
-                    max={32000}
-                    value={aiMaxTokens}
-                    onChange={(e) => {
-                      const nextVal = Number(e.target.value);
-                      setAiMaxTokens(nextVal);
-                      scheduleAiSave({ aiMaxTokens: nextVal }, 550);
-                    }}
-                    onBlur={() => void flushAiSave()}
-                  />
-                </Field>
-                <Field label="Turn Timeout (s)" hint="30 to 600s">
-                  <Input
-                    type="number"
-                    min={30}
-                    max={600}
-                    value={aiTimeoutS}
-                    onChange={(e) => {
-                      const nextVal = Number(e.target.value);
-                      setAiTimeoutS(nextVal);
-                      scheduleAiSave({ aiTimeoutS: nextVal }, 550);
-                    }}
-                    onBlur={() => void flushAiSave()}
-                  />
-                </Field>
-                <Field label="Max Agent Turns" hint="5 to 100 tool loops">
-                  <Input
-                    type="number"
-                    min={5}
-                    max={100}
-                    value={aiMaxTurns}
-                    onChange={(e) => {
-                      const nextVal = Number(e.target.value);
-                      setAiMaxTurns(nextVal);
-                      scheduleAiSave({ aiMaxTurns: nextVal }, 550);
-                    }}
-                    onBlur={() => void flushAiSave()}
-                  />
-                </Field>
+            <div className="rounded-md border border-border bg-canvas px-3.5 py-3 text-[13px] text-secondary">
+              Prefer your own AI agent? Open{" "}
+              <button
+                type="button"
+                onClick={() => selectCategory("mcp")}
+                className="font-medium text-accent underline-offset-2 hover:underline cursor-pointer"
+              >
+                MCP Setup
+              </button>{" "}
+              to connect Claude Code, Codex, Cursor or any MCP-capable agent so it can fly the
+              drone alongside, or instead of, the built-in pilot.
+            </div>
+
+            <div className="border-t border-border pt-4 text-[13px] text-secondary">
+              <div className="text-[13.5px] font-medium text-primary">Limits</div>
+              <p className="mt-1 text-[12.5px]">
+                Caps on how much the AI may output and how long one turn may run. Higher values
+                allow longer missions, but the pilot also takes longer to reply. The defaults
+                suit most flights.
+              </p>
+              <div className="mt-3 divide-y divide-border/70 border-y border-border/70">
+                <div className="flex items-center justify-between gap-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-primary">Max Output Tokens</div>
+                    <div className="text-[12px] text-muted">1000 to 32000</div>
+                  </div>
+                  <div className="w-32 shrink-0">
+                    <Input
+                      type="number"
+                      min={1000}
+                      max={32000}
+                      value={aiMaxTokens}
+                      onChange={(e) => {
+                        const nextVal = Number(e.target.value);
+                        setAiMaxTokens(nextVal);
+                        scheduleAiSave({ aiMaxTokens: nextVal }, 550);
+                      }}
+                      onBlur={() => void flushAiSave()}
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-primary">Turn Timeout (s)</div>
+                    <div className="text-[12px] text-muted">30 to 600s</div>
+                  </div>
+                  <div className="w-32 shrink-0">
+                    <Input
+                      type="number"
+                      min={30}
+                      max={600}
+                      value={aiTimeoutS}
+                      onChange={(e) => {
+                        const nextVal = Number(e.target.value);
+                        setAiTimeoutS(nextVal);
+                        scheduleAiSave({ aiTimeoutS: nextVal }, 550);
+                      }}
+                      onBlur={() => void flushAiSave()}
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-between gap-4 py-3">
+                  <div>
+                    <div className="text-[13px] font-medium text-primary">Max Agent Turns</div>
+                    <div className="text-[12px] text-muted">5 to 100 tool loops</div>
+                  </div>
+                  <div className="w-32 shrink-0">
+                    <Input
+                      type="number"
+                      min={5}
+                      max={100}
+                      value={aiMaxTurns}
+                      onChange={(e) => {
+                        const nextVal = Number(e.target.value);
+                        setAiMaxTurns(nextVal);
+                        scheduleAiSave({ aiMaxTurns: nextVal }, 550);
+                      }}
+                      onBlur={() => void flushAiSave()}
+                    />
+                  </div>
+                </div>
               </div>
-            </details>
+            </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
               <span className="text-[12px] text-muted">
@@ -764,23 +1380,25 @@ export function SettingsView({
           </div>
         </Section>
 
-        <SystemPromptSection
-          token={token}
-          refreshNonce={engineRefreshNonce}
-          onSaved={() => {
-            setEngineRefreshNonce((n) => n + 1);
-            onUpdated();
-          }}
-        />
+        <div id="settings-prompt" className="scroll-mt-20">
+          <SystemPromptSection
+            token={token}
+            refreshNonce={engineRefreshNonce}
+            onSaved={() => {
+              setEngineRefreshNonce((n) => n + 1);
+              onUpdated();
+            }}
+          />
+        </div>
       </div>
 
-      {/* 3. CONNECT EXTERNAL AGENTS (MCP) */}
-      <div id="settings-mcp" className="scroll-mt-20 flex flex-col gap-6">
+      {/* CONNECT EXTERNAL AGENTS (MCP) */}
+      <div id="settings-mcp" className={`scroll-mt-20 flex-col gap-6 ${activeCategory === "mcp" ? "flex" : "hidden"}`}>
         <Section
-          title="Connect External Agents (MCP)"
+          title="MCP Setup"
           description={
             mcpConfigs
-              ? `Persistent Drone board endpoint: ${mcpConfigs.mcp_url} (${hasLiveMcpSession ? "session running" : "idle · token ready"}). External MCP agents automatically use the active Flight Control Engine selected above.`
+              ? `Persistent Drone board endpoint: ${mcpConfigs.mcp_url} (${hasLiveMcpSession ? "session running" : "idle · token ready"}). External MCP agents automatically use the Flight Control Engine selected in Flight & Vision. Pick your agent below and copy its config snippet or CLI command into that agent's own setup.`
               : "Loading MCP configurations…"
           }
           action={
@@ -800,7 +1418,7 @@ export function SettingsView({
         >
           <div className="flex flex-col gap-4">
             {(mcpConfigs?.clients || []).map((c) => (
-              <div key={c.id} className="flex flex-col gap-3 rounded-[10px] border border-border bg-surface p-5">
+              <div key={c.id} className="flex flex-col gap-3 rounded-lg border border-border bg-surface p-5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
                     <h3 className="text-[15px] font-semibold text-primary">{c.name}</h3>
@@ -817,10 +1435,10 @@ export function SettingsView({
                     </Button>
                   </div>
                 </div>
-                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] leading-relaxed text-primary">
+                <pre className="overflow-x-auto rounded-md border border-border bg-canvas p-3 font-mono text-[12px] leading-relaxed text-primary">
                   {c.snippet}
                 </pre>
-                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12px] text-secondary">
+                <pre className="overflow-x-auto rounded-md border border-border bg-canvas p-3 font-mono text-[12px] text-secondary">
                   {c.cli}
                 </pre>
               </div>
@@ -830,11 +1448,11 @@ export function SettingsView({
 
       </div>
 
-      {/* 1. GENERAL & APPEARANCE */}
-      <div id="settings-general" className="scroll-mt-20 flex flex-col gap-6">
+      {/* APPEARANCE & STARTUP */}
+      <div id="settings-general" className={`scroll-mt-20 flex-col gap-6 ${activeCategory === "general" ? "flex" : "hidden"}`}>
         <Section
           title="Appearance & Startup"
-          description="Choose the theme and what opens first when you launch a world."
+          description="How HORUS Studio looks and what it opens with. Theme applies instantly. Starting world and starting view only change what you see the next time a world launches."
           action={
             generalSaveState !== "idle" ? (
               <span className="text-[12px] text-muted">
@@ -847,7 +1465,7 @@ export function SettingsView({
             ) : undefined
           }
         >
-          <div className="flex flex-col gap-5 rounded-[10px] border border-border bg-surface p-5">
+          <div className="flex flex-col gap-5 rounded-lg border border-border bg-surface p-5">
             <div className="flex flex-col gap-2">
               <span className="text-[13.5px] font-medium text-primary">Theme</span>
               <div className="flex flex-wrap gap-2.5">
@@ -917,11 +1535,11 @@ export function SettingsView({
         </Section>
       </div>
 
-      {/* 3. PHONE APP */}
-      <div id="settings-phone" className="scroll-mt-20 flex flex-col gap-6">
+      {/* PHONE APP */}
+      <div id="settings-phone" className={`scroll-mt-20 flex-col gap-6 ${activeCategory === "phone" ? "flex" : "hidden"}`}>
         <Section
           title="Phone App"
-          description="Watch live video, see the map, and use emergency HOLD / LAND / HOME from your phone."
+          description="Use HORUS Studio from your phone: live video, map, missions and emergency HOLD / LAND / HOME. Scan the QR code with your phone camera, or copy the link below."
           action={
             <StatusBadge tone={phone?.serve_active || phone?.tls_enabled ? "ok" : "neutral"}>
               {phone?.serve_active ? "Tailnet HTTPS" : phone?.tls_enabled ? "LAN HTTPS" : "Local only"}
@@ -929,12 +1547,10 @@ export function SettingsView({
           }
         >
           <div className="flex flex-col gap-5">
-            {phoneCap && <CapabilityRequirements cap={phoneCap} mode="inline" alwaysExpandWhenIncomplete={false} />}
-
-            <div className="flex flex-col items-start gap-5 rounded-[10px] border border-border bg-surface p-5 sm:flex-row">
+            <div className="flex flex-col items-start gap-5 rounded-lg border border-border bg-surface p-5 sm:flex-row">
               {qrRows.length > 0 ? (
                 <svg
-                  className="h-36 w-36 shrink-0 rounded-[8px] border border-border bg-white p-2"
+                  className="h-36 w-36 shrink-0 rounded-md border border-border bg-white p-2"
                   viewBox={`0 0 ${qrRows.length + 4} ${qrRows.length + 4}`}
                   aria-label="Phone companion QR code"
                 >
@@ -946,7 +1562,7 @@ export function SettingsView({
                   )}
                 </svg>
               ) : (
-                <div className="flex h-36 w-36 shrink-0 items-center justify-center rounded-[8px] border border-border bg-raised text-muted">
+                <div className="flex h-36 w-36 shrink-0 items-center justify-center rounded-md border border-border bg-raised text-muted">
                   <QrCode size={28} />
                 </div>
               )}
@@ -958,7 +1574,7 @@ export function SettingsView({
                       ? `Active link: Local LAN HTTPS (${phone.lan_ip || "0.0.0.0"}), no Tailscale required.`
                       : "Local loopback only right now. Choose Wi-Fi LAN mode or Tailscale below to open on your phone."}
                 </div>
-                <pre className="overflow-x-auto rounded-[8px] border border-border bg-canvas p-3 font-mono text-[12.5px] text-primary">
+                <pre className="overflow-x-auto rounded-md border border-border bg-canvas p-3 font-mono text-[12.5px] text-primary">
                   {phoneUrl || "Start Studio with `horus studio --phone --lan` for a dedicated phone link."}
                 </pre>
                 <div className="flex flex-wrap gap-2">
@@ -978,7 +1594,7 @@ export function SettingsView({
               </div>
             </div>
 
-            <div className="flex flex-col gap-4 rounded-[10px] border border-border bg-surface p-5">
+            <div className="flex flex-col gap-4 rounded-lg border border-border bg-surface p-5">
               <div className="flex flex-wrap gap-2" role="tablist" aria-label="Phone connection mode">
                 <Button
                   size="sm"
@@ -1062,9 +1678,21 @@ export function SettingsView({
                 </div>
               )}
             </div>
+
+            <div>
+              <div className="text-[13.5px] font-medium text-primary">Phone app requirements</div>
+              <p className="mt-1 text-[12.5px] text-secondary">
+                Checks for the phone link above. The remote (Tailscale) mode needs these ready;
+                plain local Wi-Fi works without them.
+              </p>
+              {phoneCap && <CapabilityRequirements cap={phoneCap} mode="inline" alwaysExpandWhenIncomplete={false} forceExpanded />}
+            </div>
           </div>
         </Section>
       </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

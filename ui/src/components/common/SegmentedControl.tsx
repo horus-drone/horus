@@ -30,7 +30,7 @@ export function SegmentedControl<T extends string>({
       role="group"
       aria-label={ariaLabel}
       className={clsx(
-        "inline-flex flex-wrap items-center gap-1 rounded-[9px] border border-border bg-surface p-1",
+        "inline-flex flex-wrap items-center gap-1 rounded-md border border-border bg-surface p-1",
         className,
       )}
     >
@@ -44,7 +44,7 @@ export function SegmentedControl<T extends string>({
             aria-pressed={active}
             onClick={() => onChange(opt.id)}
             className={clsx(
-              "inline-flex items-center justify-center gap-1.5 rounded-[7px] font-medium whitespace-nowrap transition-colors duration-100 cursor-pointer disabled:pointer-events-none disabled:opacity-40",
+              "inline-flex items-center justify-center gap-1.5 rounded-sm font-medium whitespace-nowrap transition-colors duration-100 cursor-pointer disabled:pointer-events-none disabled:opacity-40",
               size === "sm" ? "h-8 px-3 text-[13px]" : "h-8 px-3.5 text-[13.5px]",
               active ? "bg-raised text-primary" : "text-secondary hover:text-primary",
             )}

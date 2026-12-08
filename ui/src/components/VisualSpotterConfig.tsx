@@ -347,14 +347,14 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
         </p>
       ) : spotter === "local" ? (
         <div className="flex flex-col gap-3">
-          <div className="inline-flex rounded-[8px] border border-border bg-surface p-1">
+          <div className="inline-flex rounded-md border border-border bg-surface p-1">
             <button
               type="button"
               onClick={() => {
                 setLocalMode("managed");
                 void persistLocalSpotter({ mode: "managed" });
               }}
-              className={`rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+              className={`rounded-sm px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                 localMode === "managed" ? "bg-accent text-on-accent shadow-xs" : "text-secondary hover:text-primary"
               }`}
             >
@@ -366,7 +366,7 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
                 setLocalMode("external");
                 void persistLocalSpotter({ mode: "external" });
               }}
-              className={`rounded-[6px] px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
+              className={`rounded-sm px-3 py-1.5 text-[12.5px] font-medium transition-colors cursor-pointer ${
                 localMode === "external" ? "bg-accent text-on-accent shadow-xs" : "text-secondary hover:text-primary"
               }`}
             >
@@ -473,7 +473,7 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
       ) : (
         <div className="flex flex-col gap-2">
           {activeKeyStatus?.configured && activeKeyStatus.masked_key && (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-border bg-canvas px-3 py-2 text-[12.5px]">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-canvas px-3 py-2 text-[12.5px]">
               <span className="font-mono text-primary">
                 Saved {spotter === "moondream" ? "Moondream" : "Gemini"} key: {activeKeyStatus.masked_key}
               </span>
@@ -526,7 +526,7 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
 
       {testResult && (
         <div
-          className={`rounded-[8px] border px-3.5 py-2.5 text-[12.5px] ${
+          className={`rounded-md border px-3.5 py-2.5 text-[12.5px] ${
             testResult.ok
               ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
               : "border-red-500/40 bg-red-500/10 text-red-700 dark:text-red-300"

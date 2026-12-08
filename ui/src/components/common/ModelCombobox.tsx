@@ -25,6 +25,10 @@ export function ModelCombobox({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [panelPos, setPanelPos] = useState<{ top: number; left: number; width: number } | null>(
+    null
+  );
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -39,12 +43,23 @@ export function ModelCombobox({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setOpen(false);
     };
+    // The panel is fixed-positioned (so it overlays scrollable ancestors such
+    // as the provider dialog instead of clipping inside them); close it when
+    // the trigger moves out from under its measured position.
+    const onScrollOrResize = (e: Event) => {
+      if (e.target instanceof Node && containerRef.current?.contains(e.target)) return;
+      setOpen(false);
+    };
     window.addEventListener("mousedown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
     return () => {
       window.clearTimeout(timer);
       window.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
     };
   }, [open]);
 
@@ -88,10 +103,25 @@ export function ModelCombobox({
     <div ref={containerRef} className="relative">
       <div className="flex items-center gap-1.5">
         <button
+          ref={triggerRef}
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          onClick={() => {
+            if (!open) {
+              const rect = triggerRef.current?.getBoundingClientRect();
+              if (rect) {
+                const estHeight = 330;
+                const below = window.innerHeight - rect.bottom;
+                const top =
+                  below < estHeight + 12 && rect.top > estHeight + 12
+                    ? rect.top - estHeight - 6
+                    : rect.bottom + 6;
+                setPanelPos({ top, left: rect.left, width: rect.width });
+              }
+            }
+            setOpen((v) => !v);
+          }}
           aria-expanded={open}
-          className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-[8px] border border-border bg-canvas px-3 text-left text-[13.5px] text-primary transition-colors hover:border-border-strong focus:border-accent focus:outline-none cursor-pointer"
+          className="flex h-9 min-w-0 flex-1 items-center justify-between gap-2 rounded-md border border-border bg-canvas px-3 text-left text-[13.5px] text-primary transition-colors hover:border-border-strong focus:border-accent focus:outline-none cursor-pointer"
         >
           <span className="truncate font-mono text-[13px]">{triggerTitle}</span>
           <ChevronDown
@@ -115,7 +145,14 @@ export function ModelCombobox({
       </div>
 
       {open && (
-        <div className="absolute left-0 right-0 z-50 mt-1.5 overflow-hidden rounded-[10px] border border-border bg-surface shadow-xl">
+        <div
+          className="z-50 overflow-hidden rounded-lg border border-border bg-surface shadow-xl"
+          style={
+            panelPos
+              ? { position: "fixed", top: panelPos.top, left: panelPos.left, width: panelPos.width }
+              : undefined
+          }
+        >
           <div className="flex items-center gap-2 border-b border-border bg-canvas px-3 py-2">
             <Search size={14} className="shrink-0 text-muted" />
             <input

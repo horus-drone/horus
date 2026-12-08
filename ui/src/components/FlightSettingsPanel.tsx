@@ -91,7 +91,7 @@ function RangeRow({
     <div className="flex flex-col gap-1.5 px-4 py-3">
       <div className="flex items-center justify-between gap-3">
         <span className="text-[13px] font-medium text-primary">{label}</span>
-        <span className="rounded-[5px] bg-surface px-2 py-0.5 font-mono text-[12px] font-semibold text-primary tabular-nums">
+        <span className="rounded-xs bg-surface px-2 py-0.5 font-mono text-[12px] font-semibold text-primary tabular-nums">
           {valueLabel}
         </span>
       </div>
@@ -306,7 +306,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
                 type="button"
                 disabled={switchingEnv}
                 onClick={() => void applyEnvironmentMode("indoor")}
-                className={`rounded-[10px] border p-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                className={`rounded-lg border p-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
                   envMode === "indoor"
                     ? "border-accent bg-canvas ring-1 ring-accent"
                     : "border-border bg-canvas hover:border-border-strong"
@@ -321,7 +321,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
                 type="button"
                 disabled={switchingEnv}
                 onClick={() => void applyEnvironmentMode("outdoor")}
-                className={`rounded-[10px] border p-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
+                className={`rounded-lg border p-3 text-left transition-colors cursor-pointer disabled:opacity-50 ${
                   envMode === "outdoor"
                     ? "border-accent bg-canvas ring-1 ring-accent"
                     : "border-border bg-canvas hover:border-border-strong"
@@ -347,11 +347,11 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               label={linkCut ? "Link cut" : delayMs > 0 ? `${delayMs} ms` : "Normal"}
             />
           </div>
-          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
+          <div className="divide-y divide-border rounded-lg border border-border bg-canvas">
             <div className="flex flex-col gap-2 px-4 py-3">
               <span className="text-[13px] font-medium text-primary">Inject AI Link Latency</span>
               <span className="-mt-1 text-[11.5px] text-muted">Adds a delay to AI commands to test how the drone behaves on a slow connection.</span>
-              <div className="grid grid-cols-4 gap-1 rounded-[9px] border border-border bg-surface p-1">
+              <div className="grid grid-cols-4 gap-1 rounded-md border border-border bg-surface p-1">
                 {[
                   { ms: 0, label: "0 ms" },
                   { ms: 500, label: "500 ms" },
@@ -365,7 +365,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
                       type="button"
                       disabled={applyingShaper}
                       onClick={() => void applyShaper(opt.ms, false)}
-                      className={`h-7 rounded-[7px] font-mono text-[12px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                      className={`h-7 rounded-sm font-mono text-[12px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
                         active
                           ? "bg-accent text-on-accent shadow-xs"
                           : "text-secondary hover:bg-hover hover:text-primary"
@@ -394,20 +394,20 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
           <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
             Camera &amp; Vision
           </span>
-          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
+          <div className="divide-y divide-border rounded-lg border border-border bg-canvas">
             <div className="flex items-center justify-between gap-3 px-4 py-3">
               <div className="flex flex-col gap-0.5">
                 <span className="text-[13px] font-medium text-primary">Live Perception Mode</span>
                 <span className="text-[11.5px] text-muted">Pause to stop object detection and save CPU. Resume any time.</span>
               </div>
-              <div className="grid grid-cols-2 gap-1 rounded-[9px] border border-border bg-surface p-1">
+              <div className="grid grid-cols-2 gap-1 rounded-md border border-border bg-surface p-1">
                 {(["active", "paused"] as const).map((mode) => (
                   <button
                     key={mode}
                     type="button"
                     disabled={!running || applyingMode}
                     onClick={() => void applyPerceptionMode(mode)}
-                    className={`h-7 rounded-[7px] px-2.5 text-[12px] font-medium capitalize transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
+                    className={`h-7 rounded-sm px-2.5 text-[12px] font-medium capitalize transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-45 ${
                       perceptionMode === mode
                         ? "bg-accent text-on-accent"
                         : "text-secondary hover:bg-hover hover:text-primary"
@@ -509,13 +509,13 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
                 <span className="text-[13px] font-medium text-primary">AI Render Width</span>
                 <span className="text-[11.5px] text-muted">Size of images sent to the AI. Larger is sharper but costs more tokens.</span>
               </div>
-              <div className="grid grid-cols-3 gap-1 rounded-[9px] border border-border bg-surface p-1">
+              <div className="grid grid-cols-3 gap-1 rounded-md border border-border bg-surface p-1">
                 {[320, 480, 640].map((px) => (
                   <button
                     key={px}
                     type="button"
                     onClick={() => patch("renderWidthPx", px)}
-                    className={`h-7 rounded-[7px] px-2.5 font-mono text-[12px] font-medium transition-colors cursor-pointer ${
+                    className={`h-7 rounded-sm px-2.5 font-mono text-[12px] font-medium transition-colors cursor-pointer ${
                       draft.renderWidthPx === px
                         ? "bg-accent text-on-accent"
                         : "text-secondary hover:bg-hover hover:text-primary"
@@ -534,7 +534,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
           <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
             Flight &amp; Safety
           </span>
-          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
+          <div className="divide-y divide-border rounded-lg border border-border bg-canvas">
             <RangeRow
               label="Cruise Speed"
               hint="Normal horizontal flying speed. Indoor rooms are capped at 2 m/s for safety."
@@ -583,7 +583,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
           <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
             Advanced Executor &amp; Failsafe Limits
           </span>
-          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
+          <div className="divide-y divide-border rounded-lg border border-border bg-canvas">
             <RangeRow
               label="Waypoint Arrival Tolerance"
               hint="How close the drone must get to a target point before it counts as arrived. Smaller is more precise."
@@ -642,7 +642,7 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
           <span className="px-0.5 text-[11.5px] font-semibold uppercase tracking-wider text-muted">
             AI Pilot Turn &amp; Token Limits
           </span>
-          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
+          <div className="divide-y divide-border rounded-lg border border-border bg-canvas">
             <RangeRow
               label="Max Turns per Mission"
               hint="Most tool-call rounds the built-in AI may use for one mission before it must stop."

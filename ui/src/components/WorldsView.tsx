@@ -122,13 +122,13 @@ export function WorldsView({
         title="External Simulators"
         description="Connect HORUS to a Gazebo Harmonic Docker world or a GTA V city instance. Click Launch to start locally, or Attach Existing to connect to one already running (e.g. on Koko)."
       >
-        <div className="grid gap-5 sm:grid-cols-2">
-          <article className="group flex flex-col overflow-hidden rounded-[12px] border border-border bg-surface">
-            <SceneVisual variant="gazebo" tag="ROS 2 / Harmonic" active={running && studioStatus?.mode === "gazebo"} />
-            <div className="flex flex-1 flex-col justify-between gap-4 p-5">
+        <div className="grid gap-4 sm:grid-cols-2">
+          <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+            <SceneVisual variant="gazebo" />
+            <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
               <div className="flex flex-col gap-3">
                 <div>
-                  <h3 className="text-[16px] font-semibold tracking-tight text-primary">Gazebo Harmonic</h3>
+                  <h3 className="text-[15px] font-semibold tracking-tight text-primary">Gazebo Harmonic</h3>
                   <p className="mt-1 text-[13.5px] text-secondary">
                     High-fidelity ROS 2 / Gazebo world via Docker &amp; <code className="font-mono text-primary">sim/run.sh</code>.
                   </p>
@@ -169,7 +169,7 @@ export function WorldsView({
                   </div>
                 )}
 
-                <details className="rounded-[8px] border border-border bg-canvas px-3 py-2 text-[12.5px] text-secondary">
+                <details className="text-[12.5px] text-secondary">
                   <summary className="cursor-pointer select-none font-medium text-primary">
                     Setup guide (Docker)
                   </summary>
@@ -181,7 +181,7 @@ export function WorldsView({
                 </details>
               </div>
 
-              <div className="flex flex-wrap gap-2 border-t border-border pt-4">
+              <div className="flex flex-wrap gap-2 border-t border-border/70 pt-3">
                 <Button
                   size="sm"
                   variant="primary"
@@ -216,12 +216,12 @@ export function WorldsView({
             </div>
           </article>
 
-          <article className="group flex flex-col overflow-hidden rounded-[12px] border border-border bg-surface">
-            <SceneVisual variant="gta" tag="HorusGta.dll" active={running && studioStatus?.mode === "gta"} />
-            <div className="flex flex-1 flex-col justify-between gap-4 p-5">
+          <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+            <SceneVisual variant="gta" />
+            <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
               <div className="flex flex-col gap-3">
                 <div>
-                  <h3 className="text-[16px] font-semibold tracking-tight text-primary">GTA V Bridge</h3>
+                  <h3 className="text-[15px] font-semibold tracking-tight text-primary">GTA V Bridge</h3>
                   <p className="mt-1 text-[13.5px] leading-relaxed text-secondary">
                     Photorealistic city flight with physical collisions, 7-beam ToF, and live video via HorusGta.dll.
                   </p>
@@ -233,7 +233,7 @@ export function WorldsView({
                   <Input value={gtaHost} onChange={(e) => setGtaHost(e.target.value)} />
                 </Field>
 
-                <details className="rounded-[8px] border border-border bg-canvas px-3 py-2 text-[12.5px] text-secondary">
+                <details className="text-[12.5px] text-secondary">
                   <summary className="cursor-pointer select-none font-medium text-primary">
                     Setup guide (Windows + GTA V)
                   </summary>
@@ -246,7 +246,7 @@ export function WorldsView({
                 </details>
               </div>
 
-              <div className="flex flex-wrap gap-2 border-t border-border pt-4">
+              <div className="flex flex-wrap gap-2 border-t border-border/70 pt-3">
                 <Button
                   size="sm"
                   variant="primary"
@@ -280,13 +280,13 @@ export function WorldsView({
         <div className="flex flex-col gap-5">
           {realCap && <CapabilityRequirements cap={realCap} mode="inline" />}
 
-          <div className="grid gap-5 sm:grid-cols-2">
-            <article className="group flex flex-col overflow-hidden rounded-[12px] border border-border bg-surface">
-              <SceneVisual variant="direct_usb" tag="MAVLink USB" />
-              <div className="flex flex-1 flex-col justify-between gap-4 p-5">
+          <div className="grid gap-4 sm:grid-cols-2">
+            <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+              <SceneVisual variant="direct_usb" />
+              <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
                 <div className="flex flex-col gap-3">
                   <div>
-                    <h3 className="text-[16px] font-semibold tracking-tight text-primary">Direct USB / Radio</h3>
+                    <h3 className="text-[15px] font-semibold tracking-tight text-primary">Direct USB / Radio</h3>
                     <p className="mt-1 text-[13.5px] text-secondary">
                       Connect a Pixhawk or Cube flight controller plugged directly into this computer.
                     </p>
@@ -308,7 +308,7 @@ export function WorldsView({
                   </Field>
                 </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-3">
                   <span className="text-[12.5px] text-muted">
                     Detected ports: {ports.map((p) => p.device).join(", ") || "none"}
                   </span>
@@ -334,12 +334,12 @@ export function WorldsView({
               </div>
             </article>
 
-            <article className="group flex flex-col overflow-hidden rounded-[12px] border border-border bg-surface">
-              <SceneVisual variant="companion_board" tag="horus mcp" />
-              <div className="flex flex-1 flex-col justify-between gap-4 p-5">
+            <article className="group flex flex-col overflow-hidden rounded-xl border border-border bg-surface">
+              <SceneVisual variant="companion_board" />
+              <div className="flex flex-1 flex-col justify-between gap-4 px-5 pb-5 pt-4">
                 <div className="flex flex-col gap-3">
                   <div>
-                    <h3 className="text-[16px] font-semibold tracking-tight text-primary">Remote Companion Board</h3>
+                    <h3 className="text-[15px] font-semibold tracking-tight text-primary">Remote Companion Board</h3>
                     <p className="mt-1 text-[13.5px] text-secondary">
                       Pair with an onboard Raspberry Pi, Jetson, or remote host over Tailscale or SSH.
                     </p>
@@ -352,7 +352,7 @@ export function WorldsView({
                   </Field>
                 </div>
 
-                <div className="flex justify-end border-t border-border pt-4">
+                <div className="flex justify-end border-t border-border/70 pt-3">
                   <Button
                     size="sm"
                     variant="primary"

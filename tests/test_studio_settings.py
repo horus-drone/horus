@@ -50,6 +50,15 @@ def test_settings_store_persists_settings_and_0600_masked_secrets(tmp_path: Path
     assert mask_secret("short") == "****"
 
 
+def test_theme_mode_defaults_to_system_and_roundtrips() -> None:
+    assert StudioSettings().theme == "system"
+    assert StudioSettings.from_dict({"theme": "system"}).theme == "system"
+    assert StudioSettings.from_dict({"theme": "dark"}).theme == "dark"
+    assert StudioSettings.from_dict({"theme": "light"}).theme == "light"
+    assert StudioSettings.from_dict({"theme": "invalid-choice"}).theme == "system"
+    assert StudioSettings.from_dict({}).theme == "system"
+
+
 def test_auto_provider_detection_falls_back_cleanly(tmp_path: Path, monkeypatch) -> None:
     for key in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "OPENROUTER_API_KEY"):
         monkeypatch.delenv(key, raising=False)

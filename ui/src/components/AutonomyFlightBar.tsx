@@ -48,7 +48,7 @@ export function AutonomyFlightBar({ autonomy }: Props) {
     : "--";
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-border bg-raised px-4 py-2 text-[12px]">
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-b border-border/70 px-4 py-2 text-[12px]">
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-secondary tabular-nums">
         <span>
           <span className="text-muted">SPOTTER </span>

@@ -42,7 +42,7 @@ const PRIMARY_TABS: Array<{ id: BottomNavId; label: string; icon: (active: boole
   { id: "flight", label: "Flight", icon: (active) => <Compass size={20} strokeWidth={active ? 2 : 1.7} /> },
   { id: "worlds", label: "Drones", icon: (active: boolean) => <Box size={20} strokeWidth={active ? 2 : 1.7} /> },
   { id: "settings", label: "Settings", icon: (active) => <Sliders size={20} strokeWidth={active ? 2 : 1.7} /> },
-  { id: "system", label: "System", icon: (active) => <Settings size={20} strokeWidth={active ? 2 : 1.7} /> },
+  { id: "system", label: "Status", icon: (active) => <Settings size={20} strokeWidth={active ? 2 : 1.7} /> },
 ];
 
 export function BottomTabBar({
@@ -67,7 +67,7 @@ export function BottomTabBar({
     <>
       <nav
         aria-label="Mobile navigation"
-        className="fixed right-0 bottom-0 left-0 z-30 border-t border-border bg-surface pb-[env(safe-area-inset-bottom,0px)] md:hidden"
+        className="fixed right-0 bottom-0 left-0 z-30 border-t border-border bg-sidebar pb-[env(safe-area-inset-bottom,0px)] md:hidden"
       >
         <div className="grid grid-cols-5">
           {PRIMARY_TABS.map((item) => {
@@ -88,7 +88,7 @@ export function BottomTabBar({
                 }}
                 className={clsx(
                   "relative flex min-h-14 flex-col items-center justify-center gap-1 px-1 py-1.5 text-[11px] font-medium transition-colors duration-150 active:scale-[0.96] cursor-pointer",
-                  isActive ? "text-primary" : "text-secondary hover:text-primary",
+                  isActive ? "text-accent" : "text-secondary hover:text-primary",
                 )}
               >
                 <span className="relative">
@@ -127,7 +127,7 @@ export function BottomTabBar({
       <BottomSheet open={moreOpen} onClose={() => setMoreOpen(false)} title="More">
         <div className="space-y-3">
           {onOpenSettings && (
-            <ul className="divide-y divide-border overflow-hidden rounded-[14px] border border-border bg-surface">
+            <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
               <li>
                 <button
                   type="button"
@@ -171,7 +171,7 @@ export function BottomTabBar({
                 >
                   <span className="flex min-w-0 items-center gap-3">
                     <Settings size={18} strokeWidth={1.65} className="shrink-0 text-secondary" />
-                    <span className="truncate">System &amp; Logs</span>
+                    <span className="truncate">Status</span>
                   </span>
                   <span className="flex shrink-0 items-center gap-2">
                     {totalCapsCount > 0 && (
@@ -186,7 +186,7 @@ export function BottomTabBar({
             </ul>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-border bg-surface px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-surface px-4 py-3">
             <div className="min-w-0 flex-1">
               <StatusDot status={statusDotKind} label={targetLabel} />
             </div>

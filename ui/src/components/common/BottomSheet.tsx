@@ -450,7 +450,7 @@ export function BottomSheet({
               }
             }}
             className={clsx(
-              "relative z-10 mx-auto flex max-h-[85dvh] w-full max-w-[540px] flex-col rounded-t-[20px] border-x border-t border-border-strong/80 bg-raised text-primary shadow-2xl select-none will-change-transform",
+              "relative z-10 mx-auto flex max-h-[85dvh] w-full max-w-[540px] flex-col rounded-t-2xl border-x border-t border-border-strong/80 bg-raised text-primary shadow-2xl select-none will-change-transform",
               className,
             )}
           >

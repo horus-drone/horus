@@ -67,7 +67,7 @@ export function StatusBanner({
   const isMultiline = Boolean(detail && detail.includes("\n"));
   const containerClass =
     variant === "inline"
-      ? "flex flex-wrap items-center justify-between gap-3 rounded-[8px] border border-border bg-canvas px-3.5 py-2.5"
+      ? "flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-canvas px-3.5 py-2.5"
       : "flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-surface px-4 py-2.5 md:px-5";
 
   return (
