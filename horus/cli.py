@@ -444,6 +444,14 @@ def _run_setup(args: argparse.Namespace) -> int:
             print(f"[WARN] {mismatch}")
         statuses = check_assets()
         vision_statuses = check_autonomy_model_files(sam2_size=sam2_size)
+        if getattr(args, "molmo3", False):
+            from horus.autonomy.models import molmo3_readiness
+
+            m3_check = molmo3_readiness()
+            vision_statuses["molmo3"] = {
+                "available": bool(m3_check.get("ready")),
+                "detail": "; ".join(str(item.get("detail") or "") for item in m3_check.get("items") or []),
+            }
         ok = assets_ready(statuses) and all(bool(v.get("available")) for v in vision_statuses.values())
         if _RICH_AVAILABLE and _is_interactive_tty(sys.stdout):
             from rich.table import Table
@@ -525,6 +533,24 @@ def _run_setup(args: argparse.Namespace) -> int:
                 print(f"[warning] {w}", file=sys.stderr)
         except Exception as exc:
             print(f"Local VLM setup failed: {exc}", file=sys.stderr)
+            return 1
+
+    if getattr(args, "molmo3", False):
+        from horus.autonomy.local_models import setup_molmo3_model
+        from horus.autonomy.models import MOLMO3_DEFAULT_REPO_ID
+
+        repo_id = str(getattr(args, "molmo3_repo", None) or MOLMO3_DEFAULT_REPO_ID)
+        try:
+            m3_res = setup_molmo3_model(repo_id=repo_id, progress_cb=lambda m: print(m, flush=True))
+            deps = m3_res.get("dependencies") or {}
+            print(
+                f"Molmo3-4B ({m3_res['repo_id']}) at {m3_res['model_dir']} "
+                f"[ready={m3_res['ready']}, {deps.get('detail', '')}]"
+            )
+            for w in deps.get("warnings") or []:
+                print(f"[warning] {w}", file=sys.stderr)
+        except Exception as exc:
+            print(f"Molmo3 setup failed: {exc}", file=sys.stderr)
             return 1
 
     if args.with_grounder:
@@ -869,6 +895,16 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="PRESET",
         help="Also install a local VLM GGUF + mmproj + llama-server (default: qwen3.5-4b)",
+    )
+    p_setup.add_argument(
+        "--molmo3",
+        action="store_true",
+        help="Also download Imaginare/Molmo3-4B-bnb-4bit and verify Molmo3 dependencies",
+    )
+    p_setup.add_argument(
+        "--molmo3-repo",
+        default="Imaginare/Molmo3-4B-bnb-4bit",
+        help="Hugging Face repo ID for Molmo3 (default: Imaginare/Molmo3-4B-bnb-4bit)",
     )
     add_logging_arguments(p_setup)
 

@@ -1,10 +1,10 @@
 import { RotateCcw, Save } from "lucide-react";
 import { useEffect, useState } from "react";
 import { horusApi } from "../api";
-import type { EnvironmentMode, StudioSettingsData, StudioStatus } from "../types";
+import type { EnvironmentMode, Molmo3Status, StudioSettingsData, StudioStatus } from "../types";
 import { Button } from "./common/Button";
 import { StatusDot } from "./common/StatusDot";
-import { Switch } from "./common/Surface";
+import { Select, Switch } from "./common/Surface";
 import { useToast } from "./common/Toast";
 
 interface Props {
@@ -39,6 +39,11 @@ interface FlightDraft {
   aiMaxTurns: number;
   aiTimeoutS: number;
   aiMaxTokens: number;
+  molmo3VisionMode: "video" | "image";
+  molmo3VideoFps: number;
+  molmo3VideoDurationS: number;
+  molmo3VideoMaxFrames: number;
+  molmo3MaxCrops: number;
 }
 
 function draftFromSettings(s?: Partial<StudioSettingsData>): FlightDraft {
@@ -65,6 +70,11 @@ function draftFromSettings(s?: Partial<StudioSettingsData>): FlightDraft {
     aiMaxTurns: s?.ai_max_turns ?? 40,
     aiTimeoutS: s?.ai_timeout_s ?? 180,
     aiMaxTokens: s?.ai_max_tokens ?? 8000,
+    molmo3VisionMode: s?.molmo3_vision_mode === "image" ? "image" : "video",
+    molmo3VideoFps: s?.molmo3_video_fps ?? 2.0,
+    molmo3VideoDurationS: s?.molmo3_video_duration_s ?? 6.0,
+    molmo3VideoMaxFrames: s?.molmo3_video_max_frames ?? 8,
+    molmo3MaxCrops: s?.molmo3_max_crops ?? 0,
   };
 }
 
@@ -125,8 +135,15 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
   const [applyingMode, setApplyingMode] = useState(false);
 
   const [switchingEnv, setSwitchingEnv] = useState(false);
+  const [molmo3Status, setMolmo3Status] = useState<Molmo3Status | null>(null);
+  const [molmo3Busy, setMolmo3Busy] = useState<"load" | "unload" | null>(null);
   const envMode: EnvironmentMode = studioStatus?.autonomy?.environment_mode || "indoor";
   const envVisible = studioStatus?.autonomy?.control_system === "autonomy";
+
+  useEffect(() => {
+    if (!active) return;
+    horusApi.getMolmo3Status(token).then(setMolmo3Status).catch(() => {});
+  }, [active, token, running]);
 
   useEffect(() => {
     setDelayMs(studioStatus?.link_shaper.delay_ms ?? 0);
@@ -186,6 +203,11 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
         ai_max_turns: draft.aiMaxTurns,
         ai_timeout_s: draft.aiTimeoutS,
         ai_max_tokens: draft.aiMaxTokens,
+        molmo3_vision_mode: draft.molmo3VisionMode,
+        molmo3_video_fps: draft.molmo3VideoFps,
+        molmo3_video_duration_s: draft.molmo3VideoDurationS,
+        molmo3_video_max_frames: draft.molmo3VideoMaxFrames,
+        molmo3_max_crops: draft.molmo3MaxCrops,
       });
       const next = draftFromSettings(updated.settings);
       setSaved(next);
@@ -673,6 +695,125 @@ export function FlightSettingsPanel({ token, active = true, running, studioStatu
               step={1000}
               onChange={(v) => patch("aiMaxTokens", v)}
             />
+          </div>
+        </section>
+
+        {/* Molmo3 Vision & Live Video Controls */}
+        <section className="flex flex-col gap-2">
+          <div className="flex items-center justify-between px-0.5">
+            <span className="text-[11.5px] font-semibold uppercase tracking-wider text-muted">
+              Molmo3 Vision &amp; Live Video
+            </span>
+            <div className="flex items-center gap-1.5">
+              {molmo3Status?.loaded ? (
+                <Button
+                  size="sm"
+                  loading={molmo3Busy === "unload"}
+                  disabled={!running}
+                  onClick={() => {
+                    setMolmo3Busy("unload");
+                    void horusApi
+                      .molmo3Lifecycle(token, "unload")
+                      .then((st) => {
+                        setMolmo3Status(st);
+                        toast.info("Molmo3 unloaded");
+                      })
+                      .catch((e: unknown) =>
+                        toast.error("Unload failed", e instanceof Error ? e.message : String(e)),
+                      )
+                      .finally(() => setMolmo3Busy(null));
+                  }}
+                >
+                  Unload Molmo3
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  loading={molmo3Busy === "load"}
+                  disabled={!running || !molmo3Status?.readiness?.ready}
+                  onClick={() => {
+                    setMolmo3Busy("load");
+                    void horusApi
+                      .molmo3Lifecycle(token, "load")
+                      .then((st) => {
+                        setMolmo3Status(st);
+                        toast.success("Molmo3 loaded");
+                      })
+                      .catch((e: unknown) =>
+                        toast.error("Load failed", e instanceof Error ? e.message : String(e)),
+                      )
+                      .finally(() => setMolmo3Busy(null));
+                  }}
+                >
+                  Load Molmo3
+                </Button>
+              )}
+            </div>
+          </div>
+          <div className="divide-y divide-border rounded-[12px] border border-border bg-canvas">
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div className="flex flex-col">
+                <span className="text-[13px] font-medium text-primary">Mission Vision Mode</span>
+                <span className="text-[11.5px] text-muted">
+                  Feed Molmo3 the rolling live drone video clip or the latest single frame in Mission chat.
+                </span>
+              </div>
+              <Select
+                value={draft.molmo3VisionMode}
+                onChange={(e) => patch("molmo3VisionMode", e.target.value === "image" ? "image" : "video")}
+                className="!w-auto"
+              >
+                <option value="video">Live Video</option>
+                <option value="image">Single Frame</option>
+              </Select>
+            </div>
+            <RangeRow
+              label="Video Sampling FPS"
+              hint="How densely Molmo3 samples the live drone video buffer (default 2.0 fps, Molmo3 native cap)."
+              value={draft.molmo3VideoFps}
+              valueLabel={`${draft.molmo3VideoFps.toFixed(2)} fps`}
+              min={0.25}
+              max={2.0}
+              step={0.25}
+              onChange={(v) => patch("molmo3VideoFps", v)}
+            />
+            <RangeRow
+              label="Video Clip Duration"
+              hint="Trailing seconds of live flight footage sampled per Mission turn."
+              value={draft.molmo3VideoDurationS}
+              valueLabel={`${Math.round(draft.molmo3VideoDurationS)} s`}
+              min={2}
+              max={20}
+              step={1}
+              onChange={(v) => patch("molmo3VideoDurationS", v)}
+            />
+            <RangeRow
+              label="Max Video Frames"
+              hint="Upper bound on frames passed to Molmo3 per video turn."
+              value={draft.molmo3VideoMaxFrames}
+              valueLabel={`${Math.round(draft.molmo3VideoMaxFrames)}`}
+              min={2}
+              max={24}
+              step={1}
+              onChange={(v) => patch("molmo3VideoMaxFrames", v)}
+            />
+            <div className="flex items-center justify-between gap-3 px-4 py-3">
+              <div className="flex flex-col">
+                <span className="text-[13px] font-medium text-primary">Single-Frame Crops</span>
+                <span className="text-[11.5px] text-muted">0 = auto-select by available VRAM (4 on 6 GB GPUs).</span>
+              </div>
+              <Select
+                value={String(draft.molmo3MaxCrops)}
+                onChange={(e) => patch("molmo3MaxCrops", Number(e.target.value))}
+                className="!w-auto"
+              >
+                <option value="0">Auto</option>
+                <option value="4">4 crops</option>
+                <option value="8">8 crops</option>
+                <option value="12">12 crops</option>
+                <option value="24">24 crops</option>
+              </Select>
+            </div>
           </div>
         </section>
       </div>

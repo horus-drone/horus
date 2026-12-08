@@ -26,6 +26,7 @@ function keySourceBadge(
   provider: GroundingProviderName,
 ): { tone: "ok" | "neutral"; label: string } {
   if (provider === "agent") return { tone: "ok", label: "Direct Agent Vision" };
+  if (provider === "molmo3") return { tone: "ok", label: "Molmo3-4B (4-bit)" };
   if (provider === "local") return { tone: "ok", label: "Offline / Local PC" };
   if (!status || !status.configured) return { tone: "neutral", label: "Needs setup" };
   if (status.source === "env") return { tone: "ok", label: "Configured from .env" };
@@ -113,9 +114,11 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
       ? "gemini"
       : status?.grounding_provider === "local"
         ? "local"
-        : status?.grounding_provider === "moondream"
-          ? "moondream"
-          : "agent";
+        : status?.grounding_provider === "molmo3"
+          ? "molmo3"
+          : status?.grounding_provider === "moondream"
+            ? "moondream"
+            : "agent";
   const activeKeyStatus =
     spotter === "gemini" ? status?.gemini_key : spotter === "moondream" ? status?.moondream_key : undefined;
   const badge = keySourceBadge(activeKeyStatus, spotter);
@@ -139,11 +142,13 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
       const label =
         nextProvider === "agent"
           ? "AI Agent Vision (Direct Coordinates)"
-          : nextProvider === "moondream"
-            ? "Moondream Cloud"
-            : nextProvider === "gemini"
-              ? "Gemini Robotics-ER 2"
-              : "Local Model (PC)";
+          : nextProvider === "molmo3"
+            ? "Molmo3-4B (Local 4-bit)"
+            : nextProvider === "moondream"
+              ? "Moondream Cloud"
+              : nextProvider === "gemini"
+                ? "Gemini Robotics-ER 2"
+                : "Local Model (PC)";
       toast.success(`Visual Spotter set to ${label}`);
     } catch (e: unknown) {
       toast.error("Failed to switch Visual Spotter", e instanceof Error ? e.message : String(e));
@@ -302,11 +307,20 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
           onChange={(e) => {
             const v = e.target.value;
             void handleSelectSpotter(
-              v === "gemini" ? "gemini" : v === "local" ? "local" : v === "moondream" ? "moondream" : "agent",
+              v === "gemini"
+                ? "gemini"
+                : v === "local"
+                  ? "local"
+                  : v === "molmo3"
+                    ? "molmo3"
+                    : v === "moondream"
+                      ? "moondream"
+                      : "agent",
             );
           }}
         >
           <option value="agent">AI Agent Vision (Recommended, Direct Coordinates)</option>
+          <option value="molmo3">Molmo3-4B (Local 4-bit, Point/Seg/3D/Video)</option>
           <option value="moondream">Moondream Cloud (Optional Spotter)</option>
           <option value="gemini">Gemini Robotics-ER 2 (Optional Spotter)</option>
           <option value="local">Local VLM (PC, Optional Spotter)</option>
@@ -315,11 +329,13 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
       <p className="-mt-1 text-[12px] text-secondary">
         {spotter === "agent"
           ? "Your multimodal AI Pilot or external MCP agent inspects clean 0.0..1.0 coordinate frames and locks DAM4SAM (SAM 2.1) + Depth Anything V2 directly via lock_target()."
-          : spotter === "moondream"
-            ? "Uses Moondream Cloud (moondream3.1-9B-A2B) for 756px tiled /detect, /point fallback, and spatial-ref verify."
-            : spotter === "gemini"
-              ? "Uses Google gemini-robotics-er-2-preview (v1beta Interactions API) for bounding-box and [y, x] spotting."
-              : "Runs fully offline on this PC via built-in llama-server (./models/local_vlm/) or an external server (Ollama / LM Studio)."}
+          : spotter === "molmo3"
+            ? "Runs Imaginare/Molmo3-4B-bnb-4bit in-process for 2D pointing, segmentation masks, metric point depth, 3D boxes, and live video QA/tracking."
+            : spotter === "moondream"
+              ? "Uses Moondream Cloud (moondream3.1-9B-A2B) for 756px tiled /detect, /point fallback, and spatial-ref verify."
+              : spotter === "gemini"
+                ? "Uses Google gemini-robotics-er-2-preview (v1beta Interactions API) for bounding-box and [y, x] spotting."
+                : "Runs fully offline on this PC via built-in llama-server (./models/local_vlm/) or an external server (Ollama / LM Studio)."}
       </p>
 
       <Field label="SAM 2.1 Tracker Model">
@@ -345,6 +361,20 @@ export function VisualSpotterConfig({ token, initialStatus = null, onUpdated }: 
           few pixels wide, returns <code className="font-mono text-primary">no_lock</code> and flies
           nothing.
         </p>
+      ) : spotter === "molmo3" ? (
+        <div className="flex flex-col gap-2 rounded-[8px] border border-border bg-canvas px-3 py-2.5 text-[12px] text-secondary">
+          <span>
+            Uses <code className="font-mono text-primary">Imaginare/Molmo3-4B-bnb-4bit</code> locally
+            for target spotting, and can also be selected as your AI Pilot in{" "}
+            <strong className="text-primary">Settings -&gt; AI &amp; Vision</strong> to fly via the{" "}
+            <strong className="text-primary">Mission</strong> tab.
+          </span>
+          <div>
+            <Button size="sm" loading={testingKey} onClick={() => void handleTestKey()}>
+              <PlugZap size={13} /> Check Molmo3 Readiness
+            </Button>
+          </div>
+        </div>
       ) : spotter === "local" ? (
         <div className="flex flex-col gap-3">
           <div className="inline-flex rounded-[8px] border border-border bg-surface p-1">

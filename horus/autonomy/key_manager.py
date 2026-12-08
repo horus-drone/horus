@@ -653,6 +653,19 @@ def test_grounding_connection(
         from horus.autonomy.grounding_service import AgentGroundingProvider
 
         return AgentGroundingProvider().test_connection()
+    if norm == "molmo3":
+        from horus.autonomy.models import molmo3_readiness
+
+        r = molmo3_readiness()
+        return {
+            "ok": bool(r["ready"]),
+            "provider": "molmo3",
+            "model": r["repo_id"],
+            "latency_ms": 0,
+            "detail": f"Ready at {r['path']} ({r['dependencies']['detail']})" if r["ready"] else r["fix_hint"],
+            "error": None if r["ready"] else r["fix_hint"],
+            "error_kind": None if r["ready"] else "missing_model",
+        }
     if norm == "gemini":
         return test_gemini_connection(
             store,

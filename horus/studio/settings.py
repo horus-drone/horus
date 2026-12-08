@@ -44,6 +44,7 @@ DEFAULT_MODELS = {
     "custom": "qwen2.5:14b",
     "claude-code": "sonnet",
     "omp": "default",
+    "molmo3": "Imaginare/Molmo3-4B-bnb-4bit",
 }
 
 FALLBACK_PROVIDER_MODELS: dict[str, list[dict[str, str]]] = {
@@ -81,6 +82,9 @@ FALLBACK_PROVIDER_MODELS: dict[str, list[dict[str, str]]] = {
     "custom": [
         {"id": "qwen2.5:14b", "label": "Qwen 2.5 14B"},
         {"id": "qwen3.5:4b", "label": "Qwen 3.5 4B"},
+    ],
+    "molmo3": [
+        {"id": "Imaginare/Molmo3-4B-bnb-4bit", "label": "Molmo3-4B 4-bit (Local Vision + Grounding + Video)"},
     ],
 }
 
@@ -139,8 +143,15 @@ class StudioSettings:
     # Layer 2 Flight Control Engine ("classic" | "autonomy")
     control_system: str = "classic"
     environment_mode: str = "indoor"
-    autonomy_grounding_provider: str = "agent"  # agent | moondream | gemini | local
+    autonomy_grounding_provider: str = "agent"  # agent | moondream | gemini | local | molmo3
     autonomy_sam2_size: str = "sam2.1-hiera-small"  # sam2.1-hiera-tiny | sam2.1-hiera-small | sam2.1-hiera-base-plus
+    molmo3_repo_id: str = "Imaginare/Molmo3-4B-bnb-4bit"
+    molmo3_vision_mode: str = "video"
+    molmo3_max_crops: int = 0
+    molmo3_vram_policy: str = "auto"
+    molmo3_video_fps: float = 2.0
+    molmo3_video_duration_s: float = 6.0
+    molmo3_video_max_frames: int = 8
     autonomy_local_mode: str = "managed"  # managed | external
     autonomy_local_model_dir: str = "qwen3.5-4b"
     autonomy_local_base_url: str = "http://127.0.0.1:11434/v1"
@@ -190,7 +201,12 @@ class StudioSettings:
         raw_env = str(data.get("environment_mode", "indoor") or "indoor").strip().lower()
         environment_mode = raw_env if raw_env in {"indoor", "outdoor"} else "indoor"
         raw_gp = str(_pick("autonomy_grounding_provider", "robotics_grounding_provider", "agent") or "agent").strip().lower()
-        grounding_provider = raw_gp if raw_gp in {"agent", "moondream", "gemini", "local"} else "agent"
+        grounding_provider = raw_gp if raw_gp in {"agent", "moondream", "gemini", "local", "molmo3"} else "agent"
+        molmo3_repo_id = str(data.get("molmo3_repo_id", "Imaginare/Molmo3-4B-bnb-4bit") or "Imaginare/Molmo3-4B-bnb-4bit").strip()
+        raw_mvis = str(data.get("molmo3_vision_mode", "video") or "video").strip().lower()
+        molmo3_vision_mode = raw_mvis if raw_mvis in {"video", "image"} else "video"
+        raw_mpol = str(data.get("molmo3_vram_policy", "auto") or "auto").strip().lower()
+        molmo3_vram_policy = raw_mpol if raw_mpol in {"auto", "coexist", "offload"} else "auto"
         from horus.autonomy.models import normalize_sam2_size
 
         sam2_size = normalize_sam2_size(_pick("autonomy_sam2_size", "robotics_sam2_size"))
@@ -247,6 +263,13 @@ class StudioSettings:
             environment_mode=environment_mode,
             autonomy_grounding_provider=grounding_provider,
             autonomy_sam2_size=sam2_size,
+            molmo3_repo_id=molmo3_repo_id,
+            molmo3_vision_mode=molmo3_vision_mode,
+            molmo3_max_crops=_int("molmo3_max_crops", 0, 0, 24),
+            molmo3_vram_policy=molmo3_vram_policy,
+            molmo3_video_fps=_num("molmo3_video_fps", 2.0, 0.25, 4.0),
+            molmo3_video_duration_s=_num("molmo3_video_duration_s", 6.0, 1.0, 30.0),
+            molmo3_video_max_frames=_int("molmo3_video_max_frames", 8, 2, 32),
             autonomy_local_mode=local_mode,
             autonomy_local_model_dir=local_model_dir,
             autonomy_local_base_url=local_base_url,
@@ -480,6 +503,24 @@ class StudioSettingsStore:
                 "reasoning_effort": settings.omp_thinking or effort,
                 "detail": f"OMP/Pi CLI ready ({cmd})" if found else f"`{cmd}` CLI not found on PATH",
             }
+        if provider == "molmo3":
+            from horus.autonomy.models import molmo3_readiness
+
+            r = molmo3_readiness()
+            return {
+                "configured": bool(r["ready"]),
+                "provider": "molmo3",
+                "effective_provider": "molmo3",
+                "model": settings.molmo3_repo_id,
+                "base_url": None,
+                "api_key": None,
+                "reasoning_effort": None,
+                "detail": (
+                    f"Molmo3-4B ready ({r['path']})"
+                    if r["ready"]
+                    else str(r.get("fix_hint") or "Run `horus setup --molmo3`")
+                ),
+            }
         raise ValueError(f"unsupported ai_provider {provider!r}")
 
     def commander_settings(self) -> tuple[CommanderSettings, str | None, dict[str, Any]]:
@@ -513,6 +554,21 @@ class StudioSettingsStore:
                 max_tokens=settings.ai_max_tokens,
                 timeout_s=settings.ai_timeout_s,
                 max_turns=settings.ai_max_turns,
+            )
+            return cs, None, resolved
+        if eff == "molmo3":
+            cs = CommanderSettings(
+                provider="molmo3",
+                model=settings.molmo3_repo_id,
+                max_tokens=settings.ai_max_tokens,
+                timeout_s=settings.ai_timeout_s,
+                max_turns=settings.ai_max_turns,
+                molmo3_vision_mode=settings.molmo3_vision_mode,
+                molmo3_video_fps=settings.molmo3_video_fps,
+                molmo3_video_duration_s=settings.molmo3_video_duration_s,
+                molmo3_video_max_frames=settings.molmo3_video_max_frames,
+                molmo3_max_crops=settings.molmo3_max_crops,
+                molmo3_vram_policy=settings.molmo3_vram_policy,
             )
             return cs, None, resolved
         cs = CommanderSettings(
@@ -599,7 +655,7 @@ def test_ai_connection(
     if not resolved["configured"]:
         return {"ok": False, "provider": resolved["provider"], "detail": resolved["detail"]}
     provider = resolved["provider"]
-    if provider in {"claude-code", "omp"}:
+    if provider in {"claude-code", "omp", "molmo3"}:
         return {"ok": True, "provider": provider, "detail": resolved["detail"]}
 
     api_key = resolved["api_key"] or ""
@@ -653,11 +709,11 @@ def list_ai_provider_models(
     default_model = DEFAULT_MODELS.get(eff_provider, "")
     fallback_models = list(FALLBACK_PROVIDER_MODELS.get(eff_provider, ()))
 
-    if eff_provider in {"claude-code", "omp", "unconfigured"}:
+    if eff_provider in {"claude-code", "omp", "molmo3", "unconfigured"}:
         return {
             "ok": eff_provider != "unconfigured",
             "provider": eff_provider,
-            "models": [],
+            "models": fallback_models if eff_provider == "molmo3" else [],
             "default_model": default_model,
             "source": "fallback",
             "error": None if eff_provider != "unconfigured" else "No active AI provider configured.",

@@ -19,10 +19,13 @@ import httpx
 
 from horus.autonomy.models import (
     DEFAULT_SAM2_SIZE,
+    MOLMO3_DEFAULT_REPO_ID,
     SAM2_MODEL_SPECS,
+    check_molmo3_dependencies,
     normalize_sam2_size,
     resolve_depth_model_path,
     resolve_autonomy_models_dir,
+    resolve_molmo3_model_path,
     resolve_sam2_model_path,
 )
 
@@ -564,4 +567,49 @@ def setup_local_vlm(
         "downloaded": downloaded,
         "skipped": skipped,
         "warnings": warnings,
+    }
+
+
+def setup_molmo3_model(
+    *,
+    repo_id: str = MOLMO3_DEFAULT_REPO_ID,
+    models_root: Path | str | None = None,
+    hf_snapshot_fn: Callable[..., str] | None = None,
+    progress_cb: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Download `Imaginare/Molmo3-4B-bnb-4bit` into `./models/Molmo3-4B-bnb-4bit/` and check dependencies."""
+    log = progress_cb or (lambda msg: logger.info("%s", msg))
+    eff_repo = (repo_id or MOLMO3_DEFAULT_REPO_ID).strip()
+    target_dir = resolve_molmo3_model_path(models_root)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    downloaded: list[str] = []
+    skipped: list[str] = []
+    has_cfg = (target_dir / "config.json").is_file()
+    has_weights = (target_dir / "model.safetensors").is_file() or any(target_dir.glob("model-*.safetensors"))
+    has_proc = (target_dir / "processing_molmo3.py").is_file()
+
+    if has_cfg and has_weights and has_proc:
+        skipped.append(target_dir.name)
+        log(f"[skip] {target_dir.name} already exists at {target_dir}")
+    else:
+        if hf_snapshot_fn is None:
+            from huggingface_hub import snapshot_download
+
+            hf_snapshot_fn = snapshot_download
+        log(f"[download] Fetching {eff_repo} -> {target_dir}...")
+        hf_snapshot_fn(repo_id=eff_repo, local_dir=str(target_dir))
+        downloaded.append(target_dir.name)
+
+    deps = check_molmo3_dependencies()
+    weights_ok = (target_dir / "config.json").is_file() and (
+        (target_dir / "model.safetensors").is_file() or any(target_dir.glob("model-*.safetensors"))
+    )
+    return {
+        "repo_id": eff_repo,
+        "model_dir": str(target_dir),
+        "downloaded": downloaded,
+        "skipped": skipped,
+        "dependencies": deps,
+        "ready": bool(weights_ok and deps.get("ok")),
     }

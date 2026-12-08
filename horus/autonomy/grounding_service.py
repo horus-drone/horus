@@ -1981,3 +1981,239 @@ class AgentGroundingProvider:
             "max_calls_per_mission": 0,
             "last_latency_ms": 0,
         }
+
+
+class Molmo3GroundingProvider:
+    """In-process GroundingProvider backed by `Molmo3Engine` (4-bit quantized Molmo3-4B)."""
+
+    provider_name = "molmo3"
+
+    def __init__(
+        self,
+        engine: Any | None = None,
+        *,
+        event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
+    ) -> None:
+        if engine is None:
+            from horus.autonomy.molmo3_engine import Molmo3Engine
+
+            engine = Molmo3Engine()
+        self.engine = engine
+        self._event_callback = event_callback
+        self.calls_skill = 0
+        self.calls_mission = 0
+        self._last_latency_ms = 0
+        self._last_error: str | None = None
+
+    def is_available(self) -> bool:
+        from horus.autonomy.models import molmo3_readiness
+
+        if self.engine.is_loaded():
+            return True
+        return bool(molmo3_readiness().get("ready"))
+
+    def reload_api_key(self, api_key: str | None) -> None:
+        del api_key
+        return None
+
+    def begin_skill(self) -> None:
+        self.calls_skill = 0
+
+    def reset_mission(self) -> None:
+        self.calls_skill = 0
+        self.calls_mission = 0
+        self._last_error = None
+
+    def reset_skill_budget(self) -> None:
+        self.begin_skill()
+
+    def reset_mission_budget(self) -> None:
+        self.reset_mission()
+
+    def update_limits(
+        self,
+        *,
+        max_calls_per_skill: int | None = None,
+        max_calls_per_mission: int | None = None,
+    ) -> None:
+        del max_calls_per_skill, max_calls_per_mission
+        return None
+
+    def locate_target(
+        self,
+        raw_jpeg_bytes: bytes,
+        description: str,
+        *,
+        allow_point_fallback: bool = True,
+    ) -> LocateTargetResult:
+        self.calls_skill += 1
+        self.calls_mission += 1
+        prompt = (
+            f"Point to {description} and tell me how far it is from the camera."
+            if allow_point_fallback
+            else f"Segment {description}."
+        )
+        try:
+            res = self.engine.query_image(raw_jpeg_bytes, prompt, max_new_tokens=256)
+            self._last_latency_ms = int(res.get("latency_ms", 0))
+            self._last_error = None
+            point_norm: tuple[float, float] | None = None
+            bbox_norm: tuple[float, float, float, float] | None = None
+            confidence = 0.0
+            used_point = False
+
+            for el in res.get("elements") or []:
+                el_conf = el.get("confidence")
+                if isinstance(el_conf, (int, float)):
+                    confidence = max(confidence, float(el_conf))
+                for m in el.get("masks") or []:
+                    mb = m.get("bbox_norm")
+                    mc = m.get("center_norm")
+                    if isinstance(mb, list) and len(mb) == 4:
+                        bbox_norm = clamp_norm_bbox(mb[0], mb[1], mb[2], mb[3])
+                    if isinstance(mc, list) and len(mc) == 2:
+                        point_norm = (float(mc[0]), float(mc[1]))
+                    if bbox_norm is not None:
+                        break
+                for c in el.get("coordinates") or []:
+                    if "x_norm" in c and "y_norm" in c:
+                        point_norm = (
+                            max(0.0, min(1.0, float(c["x_norm"]))),
+                            max(0.0, min(1.0, float(c["y_norm"]))),
+                        )
+                        break
+                if point_norm is not None and bbox_norm is not None:
+                    break
+
+            if point_norm is not None and bbox_norm is None and allow_point_fallback:
+                bbox_norm = synthetic_box_from_point(point_norm[0], point_norm[1])
+                used_point = True
+            elif bbox_norm is not None and point_norm is None:
+                point_norm = (0.5 * (bbox_norm[0] + bbox_norm[2]), 0.5 * (bbox_norm[1] + bbox_norm[3]))
+
+            found = point_norm is not None and bbox_norm is not None
+            if found and confidence <= 0.0:
+                confidence = 0.85
+
+            if self._event_callback is not None:
+                try:
+                    self._event_callback(
+                        "grounding_call",
+                        f"molmo3.locate_target ({self._last_latency_ms} ms, {'found' if found else 'miss'})",
+                        {
+                            "provider": "molmo3",
+                            "model": self.engine.repo_id,
+                            "operation": "locate_target",
+                            "latency_ms": self._last_latency_ms,
+                            "ok": True,
+                            "found": found,
+                        },
+                    )
+                except Exception:
+                    pass
+
+            return LocateTargetResult(
+                found=found,
+                bbox_norm=bbox_norm if found else None,
+                point_norm=point_norm if found else None,
+                confidence=round(confidence, 3) if found else 0.0,
+                reason=str(res.get("text") or "").strip()[:200] or ("Molmo3 located target" if found else "Not found"),
+                provider="molmo3",
+                latency_ms=self._last_latency_ms,
+                used_point_fallback=used_point,
+                metrics={"elements": res.get("elements") or []},
+            )
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            return LocateTargetResult(
+                found=False,
+                confidence=0.0,
+                reason=self._last_error,
+                provider="molmo3",
+                latency_ms=0,
+                error_kind="other",
+                error_message=self._last_error,
+            )
+
+    def verify_target(
+        self,
+        crop_jpeg_bytes: bytes,
+        description: str,
+        *,
+        full_frame_jpeg_bytes: bytes | None = None,
+        bbox_norm: tuple[float, float, float, float] | None = None,
+    ) -> VerifyTargetResult:
+        del full_frame_jpeg_bytes, bbox_norm
+        self.calls_skill += 1
+        self.calls_mission += 1
+        prompt = (
+            f"Does the main object in this cropped drone camera image match: {json.dumps(description)}? "
+            "Start your reply with YES or NO followed by a short reason."
+        )
+        try:
+            res = self.engine.query_image(crop_jpeg_bytes, prompt, max_new_tokens=48, max_crops=1)
+            self._last_latency_ms = int(res.get("latency_ms", 0))
+            self._last_error = None
+            text = str(res.get("text") or "").strip()
+            low = text.lower()
+            match_val: bool | None = None
+            if low.startswith("yes") or " yes" in low:
+                match_val = True
+            elif low.startswith("no") or "not match" in low:
+                match_val = False
+            return VerifyTargetResult(
+                match=match_val,
+                confidence=0.85 if match_val is not None else 0.0,
+                reason=text[:200],
+                provider="molmo3",
+                latency_ms=self._last_latency_ms,
+            )
+        except Exception as exc:
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            return VerifyTargetResult(
+                match=None,
+                confidence=0.0,
+                reason=self._last_error,
+                provider="molmo3",
+                latency_ms=0,
+                error_kind="other",
+                error_message=self._last_error,
+            )
+
+    def test_connection(self) -> dict[str, Any]:
+        st = self.engine.status()
+        readiness = st.get("readiness") or {}
+        ready = bool(readiness.get("ready")) or bool(st.get("loaded"))
+        return {
+            "ok": ready,
+            "provider": "molmo3",
+            "model": self.engine.repo_id,
+            "latency_ms": self._last_latency_ms,
+            "detail": (
+                f"Loaded on {st['runtime']['device']} ({st['runtime']['precision']})"
+                if st.get("loaded")
+                else (
+                    f"Ready ({readiness.get('path')})"
+                    if ready
+                    else str(readiness.get("fix_hint") or "Molmo3 weights or dependencies missing")
+                )
+            ),
+            "error": None if ready else str(readiness.get("fix_hint") or "Molmo3 not ready"),
+            "error_kind": None if ready else "missing_model",
+        }
+
+    def stats(self) -> dict[str, Any]:
+        st = self.engine.status()
+        return {
+            "provider": "molmo3",
+            "model": self.engine.repo_id,
+            "configured": self.is_available(),
+            "loaded": bool(st.get("loaded")),
+            "calls_skill": self.calls_skill,
+            "calls_mission": self.calls_mission,
+            "max_calls_per_skill": 0,
+            "max_calls_per_mission": 0,
+            "last_latency_ms": self._last_latency_ms,
+            "last_error": self._last_error or st.get("last_error"),
+            "runtime": st.get("runtime"),
+        }

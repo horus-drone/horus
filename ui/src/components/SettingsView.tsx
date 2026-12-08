@@ -18,6 +18,7 @@ import type {
   AiModelOption,
   CapabilityItem,
   McpConfigsResponse,
+  Molmo3Status,
   PhoneStatus,
   AutonomyStatus,
   SettingsTab,
@@ -93,6 +94,14 @@ export function SettingsView({
   const [aiMaxTokens, setAiMaxTokens] = useState(8000);
   const [aiTimeoutS, setAiTimeoutS] = useState(180);
   const [aiMaxTurns, setAiMaxTurns] = useState(40);
+  const [molmo3VisionMode, setMolmo3VisionMode] = useState<"video" | "image">("video");
+  const [molmo3VideoFps, setMolmo3VideoFps] = useState(2.0);
+  const [molmo3VideoDurationS, setMolmo3VideoDurationS] = useState(6);
+  const [molmo3VideoMaxFrames, setMolmo3VideoMaxFrames] = useState(8);
+  const [molmo3MaxCrops, setMolmo3MaxCrops] = useState(0);
+  const [molmo3VramPolicy, setMolmo3VramPolicy] = useState<"auto" | "coexist" | "offload">("auto");
+  const [molmo3Status, setMolmo3Status] = useState<Molmo3Status | null>(null);
+  const [molmo3Busy, setMolmo3Busy] = useState<"load" | "unload" | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [testingAi, setTestingAi] = useState(false);
   const [aiSaveState, setAiSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
@@ -112,6 +121,12 @@ export function SettingsView({
     aiMaxTokens: 8000,
     aiTimeoutS: 180,
     aiMaxTurns: 40,
+    molmo3VisionMode: "video" as "video" | "image",
+    molmo3VideoFps: 2.0,
+    molmo3VideoDurationS: 6,
+    molmo3VideoMaxFrames: 8,
+    molmo3MaxCrops: 0,
+    molmo3VramPolicy: "auto" as "auto" | "coexist" | "offload",
     apiKey: "",
   });
   const [mcpConfigs, setMcpConfigs] = useState<McpConfigsResponse | null>(null);
@@ -158,6 +173,13 @@ export function SettingsView({
         const nextMaxTokens = s.ai_max_tokens ?? 8000;
         const nextTimeoutS = s.ai_timeout_s ?? 180;
         const nextMaxTurns = s.ai_max_turns ?? 40;
+        const nextM3Vision: "video" | "image" = s.molmo3_vision_mode === "image" ? "image" : "video";
+        const nextM3Fps = s.molmo3_video_fps ?? 2.0;
+        const nextM3Dur = s.molmo3_video_duration_s ?? 6;
+        const nextM3Frames = s.molmo3_video_max_frames ?? 8;
+        const nextM3Crops = s.molmo3_max_crops ?? 0;
+        const nextM3Policy: "auto" | "coexist" | "offload" =
+          s.molmo3_vram_policy === "coexist" || s.molmo3_vram_policy === "offload" ? s.molmo3_vram_policy : "auto";
 
         setDefaultScene(nextScene);
         setPrefer3dView(nextPrefer3d);
@@ -174,6 +196,12 @@ export function SettingsView({
         setAiMaxTokens(nextMaxTokens);
         setAiTimeoutS(nextTimeoutS);
         setAiMaxTurns(nextMaxTurns);
+        setMolmo3VisionMode(nextM3Vision);
+        setMolmo3VideoFps(nextM3Fps);
+        setMolmo3VideoDurationS(nextM3Dur);
+        setMolmo3VideoMaxFrames(nextM3Frames);
+        setMolmo3MaxCrops(nextM3Crops);
+        setMolmo3VramPolicy(nextM3Policy);
         aiDraftRef.current = {
           provider: nextProvider,
           model: nextModel,
@@ -187,9 +215,20 @@ export function SettingsView({
           aiMaxTokens: nextMaxTokens,
           aiTimeoutS: nextTimeoutS,
           aiMaxTurns: nextMaxTurns,
+          molmo3VisionMode: nextM3Vision,
+          molmo3VideoFps: nextM3Fps,
+          molmo3VideoDurationS: nextM3Dur,
+          molmo3VideoMaxFrames: nextM3Frames,
+          molmo3MaxCrops: nextM3Crops,
+          molmo3VramPolicy: nextM3Policy,
           apiKey: "",
         };
       })
+      .catch(() => {});
+
+    horusApi
+      .getMolmo3Status(token)
+      .then(setMolmo3Status)
       .catch(() => {});
 
     horusApi
@@ -208,7 +247,7 @@ export function SettingsView({
   const fetchProviderModels = useCallback(
     async (targetProvider: string, customUrl?: string, unsavedApiKey?: string) => {
       const reqId = ++modelReqSeqRef.current;
-      if (targetProvider === "omp" || targetProvider === "claude-code") {
+      if (targetProvider === "omp" || targetProvider === "claude-code" || targetProvider === "molmo3") {
         setLiveModels([]);
         setLiveDefaultModel("");
         setLiveModelError(null);
@@ -331,6 +370,12 @@ export function SettingsView({
           ai_max_tokens: next.aiMaxTokens,
           ai_timeout_s: next.aiTimeoutS,
           ai_max_turns: next.aiMaxTurns,
+          molmo3_vision_mode: next.molmo3VisionMode,
+          molmo3_video_fps: next.molmo3VideoFps,
+          molmo3_video_duration_s: next.molmo3VideoDurationS,
+          molmo3_video_max_frames: next.molmo3VideoMaxFrames,
+          molmo3_max_crops: next.molmo3MaxCrops,
+          molmo3_vram_policy: next.molmo3VramPolicy,
           ...(Object.keys(secrets).length ? { secrets } : {}),
         });
         if (seq !== aiSaveSeqRef.current) return;
@@ -508,12 +553,13 @@ export function SettingsView({
                   <option value="openrouter">OpenRouter</option>
                   <option value="groq">Groq</option>
                   <option value="custom">Ollama / Custom OpenAI URL</option>
+                  <option value="molmo3">Molmo3-4B (Local 4-bit, Vision + Grounding + Video)</option>
                   <option value="omp">OMP / Pi Agent CLI</option>
                   <option value="claude-code">Claude Code CLI</option>
                 </Select>
               </Field>
 
-              {provider !== "omp" && provider !== "claude-code" && (
+              {provider !== "omp" && provider !== "claude-code" && provider !== "molmo3" && (
                 <Field
                   label="Model"
                   hint={
@@ -553,7 +599,7 @@ export function SettingsView({
                 </Field>
               )}
 
-              {provider !== "omp" && provider !== "claude-code" && (
+              {provider !== "omp" && provider !== "claude-code" && provider !== "molmo3" && (
                 <Field label="Thinking Effort" hint="higher = slower but more careful">
                   <Select
                     value={effort}
@@ -589,6 +635,156 @@ export function SettingsView({
                   placeholder="Paste API key to save or replace"
                 />
               </Field>
+            )}
+
+            {provider === "molmo3" && (
+              <div className="flex flex-col gap-4 border-t border-border pt-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[14px] font-medium text-primary">
+                      Molmo3-4B Local Vision Pilot
+                    </span>
+                    <StatusBadge tone={molmo3Status?.loaded ? "ok" : molmo3Status?.readiness?.ready ? "neutral" : "warn"}>
+                      {molmo3Status?.loaded
+                        ? "Loaded"
+                        : molmo3Status?.readiness?.ready
+                          ? "Ready (Unloaded)"
+                          : "Needs Setup"}
+                    </StatusBadge>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      loading={molmo3Busy === "load"}
+                      disabled={!studioStatus || studioStatus.lifecycle !== "running" || Boolean(molmo3Status?.loaded)}
+                      onClick={() => {
+                        setMolmo3Busy("load");
+                        void horusApi
+                          .molmo3Lifecycle(token, "load")
+                          .then((st) => {
+                            setMolmo3Status(st);
+                            toast.success("Molmo3 loaded onto accelerator");
+                          })
+                          .catch((e: unknown) =>
+                            toast.error("Molmo3 load failed", e instanceof Error ? e.message : String(e)),
+                          )
+                          .finally(() => setMolmo3Busy(null));
+                      }}
+                    >
+                      Load
+                    </Button>
+                    <Button
+                      size="sm"
+                      loading={molmo3Busy === "unload"}
+                      disabled={!studioStatus || studioStatus.lifecycle !== "running" || !molmo3Status?.loaded}
+                      onClick={() => {
+                        setMolmo3Busy("unload");
+                        void horusApi
+                          .molmo3Lifecycle(token, "unload")
+                          .then((st) => {
+                            setMolmo3Status(st);
+                            toast.info("Molmo3 unloaded");
+                          })
+                          .catch((e: unknown) =>
+                            toast.error("Molmo3 unload failed", e instanceof Error ? e.message : String(e)),
+                          )
+                          .finally(() => setMolmo3Busy(null));
+                      }}
+                    >
+                      Unload
+                    </Button>
+                  </div>
+                </div>
+                <p className="text-[12.5px] text-secondary">
+                  Runs <code className="font-mono text-primary">Imaginare/Molmo3-4B-bnb-4bit</code> locally as your Mission-tab AI Pilot with real-time drone video / camera context and full flight + DAM4SAM locking tool control.
+                </p>
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <Field label="Mission Vision Mode">
+                    <Select
+                      value={molmo3VisionMode}
+                      onChange={(e) => {
+                        const v = e.target.value === "image" ? "image" : "video";
+                        setMolmo3VisionMode(v);
+                        void persistAiSettings({ molmo3VisionMode: v });
+                      }}
+                    >
+                      <option value="video">Live Video Feed (Recommended)</option>
+                      <option value="image">Current Frame Only</option>
+                    </Select>
+                  </Field>
+                  <Field label={`Video Sampling FPS (${molmo3VideoFps.toFixed(2)})`} hint="Molmo3 native max: 2.0 fps">
+                    <input
+                      type="range"
+                      min={0.25}
+                      max={2.0}
+                      step={0.25}
+                      value={molmo3VideoFps}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setMolmo3VideoFps(v);
+                        scheduleAiSave({ molmo3VideoFps: v }, 350);
+                      }}
+                      className="mt-2 w-full accent-emerald-500 cursor-pointer"
+                    />
+                  </Field>
+                  <Field label="Clip Duration (sec)" hint="trailing video window">
+                    <Input
+                      type="number"
+                      min={1}
+                      max={30}
+                      value={molmo3VideoDurationS}
+                      onChange={(e) => {
+                        const v = Math.max(1, Math.min(30, Number(e.target.value) || 6));
+                        setMolmo3VideoDurationS(v);
+                        scheduleAiSave({ molmo3VideoDurationS: v }, 450);
+                      }}
+                    />
+                  </Field>
+                  <Field label="Max Video Frames" hint="2 to 32 frames">
+                    <Input
+                      type="number"
+                      min={2}
+                      max={32}
+                      value={molmo3VideoMaxFrames}
+                      onChange={(e) => {
+                        const v = Math.max(2, Math.min(32, Number(e.target.value) || 8));
+                        setMolmo3VideoMaxFrames(v);
+                        scheduleAiSave({ molmo3VideoMaxFrames: v }, 450);
+                      }}
+                    />
+                  </Field>
+                  <Field label="Image Crops" hint="0 = auto by VRAM">
+                    <Select
+                      value={String(molmo3MaxCrops)}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setMolmo3MaxCrops(v);
+                        void persistAiSettings({ molmo3MaxCrops: v });
+                      }}
+                    >
+                      <option value="0">Auto (by VRAM)</option>
+                      <option value="4">4 crops (6 GB GPU)</option>
+                      <option value="8">8 crops (Default)</option>
+                      <option value="12">12 crops</option>
+                      <option value="24">24 crops (Max)</option>
+                    </Select>
+                  </Field>
+                  <Field label="VRAM Policy">
+                    <Select
+                      value={molmo3VramPolicy}
+                      onChange={(e) => {
+                        const v = e.target.value === "coexist" || e.target.value === "offload" ? e.target.value : "auto";
+                        setMolmo3VramPolicy(v);
+                        void persistAiSettings({ molmo3VramPolicy: v });
+                      }}
+                    >
+                      <option value="auto">Auto</option>
+                      <option value="offload">Offload SAM/Depth (&lt;10 GB)</option>
+                      <option value="coexist">Coexist in VRAM</option>
+                    </Select>
+                  </Field>
+                </div>
+              </div>
             )}
 
             {provider === "omp" && (

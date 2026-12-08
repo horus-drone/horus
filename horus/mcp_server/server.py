@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -100,25 +101,29 @@ class BearerTokenASGI:
             return
         if (
             self._settings_handler is not None
-            and scope.get("path") in {"/horus/settings", "/horus/autonomy", "/horus/oracle"}
+            and scope.get("path") in {"/horus/settings", "/horus/autonomy", "/horus/oracle", "/horus/molmo3"}
             and scope.get("method", "GET").upper() in {"GET", "POST"}
         ):
             if role != MAIN_ROLE:
                 await self._send_json(send, 403, {"error": "forbidden"})
                 return
-            is_oracle = scope.get("path") == "/horus/oracle"
+            path = scope.get("path")
+            is_oracle = path == "/horus/oracle"
+            is_molmo3 = path == "/horus/molmo3"
             if scope.get("method", "GET").upper() == "GET":
-                action = "oracle_status" if is_oracle else "status"
-                await self._send_json(send, 200, self._settings_handler({"_action": action}))
+                action = "oracle_status" if is_oracle else ("molmo3_status" if is_molmo3 else "status")
+                res = await asyncio.to_thread(self._settings_handler, {"_action": action})
+                await self._send_json(send, 200, res)
                 return
             chunks: list[bytes] = []
             total = 0
+            max_body = 4 * 1024 * 1024 if is_molmo3 else 65536
             while True:
                 msg = await receive()
                 if msg.get("type") == "http.request":
                     part = msg.get("body", b"")
                     total += len(part)
-                    if total > 65536:
+                    if total > max_body:
                         await self._send_json(send, 413, {"error": "payload too large"})
                         return
                     chunks.append(part)
@@ -132,9 +137,20 @@ class BearerTokenASGI:
                     raise ValueError("settings payload must be a JSON object")
                 if is_oracle:
                     payload = {"_action": "oracle_set", **payload}
-                result = self._settings_handler(payload)
+                elif is_molmo3:
+                    if "action" in payload:
+                        m_action = "molmo3_lifecycle"
+                    elif "messages" in payload:
+                        m_action = "molmo3_chat"
+                    else:
+                        m_action = "molmo3_query"
+                    payload = {"_action": m_action, **payload}
+                result = await asyncio.to_thread(self._settings_handler, payload)
             except ValueError as exc:
                 await self._send_json(send, 400, {"error": str(exc)})
+                return
+            except RuntimeError as exc:
+                await self._send_json(send, 503, {"error": str(exc)})
                 return
             await self._send_json(send, 200, result)
             return
@@ -242,6 +258,24 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
         if mgr is None:
             return {"status": "no_lock", "message": "No Autonomous Vision manager.", "gimbal_lock": False}
         return mgr.set_gimbal_lock(bool(payload.get("enabled")))
+    if action == "molmo3_status":
+        if mgr is None:
+            from horus.autonomy.models import molmo3_readiness
+
+            return {"loaded": False, "readiness": molmo3_readiness(), "video_buffer": {"buffered_frames": 0}}
+        return mgr.molmo3_status()
+    if action == "molmo3_lifecycle":
+        if mgr is None:
+            raise RuntimeError("No ControlModeManager active on Drone board.")
+        return mgr.molmo3_lifecycle(str(payload.get("action") or ""))
+    if action == "molmo3_query":
+        if mgr is None:
+            raise RuntimeError("No ControlModeManager active on Drone board.")
+        return mgr.molmo3_query(payload)
+    if action == "molmo3_chat":
+        if mgr is None:
+            raise RuntimeError("No ControlModeManager active on Drone board.")
+        return mgr.molmo3_chat(payload)
 
     applied: list[str] = []
 
@@ -296,6 +330,20 @@ def _apply_live_settings(ctx: ToolContext, payload: Mapping[str, Any]) -> dict[s
         if "grounding_provider" in autonomy_patch and autonomy_patch["grounding_provider"]:
             mgr.set_grounding_provider(str(autonomy_patch["grounding_provider"]))
             applied.append("autonomy.grounding_provider")
+        if any(k in autonomy_patch for k in ("molmo3_max_crops", "molmo3_vram_policy")):
+            mgr.configure_molmo3(
+                max_crops=(
+                    int(autonomy_patch["molmo3_max_crops"])
+                    if autonomy_patch.get("molmo3_max_crops") is not None
+                    else None
+                ),
+                vram_policy=(
+                    str(autonomy_patch["molmo3_vram_policy"])
+                    if autonomy_patch.get("molmo3_vram_policy") is not None
+                    else None
+                ),
+            )
+            applied.append("autonomy.molmo3")
         if "sam2_size" in autonomy_patch and autonomy_patch["sam2_size"]:
             mgr.set_sam2_size(str(autonomy_patch["sam2_size"]))
             applied.append("autonomy.sam2_size")

@@ -67,6 +67,13 @@ grounder = [
   "scipy==1.10.1",
   "Pillow==10.4.0",
 ]
+molmo3 = [
+  "transformers>=5.2",
+  "torch>=2.10",
+  "bitsandbytes>=0.50",
+  "accelerate>=1.0",
+  "av>=12.0",
+]
 commander-anthropic = ["anthropic>=0.34,<1"]
 commander-openai = ["openai>=1.30,<3"]
 # Included in default dependencies; kept as an empty alias for backwards compatibility.

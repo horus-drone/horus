@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { horusApi } from "../api";
 import { bindSpectatorControls } from "../lib/spectatorControls";
 import { type MjpegMeta, streamMjpeg } from "../mjpeg";
-import type { CameraFrame, SpectatorPreset, StudioStatus, TimelineEvent } from "../types";
+import type { CameraFrame, Molmo3OverlayData, SpectatorPreset, StudioStatus, TimelineEvent } from "../types";
 import { Button } from "./common/Button";
 import { Select } from "./common/Surface";
 
@@ -18,6 +18,8 @@ interface Props {
   bench?: boolean;
   onSpectatorHeading?: (heading: number | null) => void;
   emptyLabel?: string;
+  molmo3Overlay?: Molmo3OverlayData | null;
+  onClearMolmo3Overlay?: () => void;
 }
 
 export function VisualStage({
@@ -31,12 +33,15 @@ export function VisualStage({
   bench = false,
   onSpectatorHeading,
   emptyLabel,
+  molmo3Overlay = null,
+  onClearMolmo3Overlay,
 }: Props) {
   const [preset, setPreset] = useState<SpectatorPreset>("follow");
   const [showTof, setShowTof] = useState(!bench);
   const [aiThumbUrls, setAiThumbUrls] = useState<Record<string, string>>({});
   const [selectedAiViewId, setSelectedAiViewId] = useState<string | null>(null);
   const [hasCanvasFrame, setHasCanvasFrame] = useState(false);
+  const [canvasDims, setCanvasDims] = useState<{ w: number; h: number }>({ w: 640, h: 480 });
   const [streamFps, setStreamFps] = useState<number | null>(null);
   const [pitch, setPitch] = useState(-15);
   const [yaw, setYaw] = useState(0);
@@ -96,6 +101,7 @@ export function VisualStage({
       if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
         canvas.width = bitmap.width;
         canvas.height = bitmap.height;
+        setCanvasDims({ w: bitmap.width, h: bitmap.height });
       }
       const ctx = canvas.getContext("2d", { alpha: false });
       if (ctx) {
@@ -228,6 +234,169 @@ export function VisualStage({
             {streamFps} fps
           </div>
         )}
+
+        {mode === "camera" && molmo3Overlay && molmo3Overlay.elements.length > 0 && (() => {
+          const vw = molmo3Overlay.width && molmo3Overlay.width > 0 ? molmo3Overlay.width : canvasDims.w;
+          const vh = molmo3Overlay.height && molmo3Overlay.height > 0 ? molmo3Overlay.height : canvasDims.h;
+          const rMain = Math.max(6, vw * 0.012);
+          const rDot = Math.max(2.5, vw * 0.0045);
+          const fontSize = Math.max(12, Math.round(vw * 0.022));
+          const trackPalette = ["#38bdf8", "#f59e0b", "#a78bfa", "#fb7185", "#34d399"];
+          return (
+            <>
+              {molmo3Overlay.elements.map((el, eIdx) =>
+                (el.masks || []).map((m, mIdx) =>
+                  m.overlay_data_url ? (
+                    <img
+                      key={`m3-mask-${eIdx}-${mIdx}`}
+                      src={m.overlay_data_url}
+                      alt="Molmo3 mask overlay"
+                      className="pointer-events-none absolute inset-2 h-[calc(100%-1rem)] w-[calc(100%-1rem)] rounded-[6px] object-contain"
+                    />
+                  ) : null,
+                ),
+              )}
+              <svg
+                viewBox={`0 0 ${vw} ${vh}`}
+                preserveAspectRatio="xMidYMid meet"
+                className="pointer-events-none absolute inset-2 h-[calc(100%-1rem)] w-[calc(100%-1rem)]"
+              >
+                {molmo3Overlay.elements.map((el, eIdx) => {
+                  const coords = el.coordinates || [];
+                  const validPts = coords.filter(
+                    (c) => typeof c.x_norm === "number" && typeof c.y_norm === "number",
+                  );
+                  if (validPts.length === 0) return null;
+
+                  if (el.type === "video_tracks") {
+                    const groups = new Map<string, typeof validPts>();
+                    for (const pt of validPts) {
+                      const key = pt.object_id !== undefined && pt.object_id !== null ? String(pt.object_id) : "0";
+                      const arr = groups.get(key) || [];
+                      arr.push(pt);
+                      groups.set(key, arr);
+                    }
+                    return (
+                      <g key={`m3-trk-${eIdx}`}>
+                        {Array.from(groups.entries()).map(([tid, pts], gIdx) => {
+                          const color = trackPalette[gIdx % trackPalette.length];
+                          const last = pts[pts.length - 1];
+                          const lx = last.x_norm! * vw;
+                          const ly = last.y_norm! * vh;
+                          return (
+                            <g key={`m3-trkg-${tid}`}>
+                              {pts.length > 1 && (
+                                <polyline
+                                  fill="none"
+                                  stroke={color}
+                                  strokeWidth={Math.max(2.5, vw * 0.0045)}
+                                  strokeDasharray={`${Math.max(4, vw * 0.009)} ${Math.max(3, vw * 0.006)}`}
+                                  strokeOpacity={0.9}
+                                  points={pts
+                                    .map((p) => `${(p.x_norm! * vw).toFixed(1)},${(p.y_norm! * vh).toFixed(1)}`)
+                                    .join(" ")}
+                                />
+                              )}
+                              {pts.slice(0, -1).map((p, pIdx) => (
+                                <circle
+                                  key={`m3-tpt-${pIdx}`}
+                                  cx={p.x_norm! * vw}
+                                  cy={p.y_norm! * vh}
+                                  r={Math.max(3, vw * 0.005)}
+                                  fill={color}
+                                  stroke="#000"
+                                  strokeWidth={1.5}
+                                />
+                              ))}
+                              <circle cx={lx} cy={ly} r={rMain} fill="none" stroke="#000" strokeWidth={3} />
+                              <circle cx={lx} cy={ly} r={rMain} fill="none" stroke={color} strokeWidth={2} />
+                              <circle cx={lx} cy={ly} r={rDot} fill={color} />
+                              <text
+                                x={Math.min(vw - 80, lx + rMain + 4)}
+                                y={Math.max(fontSize + 4, ly - rMain)}
+                                fill={color}
+                                stroke="#000"
+                                strokeWidth={2.5}
+                                paintOrder="stroke"
+                                fontSize={fontSize}
+                                fontWeight="600"
+                              >
+                                {`Track #${tid}${typeof last.time === "number" ? ` @${last.time.toFixed(1)}s` : ""}`}
+                              </text>
+                            </g>
+                          );
+                        })}
+                      </g>
+                    );
+                  }
+
+                  const is3dBox = el.type === "bounding_boxes_3d";
+                  const color = el.type === "video_points" ? "#38bdf8" : is3dBox ? "#f59e0b" : "#34d399";
+                  return (
+                    <g key={`m3-g-${eIdx}`}>
+                      {validPts.map((c, cIdx) => {
+                        const cx = c.x_norm! * vw;
+                        const cy = c.y_norm! * vh;
+                        const tagParts: string[] = [];
+                        if (typeof c.depth === "number" && c.depth > 0) tagParts.push(`${c.depth.toFixed(2)}m`);
+                        if (typeof c.time === "number") tagParts.push(`${c.time.toFixed(1)}s`);
+                        const labelText = tagParts.join(" ") || el.label || "";
+                        const boxHalf = rMain * 1.4;
+                        return (
+                          <g key={`m3-pt-${eIdx}-${cIdx}`}>
+                            {is3dBox ? (
+                              <rect
+                                x={cx - boxHalf}
+                                y={cy - boxHalf}
+                                width={boxHalf * 2}
+                                height={boxHalf * 2}
+                                fill="none"
+                                stroke={color}
+                                strokeWidth={2.5}
+                              />
+                            ) : (
+                              <>
+                                <circle cx={cx} cy={cy} r={rMain} fill="none" stroke="#000" strokeWidth={3} />
+                                <circle cx={cx} cy={cy} r={rMain} fill="none" stroke={color} strokeWidth={2} />
+                              </>
+                            )}
+                            <circle cx={cx} cy={cy} r={rDot} fill={color} />
+                            {labelText && (
+                              <text
+                                x={Math.min(vw - 90, cx + rMain + 5)}
+                                y={Math.max(fontSize + 4, cy - rMain)}
+                                fill={color}
+                                stroke="#000"
+                                strokeWidth={2.5}
+                                paintOrder="stroke"
+                                fontSize={fontSize}
+                                fontWeight="600"
+                              >
+                                {labelText}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })}
+                    </g>
+                  );
+                })}
+              </svg>
+              <div className="absolute top-4 right-4 flex items-center gap-2 rounded-[8px] border border-border bg-surface/90 px-2.5 py-1 text-[12px] text-primary">
+                <span>Molmo3 ({molmo3Overlay.mode})</span>
+                {onClearMolmo3Overlay && (
+                  <button
+                    type="button"
+                    onClick={onClearMolmo3Overlay}
+                    className="text-secondary hover:text-primary cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            </>
+          );
+        })()}
 
         {mode === "3d" && has3d && (
           <div className="absolute top-4 right-4 flex items-center gap-1.5 rounded-[8px] border border-border bg-surface p-1">

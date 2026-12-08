@@ -40,6 +40,7 @@ import type {
   DroneState,
   LiveMap,
   MapSelection,
+  Molmo3OverlayData,
   NavId,
   PreflightItem,
   AutonomyStatus,
@@ -111,6 +112,29 @@ export function App() {
     if (wasReady !== (heading !== null)) setSpectatorHeadingReady(heading !== null);
   }, []);
   const [flightPanelTab, setFlightPanelTab] = useState<FlightPanelTab>("mission");
+  const [molmo3Overlay, setMolmo3Overlay] = useState<Molmo3OverlayData | null>(null);
+  const lastMolmo3EventSeqRef = useRef<number>(0);
+
+  useEffect(() => {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const ev = events[i] as Record<string, unknown>;
+      if (ev.kind === "molmo3_grounding" && Array.isArray(ev.elements)) {
+        const seq = typeof ev.seq === "number" ? ev.seq : i;
+        if (seq !== lastMolmo3EventSeqRef.current) {
+          lastMolmo3EventSeqRef.current = seq;
+          setMolmo3Overlay({
+            mode: (ev.mode === "video" ? "video" : ev.mode === "text" ? "text" : "image"),
+            frame_id: typeof ev.frame_id === "number" ? ev.frame_id : null,
+            width: typeof ev.width === "number" ? ev.width : undefined,
+            height: typeof ev.height === "number" ? ev.height : undefined,
+            prompt: String(ev.prompt || ""),
+            elements: ev.elements as Molmo3OverlayData["elements"],
+          });
+        }
+        break;
+      }
+    }
+  }, [events]);
   const [preflight, setPreflight] = useState<PreflightItem[]>([]);
   const [loadingPreflight, setLoadingPreflight] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -461,6 +485,7 @@ export function App() {
     setStoppingSession(true);
     try {
       setStudioStatus(await horusApi.stopSession(token));
+      setMolmo3Overlay(null);
       toast.info("Session stopped");
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -986,6 +1011,8 @@ export function App() {
                       controlsDisabled={!running}
                       onManualMove={manualMove}
                       onSpectatorHeading={onSpectatorHeading}
+                      molmo3Overlay={molmo3Overlay}
+                      onClearMolmo3Overlay={() => setMolmo3Overlay(null)}
                     />
                   )}
                   {(studioStatus?.autonomy?.control_system || autonomyStatus?.control_system) === "autonomy" &&

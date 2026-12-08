@@ -7,13 +7,16 @@ an Anthropic/OpenAI tools conversation, each driving the HORUS MCP tools.
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import json
+import math
+import re
 import sys
 import tempfile
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Protocol
@@ -1646,6 +1649,936 @@ class APICommanderBackend:
             yield record
 
 
+_MOLMO3_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_MOLMO3_FENCE_RE = re.compile(r"```(?:json|tool_call)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_MOLMO3_FUNC_CALL_RE = re.compile(r"\b([a-z][a-z0-9_]*)\s*\(([^()\n]{0,240})\)", re.IGNORECASE)
+_MOLMO3_VIRTUAL_TOOLS = frozenset({"fly_to_target", "measure_target_distance", "ground_target", "lock_molmo3_target"})
+_MOLMO3_WAIT_TOOLS = frozenset({"take_off", "move", "turn", "goto"})
+_MOLMO3_PRONOUNS = frozenset({"him", "her", "it", "them", "that", "there", "this", "the target", "target", "that person", "the person"})
+
+
+def _resolve_target_ref(raw_target: str, last_target: str | None) -> str:
+    cleaned = re.sub(r"^(?:the|a|an|at|to|of|for)\s+", "", raw_target.strip().rstrip(".?!"), flags=re.IGNORECASE).strip()
+    if cleaned.lower() in _MOLMO3_PRONOUNS and last_target:
+        return last_target
+    return cleaned or (last_target or "")
+
+
+def _strip_operator_prefix(text: str) -> str:
+    s = str(text or "").strip()
+    while True:
+        nxt = re.sub(r"^\[(?:operator|user|mission)\]\s*", "", s, flags=re.IGNORECASE).strip()
+        if nxt == s:
+            return s
+        s = nxt
+
+
+def _route_molmo3_command(text: str, last_target: str | None = None) -> tuple[str, dict[str, Any]] | None:
+    """Deterministically route clear drone flight, distance, and grounding intents for Molmo3-4B."""
+    s = _strip_operator_prefix(text)
+    if not s:
+        return None
+    low = s.lower().rstrip(".?!").strip()
+
+    # 1. Takeoff / Land / RTH / Hold
+    m = re.match(r"^(?:please\s+)?(?:take\s*off|launch)(?:\s+(?:to|at)\s+)?(?:\s*(\d+(?:\.\d+)?)\s*(?:m|meters?|metres?)?)?$", low)
+    if m:
+        alt = float(m.group(1)) if m.group(1) else 2.0
+        return ("take_off", {"altitude_m": max(0.5, min(30.0, alt))})
+    if re.match(r"^(?:please\s+)?land(?:\s+now|\s+the\s+drone)?$", low):
+        return ("land", {})
+    if re.match(r"^(?:please\s+)?(?:rth|return\s+(?:to\s+)?home|come\s+home|go\s+home)$", low):
+        return ("rth", {})
+    if re.match(r"^(?:please\s+)?(?:hover|hold(?:\s+position)?|stop(?:\s+moving)?|stay\s+here)$", low):
+        return ("hold", {})
+
+    # 2. Relative move: move/fly/go forward|back|left|right|up|down [N]m
+    m = re.match(
+        r"^(?:please\s+)?(?:move|fly|go|step)\s+(forward|ahead|backward|back|left|right|up|higher|down|lower)(?:\s+(?:by\s+)?(\d+(?:\.\d+)?)\s*(?:m|meters?|metres?)?)?$",
+        low,
+    )
+    if m:
+        direction = m.group(1)
+        dist = float(m.group(2)) if m.group(2) else 2.0
+        dist = max(0.3, min(15.0, dist))
+        if direction in {"forward", "ahead"}:
+            return ("move", {"forward_m": dist, "right_m": 0.0, "up_m": 0.0})
+        if direction in {"backward", "back"}:
+            return ("move", {"forward_m": -dist, "right_m": 0.0, "up_m": 0.0})
+        if direction == "right":
+            return ("move", {"forward_m": 0.0, "right_m": dist, "up_m": 0.0})
+        if direction == "left":
+            return ("move", {"forward_m": 0.0, "right_m": -dist, "up_m": 0.0})
+        if direction in {"up", "higher"}:
+            return ("move", {"forward_m": 0.0, "right_m": 0.0, "up_m": dist})
+        if direction in {"down", "lower"}:
+            return ("move", {"forward_m": 0.0, "right_m": 0.0, "up_m": -dist})
+
+    # 3. Turn / Rotate
+    m = re.match(
+        r"^(?:please\s+)?(?:turn|rotate|yaw)\s+(left|right|around)(?:\s+(?:by\s+)?(\d+(?:\.\d+)?)\s*(?:deg|degrees?|°)?)?$",
+        low,
+    )
+    if m:
+        side = m.group(1)
+        if side == "around":
+            return ("turn", {"by_deg": 180.0})
+        deg = float(m.group(2)) if m.group(2) else 45.0
+        deg = max(5.0, min(180.0, deg))
+        return ("turn", {"by_deg": deg if side == "right" else -deg})
+
+    # 4. Gimbal look
+    m = re.match(
+        r"^(?:please\s+)?look\s+(up|down|left|right|ahead|straight|level)(?:\s+(?:by\s+)?(\d+(?:\.\d+)?)\s*(?:deg|degrees?|°)?)?$",
+        low,
+    )
+    if m:
+        d = m.group(1)
+        deg = float(m.group(2)) if m.group(2) else 25.0
+        if d in {"ahead", "straight", "level"}:
+            return ("look", {"pitch_deg": 0.0, "yaw_deg": 0.0})
+        if d == "down":
+            return ("look", {"pitch_deg": -min(85.0, deg), "yaw_deg": 0.0})
+        if d == "up":
+            return ("look", {"pitch_deg": min(30.0, deg), "yaw_deg": 0.0})
+        if d == "right":
+            return ("look", {"pitch_deg": -10.0, "yaw_deg": min(90.0, deg)})
+        if d == "left":
+            return ("look", {"pitch_deg": -10.0, "yaw_deg": -min(90.0, deg)})
+
+    # 5. Visual fly-to / approach
+    m = re.match(
+        r"^(?:please\s+)?(?:fly|go|head|move|approach|navigate|head\s+over)\s+(?:to|toward|towards|over\s+to|near|closer\s+to)\s+(.+)$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if not m:
+        m = re.match(r"^(?:please\s+)?approach\s+(.+)$", s, flags=re.IGNORECASE)
+    if m:
+        target = _resolve_target_ref(m.group(1), last_target)
+        if target:
+            return ("fly_to_target", {"target": target, "standoff_m": 3.0})
+
+    # 6. Measure distance / how far (tolerate common typos like "distane")
+    m = re.match(
+        r"^(?:please\s+)?(?:measure\s+(?:the\s+)?distan[ce]{1,2}\s+(?:of|to)|distan[ce]{1,2}\s+(?:of|to)|how\s+far\s+(?:is|are|away\s+is))\s+(.+)$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        target = _resolve_target_ref(m.group(1), last_target)
+        if target:
+            return ("measure_target_distance", {"target": target})
+
+    # 7. DAM4SAM target lock via Molmo3 grounding
+    m = re.match(r"^(?:please\s+)?lock(?:\s+(?:on|onto))?\s+(.+)$", s, flags=re.IGNORECASE)
+    if m:
+        target = _resolve_target_ref(m.group(1), last_target)
+        if target:
+            return ("lock_molmo3_target", {"target": target})
+
+    # 8. Visual pointing / counting / 3D box / finding / segmenting / tracking
+    m = re.match(
+        r"^(?:please\s+)?(point(?:\s+(?:to|at|out))?|count|3d\s+(?:box|bounding\s+box)|box3d|find|locate|detect|show\s+me|mark|segment|mask|track|follow)\s+(.+)$",
+        s,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        verb = m.group(1).lower().split()[0]
+        target = _resolve_target_ref(m.group(2), last_target)
+        if target:
+            if verb in {"segment", "mask"}:
+                action = "segment"
+            elif verb in {"track", "follow"}:
+                action = "track"
+            elif verb == "count":
+                action = "count"
+            elif verb in {"3d", "box3d"}:
+                action = "box3d"
+            else:
+                action = "point"
+            return ("ground_target", {"target": target, "action": action})
+
+    return None
+
+
+def _parse_molmo3_tool_obj(
+    obj: Any,
+    *,
+    allowed_names: Collection[str] | None = None,
+    require_args_key: bool = False,
+) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(obj, Mapping):
+        return None
+    if require_args_key and not ("arguments" in obj or "args" in obj):
+        return None
+    name = obj.get("name") or obj.get("tool")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    clean_name = name.strip()
+    if allowed_names is not None and clean_name not in allowed_names:
+        return None
+    args = obj.get("arguments") if "arguments" in obj else obj.get("args", {})
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {}
+    if not isinstance(args, Mapping):
+        args = {}
+    return clean_name, dict(args)
+
+
+def _parse_molmo3_tool_calls(
+    raw_text: str,
+    *,
+    allowed_names: Collection[str] | None = None,
+) -> tuple[str, list[tuple[str, dict[str, Any]]]]:
+    """Extract `<tool_call>{...}</tool_call>`, fenced JSON, or bare tool JSON objects."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    text = str(raw_text or "")
+
+    def _try_parse(blob: str) -> tuple[str, dict[str, Any]] | None:
+        try:
+            obj = json.loads(blob.strip())
+        except Exception:
+            return None
+        return _parse_molmo3_tool_obj(obj, allowed_names=allowed_names, require_args_key=False)
+
+    spans: list[tuple[int, int]] = []
+    for m in _MOLMO3_TOOL_CALL_RE.finditer(text):
+        parsed = _try_parse(m.group(1))
+        if parsed is not None:
+            calls.append(parsed)
+            spans.append((m.start(), m.end()))
+
+    if not calls:
+        for m in _MOLMO3_FENCE_RE.finditer(text):
+            parsed = _try_parse(m.group(1))
+            if parsed is not None:
+                calls.append(parsed)
+                spans.append((m.start(), m.end()))
+
+    if not calls:
+        decoder = json.JSONDecoder()
+        idx = 0
+        n = len(text)
+        while idx < n:
+            brace = text.find("{", idx)
+            if brace < 0:
+                break
+            try:
+                obj, end_idx = decoder.raw_decode(text, brace)
+            except Exception:
+                idx = brace + 1
+                continue
+            parsed = _parse_molmo3_tool_obj(obj, allowed_names=allowed_names, require_args_key=True)
+            if parsed is not None:
+                calls.append(parsed)
+                spans.append((brace, end_idx))
+            idx = max(brace + 1, end_idx)
+
+    if not calls and allowed_names:
+        for m in _MOLMO3_FUNC_CALL_RE.finditer(text):
+            fname = m.group(1).strip()
+            raw_args = m.group(2).strip()
+            if fname not in allowed_names:
+                continue
+            # Reject signature echoes such as `goto(pose?, heading_deg?)`
+            if "?" in raw_args:
+                continue
+            try:
+                expr = ast.parse(f"{fname}({raw_args})", mode="eval").body
+            except SyntaxError:
+                continue
+            if not isinstance(expr, ast.Call):
+                continue
+            if expr.args:
+                continue
+            kwargs_dict: dict[str, Any] = {}
+            valid = True
+            for kw in expr.keywords:
+                if kw.arg is None:
+                    valid = False
+                    break
+                try:
+                    kwargs_dict[kw.arg] = ast.literal_eval(kw.value)
+                except Exception:
+                    valid = False
+                    break
+            if valid:
+                calls.append((fname, kwargs_dict))
+                spans.append((m.start(), m.end()))
+
+    if spans:
+        parts: list[str] = []
+        cursor = 0
+        for s, e in spans:
+            parts.append(text[cursor:s])
+            cursor = e
+        parts.append(text[cursor:])
+        cleaned = "".join(parts).strip()
+    else:
+        cleaned = text.strip()
+    return cleaned, calls
+
+
+def _format_molmo3_tools(mcp_tools: Sequence[Any]) -> str:
+    lines: list[str] = []
+    for tool in mcp_tools:
+        name = str(getattr(tool, "name", "") or "").strip()
+        if not name:
+            continue
+        schema = getattr(tool, "inputSchema", None) or {}
+        props = schema.get("properties") if isinstance(schema, Mapping) else None
+        req = set(schema.get("required") or []) if isinstance(schema, Mapping) else set()
+        params: list[str] = []
+        if isinstance(props, Mapping):
+            for pname in list(props.keys())[:6]:
+                mark = "" if pname in req else "?"
+                params.append(f"{pname}{mark}")
+        lines.append(f"- {name}({', '.join(params)})")
+    return "\n".join(lines)
+
+
+def _format_molmo3_grounding_note(res: Mapping[str, Any]) -> str:
+    elements = res.get("elements")
+    if not isinstance(elements, list) or not elements:
+        return ""
+    frame_id = res.get("frame_id")
+    notes: list[str] = []
+    for el in elements:
+        if not isinstance(el, Mapping):
+            continue
+        etype = str(el.get("type") or "")
+        label = str(el.get("label") or "")
+        coords = el.get("coordinates") or []
+        if coords and isinstance(coords, list):
+            c = coords[-1]
+            if isinstance(c, Mapping) and "x_norm" in c and "y_norm" in c:
+                d_str = f", depth={c['depth']}m" if isinstance(c.get("depth"), (int, float)) else ""
+                notes.append(
+                    f"{etype}({label or 'target'}): point=[{c['x_norm']}, {c['y_norm']}]{d_str}"
+                    + (f", frame_id={frame_id}" if frame_id is not None else "")
+                )
+        for m in el.get("masks") or []:
+            if isinstance(m, Mapping) and isinstance(m.get("center_norm"), list):
+                notes.append(
+                    f"mask({label or 'target'}): point={m['center_norm']}"
+                    + (f", frame_id={frame_id}" if frame_id is not None else "")
+                )
+    return "[Grounded visual coordinates: " + "; ".join(notes) + "]" if notes else ""
+
+
+class Molmo3CommanderBackend:
+    """In-process/board-hosted Molmo3-4B Mission pilot backend with full MCP tool calling."""
+
+    provider = "molmo3"
+
+    def __init__(
+        self,
+        settings: CommanderSettings,
+        server_url: str,
+        bearer_token: str,
+        session: Any,
+        mcp_tools: Sequence[Any],
+        system_prompt: str,
+        crew: CrewServer | None = None,
+    ) -> None:
+        self.settings = settings
+        base = server_url.rstrip("/")
+        self._molmo3_url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/molmo3"
+        self._bearer_token = bearer_token
+        self.session = session
+        self.crew = crew
+        self.mcp_tools = [tool for tool in mcp_tools if tool.name not in MODEL_DISALLOWED_TOOLS]
+        if crew is not None:
+            self.mcp_tools += list(crew.tools)
+        self.system_prompt = self._build_system_prompt(system_prompt)
+        self._lock = asyncio.Lock()
+        self._sends: set[asyncio.Task[Any]] = set()
+        self._records: asyncio.Queue[Mapping[str, Any] | None] = asyncio.Queue()
+        self._history: list[dict[str, str]] = []
+        self._last_target: str | None = None
+        self._load_chars = 0
+        self._load_tokens: int | None = None
+        self._http_client: Any = None
+
+    def _build_system_prompt(self, base_prompt: str) -> str:
+        del base_prompt
+        return (
+            "You are the HORUS drone camera assistant. You see the live drone camera/video directly. "
+            "Answer the operator's question clearly and concisely in plain English."
+        )
+
+    async def _post_molmo3(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        import httpx
+
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(timeout=max(180.0, float(self.settings.timeout_s)))
+        resp = await self._http_client.post(
+            self._molmo3_url,
+            headers={"Authorization": f"Bearer {self._bearer_token}"},
+            json=dict(payload),
+        )
+        if resp.status_code != 200:
+            detail = resp.text
+            try:
+                detail = resp.json().get("error") or detail
+            except Exception:
+                pass
+            raise RuntimeError(f"Molmo3 board error ({resp.status_code}): {detail}")
+        return resp.json()
+
+    async def _post_molmo3_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        images_base64: list[str] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "system_prompt": self.system_prompt,
+            "vision_mode": getattr(self.settings, "molmo3_vision_mode", "video"),
+            "fps": float(getattr(self.settings, "molmo3_video_fps", 2.0)),
+            "duration_s": float(getattr(self.settings, "molmo3_video_duration_s", 6.0)),
+            "max_frames": int(getattr(self.settings, "molmo3_video_max_frames", 8)),
+            "max_crops": int(getattr(self.settings, "molmo3_max_crops", 0)),
+            "vram_policy": getattr(self.settings, "molmo3_vram_policy", "auto"),
+            "max_new_tokens": min(512, max(192, int(self.settings.max_tokens))),
+        }
+        if images_base64:
+            payload["images_base64"] = images_base64
+        return await self._post_molmo3(payload)
+
+    async def _post_molmo3_grounding(self, prompt: str, *, mode: str = "image") -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "mode": mode,
+            "prompt": prompt,
+            "max_crops": int(getattr(self.settings, "molmo3_max_crops", 0)),
+            "vram_policy": getattr(self.settings, "molmo3_vram_policy", "auto"),
+            "max_new_tokens": 256,
+        }
+        if mode == "video":
+            payload["fps"] = float(getattr(self.settings, "molmo3_video_fps", 2.0))
+            payload["duration_s"] = float(getattr(self.settings, "molmo3_video_duration_s", 6.0))
+            payload["max_frames"] = int(getattr(self.settings, "molmo3_video_max_frames", 8))
+        return await self._post_molmo3(payload)
+
+    async def _exec_ground_target(self, args: Mapping[str, Any]) -> str:
+        target = str(args.get("target") or "").strip()
+        action = str(args.get("action") or "point").strip().lower()
+        if not target:
+            return "Please specify what to locate."
+        self._last_target = target
+        if action == "segment":
+            q_prompt = f"Segment the {target}."
+            mode = "image"
+        elif action == "track":
+            q_prompt = f"Track the {target}."
+            mode = "video"
+        elif action == "count":
+            q_prompt = f"Count the {target} and point to each one."
+            mode = "image"
+        elif action == "box3d":
+            q_prompt = f"Give the 3D bounding box of the {target}."
+            mode = "image"
+        else:
+            q_prompt = f"Point to the {target}."
+            mode = "image"
+
+        res = await self._post_molmo3_grounding(q_prompt, mode=mode)
+        elements = res.get("elements") or []
+        if elements:
+            self._record({
+                "kind": "molmo3_grounding",
+                "mode": res.get("mode", mode),
+                "frame_id": res.get("frame_id"),
+                "width": res.get("width", 640),
+                "height": res.get("height", 480),
+                "prompt": q_prompt,
+                "elements": elements,
+            })
+            parts: list[str] = []
+            for el in elements:
+                etype = str(el.get("type") or "")
+                conf = el.get("confidence")
+                conf_s = f" (conf {float(conf):.2f})" if isinstance(conf, (int, float)) else ""
+                coords = el.get("coordinates") or []
+                masks = el.get("masks") or []
+                if etype == "video_tracks" and coords:
+                    parts.append(f"tracked '{target}' across {len(coords)} points{conf_s}")
+                elif etype == "bounding_boxes_3d" and coords:
+                    c = coords[0]
+                    d = c.get("depth")
+                    d_s = f" at {float(d):.2f}m" if isinstance(d, (int, float)) else ""
+                    xn, yn = c.get("x_norm"), c.get("y_norm")
+                    xy_s = f" ({float(xn):.2f}, {float(yn):.2f})" if isinstance(xn, (int, float)) and isinstance(yn, (int, float)) else ""
+                    parts.append(f"3D box for '{target}'{xy_s}{d_s}{conf_s}")
+                elif coords:
+                    if action == "count" or len(coords) > 1:
+                        parts.append(f"found {len(coords)} '{target}'{conf_s}")
+                    else:
+                        c = coords[0]
+                        xn, yn = c.get("x_norm"), c.get("y_norm")
+                        if isinstance(xn, (int, float)) and isinstance(yn, (int, float)):
+                            parts.append(f"located '{target}' at ({float(xn):.2f}, {float(yn):.2f}){conf_s}")
+                elif masks:
+                    m0 = masks[0]
+                    ctr = m0.get("center_norm")
+                    if isinstance(ctr, list) and len(ctr) >= 2:
+                        parts.append(f"segmented '{target}' centered at ({float(ctr[0]):.2f}, {float(ctr[1]):.2f}){conf_s}")
+                    else:
+                        parts.append(f"segmented '{target}'{conf_s}")
+            if parts:
+                return "; ".join(parts) + "."
+        raw_txt = re.sub(r"<\|[^|>]+\|>", "", str(res.get("text") or "")).strip()
+        return raw_txt or f"Could not find '{target}' in the current view."
+
+    async def _fetch_telemetry_state(self) -> dict[str, Any] | None:
+        tool_names = {t.name for t in self.mcp_tools}
+        if "get_state" not in tool_names:
+            return None
+        try:
+            res = await self._call_tool("get_state", {"brief": True, "passive": True})
+            raw = tool_text(res)
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    async def _telemetry_prefix(self) -> str:
+        state = await self._fetch_telemetry_state()
+        if not state:
+            return ""
+        veh = state.get("vehicle") if isinstance(state.get("vehicle"), Mapping) else state
+        pose = veh.get("pose") if isinstance(veh.get("pose"), Mapping) else {}
+        up_m = pose.get("up_m")
+        heading = veh.get("heading_deg")
+        parts: list[str] = []
+        if isinstance(up_m, (int, float)):
+            parts.append("airborne" if float(up_m) >= 0.4 else "grounded")
+            parts.append(f"alt={float(up_m):.1f}m")
+        if isinstance(heading, (int, float)):
+            parts.append(f"heading={float(heading):.0f}deg")
+        return f"[Drone: {', '.join(parts)}]\n" if parts else ""
+
+    async def _ground_target_3d(self, target: str) -> dict[str, Any]:
+        """Use Molmo3's native 3D bounding box / 3D pointing head to locate a target."""
+        clean_target = str(target or "").strip()
+        if not clean_target:
+            return {"found": False, "error": "No target description provided."}
+
+        prompts = (
+            f"Give the 3D bounding box of the {clean_target}.",
+            f"Point to the {clean_target} in 3D.",
+        )
+        best: dict[str, Any] = {"found": False, "target": clean_target}
+        for q_prompt in prompts:
+            res = await self._post_molmo3_grounding(q_prompt)
+            elements = res.get("elements") or []
+            if elements:
+                self._record({
+                    "kind": "molmo3_grounding",
+                    "mode": "image",
+                    "frame_id": res.get("frame_id"),
+                    "width": res.get("width", 640),
+                    "height": res.get("height", 480),
+                    "prompt": q_prompt,
+                    "elements": elements,
+                })
+            hfov_deg = 90.0
+            for el in elements:
+                if el.get("type") == "camera_intrinsics":
+                    for c in el.get("coordinates") or []:
+                        if isinstance(c.get("hfov"), (int, float)) and 20.0 <= float(c["hfov"]) <= 160.0:
+                            hfov_deg = float(c["hfov"])
+
+            for el in elements:
+                etype = str(el.get("type") or "")
+                coords = el.get("coordinates") or []
+                if not coords:
+                    continue
+                c = coords[0]
+                if etype == "bounding_boxes_3d":
+                    center = c.get("center")
+                    x_norm = c.get("x_norm")
+                    y_norm = c.get("y_norm")
+                    dist_m: float | None = None
+                    lateral_m: float | None = None
+                    z_m: float | None = None
+                    if isinstance(center, list) and len(center) >= 3:
+                        cx, _cy, cz = float(center[0]), float(center[1]), float(center[2])
+                        if cz > 0.1:
+                            z_m = cz
+                            lateral_m = cx
+                            dist_m = round(math.hypot(cx, cz), 2)
+                    if x_norm is None and lateral_m is not None and z_m is not None:
+                        half_fov = math.radians(hfov_deg * 0.5)
+                        x_norm = max(0.0, min(1.0, 0.5 + math.atan2(lateral_m, z_m) / max(1e-3, 2.0 * half_fov)))
+                    if y_norm is None:
+                        y_norm = 0.5
+                    if isinstance(x_norm, (int, float)):
+                        return {
+                            "found": True,
+                            "target": clean_target,
+                            "x_norm": round(float(x_norm), 4),
+                            "y_norm": round(float(y_norm), 4),
+                            "distance_m": dist_m,
+                            "lateral_m": round(lateral_m, 2) if lateral_m is not None else None,
+                            "z_m": round(z_m, 2) if z_m is not None else None,
+                            "hfov_deg": round(hfov_deg, 1),
+                            "frame_id": res.get("frame_id"),
+                            "source": "molmo3_box3d",
+                        }
+                elif etype in {"points_3d", "points"}:
+                    x_norm = c.get("x_norm")
+                    y_norm = c.get("y_norm")
+                    depth = c.get("depth")
+                    dist_m = round(float(depth), 2) if isinstance(depth, (int, float)) and float(depth) > 0.0 else None
+                    if isinstance(x_norm, (int, float)) and isinstance(y_norm, (int, float)):
+                        best = {
+                            "found": True,
+                            "target": clean_target,
+                            "x_norm": round(float(x_norm), 4),
+                            "y_norm": round(float(y_norm), 4),
+                            "distance_m": dist_m,
+                            "lateral_m": None,
+                            "z_m": dist_m,
+                            "hfov_deg": round(hfov_deg, 1),
+                            "frame_id": res.get("frame_id"),
+                            "source": f"molmo3_{etype}",
+                        }
+                        if dist_m is not None:
+                            return best
+        return best
+
+    async def _exec_lock_molmo3_target(self, args: Mapping[str, Any]) -> str:
+        target = str(args.get("target") or "").strip()
+        if not target:
+            return "Please specify a target to lock onto."
+        self._last_target = target
+        g = await self._ground_target_3d(target)
+        if not g.get("found"):
+            return f"Could not locate '{target}' in the current camera view to lock."
+        xn, yn = float(g["x_norm"]), float(g["y_norm"])
+        tool_names = {t.name for t in self.mcp_tools}
+        if "lock_target" not in tool_names:
+            return f"Located '{target}' at ({xn:.2f}, {yn:.2f}), but DAM4SAM `lock_target` is only available in Autonomous Vision Mode."
+        lock_args: dict[str, Any] = {"description": target, "point": [xn, yn]}
+        if g.get("frame_id") is not None:
+            lock_args["frame_id"] = int(g["frame_id"])
+        self._record({"kind": "tool_use", "tool": "lock_target", "args": lock_args})
+        res = await self._call_tool("lock_target", lock_args)
+        summary = tool_text(res)
+        self._record({"kind": "tool_result", "summary": summary[:500], "is_error": bool(getattr(res, "isError", False))})
+        return f"Locked DAM4SAM onto '{target}' at ({xn:.2f}, {yn:.2f}): {summary[:300]}"
+
+    async def _exec_measure_target_distance(self, args: Mapping[str, Any]) -> str:
+        target = str(args.get("target") or args.get("description") or "").strip()
+        if target:
+            self._last_target = target
+        g = await self._ground_target_3d(target)
+        if not g.get("found"):
+            return f"Could not locate '{target}' in the current camera view."
+        xn = float(g["x_norm"])
+        yn = float(g["y_norm"])
+        hfov = float(g.get("hfov_deg") or 90.0)
+        bearing_deg = round((xn - 0.5) * hfov, 1)
+        dist_m = g.get("distance_m")
+        if dist_m is None and "measure_distance" in {t.name for t in self.mcp_tools}:
+            try:
+                m_res = await self._call_tool("measure_distance", {"point": [xn, yn]})
+                m_txt = tool_text(m_res)
+                m_obj = json.loads(m_txt) if m_txt.strip().startswith("{") else {}
+                for key in ("distance_m", "median_m", "range_m"):
+                    if isinstance(m_obj.get(key), (int, float)) and float(m_obj[key]) > 0:
+                        dist_m = round(float(m_obj[key]), 2)
+                        break
+            except Exception:
+                pass
+        if isinstance(dist_m, (int, float)):
+            return (
+                f"Located '{target}' at image ({xn:.2f}, {yn:.2f}), bearing {bearing_deg:+.1f}°, "
+                f"estimated distance {float(dist_m):.2f}m."
+            )
+        return (
+            f"Located '{target}' at image ({xn:.2f}, {yn:.2f}), bearing {bearing_deg:+.1f}°, "
+            "but metric distance could not be estimated from this view."
+        )
+
+    async def _exec_fly_to_target(self, args: Mapping[str, Any]) -> str:
+        target = str(args.get("target") or args.get("description") or "").strip()
+        if target:
+            self._last_target = target
+        standoff_m = max(1.0, min(15.0, float(args.get("standoff_m") or 3.0)))
+        g = await self._ground_target_3d(target)
+        if not g.get("found"):
+            return f"Could not locate '{target}' in the current camera view; holding position."
+
+        xn = float(g["x_norm"])
+        yn = float(g["y_norm"])
+        hfov = float(g.get("hfov_deg") or 90.0)
+        if isinstance(g.get("lateral_m"), (int, float)) and isinstance(g.get("z_m"), (int, float)) and float(g["z_m"]) > 0.1:
+            yaw_deg = round(math.degrees(math.atan2(float(g["lateral_m"]), float(g["z_m"]))), 1)
+        else:
+            yaw_deg = round((xn - 0.5) * hfov, 1)
+
+        dist_m = g.get("distance_m")
+        tool_names = {t.name for t in self.mcp_tools}
+        actions_done: list[str] = []
+
+        # 1. Take off first if grounded.
+        state = await self._fetch_telemetry_state()
+        if state and "take_off" in tool_names:
+            veh = state.get("vehicle") if isinstance(state.get("vehicle"), Mapping) else state
+            pose = veh.get("pose") if isinstance(veh.get("pose"), Mapping) else {}
+            up_m = pose.get("up_m")
+            if isinstance(up_m, (int, float)) and float(up_m) < 0.4:
+                tk_args = {"altitude_m": 2.0, "wait": True}
+                self._record({"kind": "tool_use", "tool": "take_off", "args": tk_args})
+                tk_res = await self._call_tool("take_off", tk_args)
+                self._record({"kind": "tool_result", "summary": tool_text(tk_res)[:500], "is_error": bool(getattr(tk_res, "isError", False))})
+                actions_done.append("took off to 2.0m")
+
+        # 2. Turn toward target bearing if off-center.
+        if abs(yaw_deg) >= 6.0 and "turn" in tool_names:
+            turn_args = {"by_deg": yaw_deg, "wait": True}
+            self._record({"kind": "tool_use", "tool": "turn", "args": turn_args})
+            t_res = await self._call_tool("turn", turn_args)
+            self._record({"kind": "tool_result", "summary": tool_text(t_res)[:500], "is_error": bool(getattr(t_res, "isError", False))})
+            actions_done.append(f"turned {yaw_deg:+.1f}°")
+
+        # 3. Fly forward toward target while respecting standoff distance.
+        if isinstance(dist_m, (int, float)):
+            forward_m = round(max(0.0, min(10.0, float(dist_m) - standoff_m)), 2)
+        else:
+            forward_m = 3.0
+
+        if forward_m >= 0.5 and "move" in tool_names:
+            mv_args = {"forward_m": forward_m, "right_m": 0.0, "up_m": 0.0, "wait": True}
+            self._record({"kind": "tool_use", "tool": "move", "args": mv_args})
+            m_res = await self._call_tool("move", mv_args)
+            self._record({"kind": "tool_result", "summary": tool_text(m_res)[:500], "is_error": bool(getattr(m_res, "isError", False))})
+            actions_done.append(f"flew forward {forward_m:.1f}m")
+        elif isinstance(dist_m, (int, float)):
+            actions_done.append(f"already within {standoff_m:.1f}m standoff ({float(dist_m):.1f}m)")
+
+        dist_note = f" at {float(dist_m):.1f}m" if isinstance(dist_m, (int, float)) else ""
+        steps_str = ", ".join(actions_done) if actions_done else "held position"
+        return f"Located '{target}'{dist_note} (image {xn:.2f}, {yn:.2f}; bearing {yaw_deg:+.1f}°): {steps_str}."
+
+    async def send(self, text: str) -> str:
+        self._load_chars += len(text)
+        current = asyncio.current_task()
+        if current is not None:
+            self._sends.add(current)
+        try:
+            async with self._lock:
+                checkpoint = len(self._history)
+                try:
+                    return await self._run_mission_turns(text)
+                except BaseException:
+                    del self._history[checkpoint:]
+                    raise
+        finally:
+            self._sends.discard(current)
+
+    async def _run_mission_turns(self, text: str) -> str:
+        clean_user = _strip_operator_prefix(text)
+        allowed_names = {tool.name for tool in self.mcp_tools} | set(_MOLMO3_VIRTUAL_TOOLS)
+        routed = _route_molmo3_command(clean_user, self._last_target)
+        if routed is not None and routed[0] in allowed_names:
+            tool_name, tool_args = routed
+            self._history.append({"role": "user", "content": clean_user})
+            if tool_name == "ground_target":
+                self._record({"kind": "tool_use", "tool": tool_name, "args": tool_args})
+                final_txt = await self._exec_ground_target(tool_args)
+                self._record({"kind": "tool_result", "summary": final_txt[:500], "is_error": False})
+            elif tool_name == "lock_molmo3_target":
+                self._record({"kind": "tool_use", "tool": tool_name, "args": tool_args})
+                final_txt = await self._exec_lock_molmo3_target(tool_args)
+                self._record({"kind": "tool_result", "summary": final_txt[:500], "is_error": False})
+            elif tool_name == "measure_target_distance":
+                self._record({"kind": "tool_use", "tool": tool_name, "args": tool_args})
+                final_txt = await self._exec_measure_target_distance(tool_args)
+                self._record({"kind": "tool_result", "summary": final_txt[:500], "is_error": False})
+            elif tool_name == "fly_to_target":
+                self._record({"kind": "tool_use", "tool": tool_name, "args": tool_args})
+                final_txt = await self._exec_fly_to_target(tool_args)
+                self._record({"kind": "tool_result", "summary": final_txt[:500], "is_error": False})
+            else:
+                exec_args = dict(tool_args)
+                if tool_name in _MOLMO3_WAIT_TOOLS and "wait" not in exec_args:
+                    exec_args["wait"] = True
+                self._record({"kind": "tool_use", "tool": tool_name, "args": exec_args})
+                tool_result = await self._call_tool(tool_name, exec_args)
+                summary = tool_text(tool_result)
+                is_error = bool(getattr(tool_result, "isError", False))
+                self._record({"kind": "tool_result", "summary": summary[:500], "is_error": is_error})
+                final_txt = f"Executed `{tool_name}`: {summary[:400]}" if summary else f"Executed `{tool_name}`."
+            self._history.append({"role": "assistant", "content": final_txt})
+            self._record({"kind": "assistant_text", "text": final_txt})
+            self._record({"kind": "final_result", "text": final_txt})
+            return final_txt
+
+        prefix = await self._telemetry_prefix()
+        self._history.append({"role": "user", "content": f"{prefix}{text}"})
+        pending_images: list[str] = []
+
+        for _ in range(self.settings.max_turns):
+            # Keep bounded recent history so local 4-bit context stays fast and within 6 GB VRAM.
+            recent_msgs = self._history[-8:]
+            res = await self._post_molmo3_chat(
+                recent_msgs,
+                images_base64=pending_images or None,
+            )
+            pending_images = []
+
+            elements = res.get("elements") or []
+            if elements:
+                self._record({
+                    "kind": "molmo3_grounding",
+                    "mode": res.get("mode", "video"),
+                    "frame_id": res.get("frame_id"),
+                    "width": res.get("width", 640),
+                    "height": res.get("height", 480),
+                    "prompt": text,
+                    "elements": elements,
+                })
+
+            raw_reply = re.sub(r"<\|[^|>]+\|>", "", str(res.get("text") or "")).strip()
+            cleaned_text, calls = _parse_molmo3_tool_calls(
+                raw_reply,
+                allowed_names=allowed_names,
+            )
+            grounding_note = _format_molmo3_grounding_note(res)
+            hist_reply = raw_reply if not grounding_note else f"{raw_reply}\n{grounding_note}"
+            self._history.append({"role": "assistant", "content": hist_reply})
+
+            if cleaned_text:
+                self._record({"kind": "assistant_text", "text": cleaned_text})
+
+            if not calls:
+                final_txt = cleaned_text or raw_reply.strip()
+                self._record({"kind": "final_result", "text": final_txt})
+                return final_txt
+
+            tool_summaries: list[str] = []
+            direct_final: list[str] = []
+            for idx, (tool_name, tool_args) in enumerate(calls):
+                if tool_name == "ground_target":
+                    self._record({"kind": "tool_use", "tool": tool_name, "args": tool_args})
+                    msg = await self._exec_ground_target(tool_args)
+                    self._record({"kind": "tool_result", "summary": msg[:500], "is_error": False})
+                    direct_final.append(msg)
+                    continue
+                if tool_name == "measure_target_distance":
+                    self._record({"kind": "tool_use", "tool": tool_name, "args": tool_args})
+                    msg = await self._exec_measure_target_distance(tool_args)
+                    self._record({"kind": "tool_result", "summary": msg[:500], "is_error": False})
+                    direct_final.append(msg)
+                    continue
+                if tool_name == "fly_to_target":
+                    self._record({"kind": "tool_use", "tool": tool_name, "args": tool_args})
+                    msg = await self._exec_fly_to_target(tool_args)
+                    self._record({"kind": "tool_result", "summary": msg[:500], "is_error": False})
+                    direct_final.append(msg)
+                    continue
+
+                exec_args = dict(tool_args)
+                if tool_name in _MOLMO3_WAIT_TOOLS and "wait" not in exec_args:
+                    exec_args["wait"] = True
+                self._record({"kind": "tool_use", "tool": tool_name, "args": exec_args})
+                tool_result = await self._call_tool(tool_name, exec_args)
+                summary = tool_text(tool_result)
+                is_error = bool(getattr(tool_result, "isError", False))
+                self._record({"kind": "tool_result", "summary": summary[:500], "is_error": is_error})
+                self._record_ai_views(tool_name, f"molmo3-{idx}", tool_result)
+                for _mime, b64_img in _tool_images(tool_result):
+                    pending_images.append(b64_img)
+                status_tag = "ERROR" if is_error else "OK"
+                tool_summaries.append(f"Tool `{tool_name}` ({status_tag}): {summary[:1200]}")
+
+            if direct_final and not tool_summaries:
+                final_txt = "\n".join(direct_final)
+                self._history.append({"role": "assistant", "content": final_txt})
+                self._record({"kind": "assistant_text", "text": final_txt})
+                self._record({"kind": "final_result", "text": final_txt})
+                return final_txt
+
+            if direct_final:
+                tool_summaries.extend(direct_final)
+            self._history.append({"role": "user", "content": "\n\n".join(tool_summaries)})
+
+        raise RuntimeError(
+            f"commander reached max_turns ({self.settings.max_turns}) consecutive MCP tool-call rounds"
+        )
+
+    async def _call_tool(self, name: str, arguments: Mapping[str, Any]) -> Any:
+        if name in MODEL_DISALLOWED_TOOLS:
+            from mcp.types import CallToolResult, TextContent
+
+            return CallToolResult(
+                content=[TextContent(type="text", text=f"{name} is reserved for the Control app")],
+                isError=True,
+            )
+        if self.crew is not None and name in self.crew.tool_names:
+            return await self.crew.call_tool(name, arguments)
+        return await self.session.call_tool(name, arguments)
+
+    def _record_ai_views(self, tool: str, tool_use_id: Any, result: Any) -> None:
+        images = _tool_images(result)
+        frame_id = _result_frame_id(getattr(result, "content", [])) if images else None
+        for mime_type, data in images:
+            image = decode_image(data)
+            if image is not None:
+                self._record({
+                    "kind": "ai_view",
+                    "tool": tool,
+                    "tool_use_id": tool_use_id if isinstance(tool_use_id, str) else None,
+                    "frame_id": frame_id,
+                    "mime_type": mime_type,
+                    "image": image,
+                })
+
+    def _record(self, event: Mapping[str, Any]) -> None:
+        self._load_chars += _load_chars(event)
+        self._records.put_nowait({"source": self.provider, **dict(event)})
+
+    def conversation_load(self) -> Mapping[str, Any]:
+        return _load_snapshot(self._load_tokens, self._load_chars)
+
+    async def interrupt(self) -> None:
+        current = asyncio.current_task()
+        for send in tuple(self._sends):
+            if send is not current:
+                send.cancel()
+
+    async def reset(self) -> None:
+        await self.interrupt()
+        async with self._lock:
+            self._history.clear()
+            self._last_target = None
+
+    async def close(self) -> None:
+        await self.interrupt()
+        if self._http_client is not None:
+            try:
+                await self._http_client.aclose()
+            except Exception:
+                pass
+            self._http_client = None
+        self._records.put_nowait(None)
+
+    async def stream_records(self) -> AsyncIterator[Mapping[str, Any]]:
+        while True:
+            record = await self._records.get()
+            if record is None:
+                return
+            yield record
+
+
 async def create_backend(
     settings: CommanderSettings,
     server_url: str,
@@ -1667,6 +2600,16 @@ async def create_backend(
     if settings.provider == "claude-code":
         return ClaudeCodeSession(server_url, bearer_token, settings, system_prompt, crew)
     tools_response = await session.list_tools()
+    if settings.provider == "molmo3":
+        return Molmo3CommanderBackend(
+            settings,
+            server_url,
+            bearer_token,
+            session,
+            list(tools_response.tools),
+            system_prompt,
+            crew,
+        )
     return APICommanderBackend(
         settings.provider, settings, api_key, session, list(tools_response.tools), system_prompt,
         crew,

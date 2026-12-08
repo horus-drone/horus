@@ -2,7 +2,7 @@ export type NavId = "flight" | "worlds" | "settings" | "system" | "bench";
 export type SettingsTab = "engine" | "general" | "ai" | "mcp" | "phone";
 export type ControlSystemMode = "classic" | "autonomy";
 export type EnvironmentMode = "indoor" | "outdoor";
-export type GroundingProviderName = "agent" | "moondream" | "gemini" | "local";
+export type GroundingProviderName = "agent" | "moondream" | "gemini" | "local" | "molmo3";
 export type Sam2ModelSize = "sam2.1-hiera-tiny" | "sam2.1-hiera-small" | "sam2.1-hiera-base-plus";
 export type LocalVlmMode = "managed" | "external";
 export type LocalCoordFormat = "auto" | "xyxy" | "yxyx";
@@ -79,6 +79,7 @@ export interface GroundingKeyTestResult {
     | "connection_refused"
     | "vision_unsupported"
     | "missing_mmproj"
+    | "missing_model"
     | "timeout"
     | "other"
     | null;
@@ -414,6 +415,13 @@ export interface StudioSettingsData {
   autonomy_max_calls_per_mission?: number;
   autonomy_reanchor_cooldown_s?: number;
   autonomy_verify_interval_s?: number;
+  molmo3_repo_id?: string;
+  molmo3_vision_mode?: "video" | "image";
+  molmo3_max_crops?: number;
+  molmo3_vram_policy?: "auto" | "coexist" | "offload";
+  molmo3_video_fps?: number;
+  molmo3_video_duration_s?: number;
+  molmo3_video_max_frames?: number;
   custom_system_prompt_classic?: string | null;
   custom_system_prompt_autonomy?: string | null;
   recent_hardware: Array<Record<string, unknown>>;
@@ -477,6 +485,151 @@ export interface PhoneStatus {
   tailscale_certs: boolean;
   serve_active: boolean;
   output?: string;
+}
+
+export interface Molmo3Coordinate {
+  mm_ix?: number;
+  x?: number;
+  y?: number;
+  x_norm?: number;
+  y_norm?: number;
+  depth?: number | null;
+  nx?: number | null;
+  ny?: number | null;
+  nz?: number | null;
+  time?: number | null;
+  object_id?: number | string | null;
+  hfov?: number | null;
+  vfov?: number | null;
+  center?: number[];
+  center_2d?: number[];
+  size?: number[];
+  rotation?: number[];
+}
+
+export interface Molmo3MaskInfo {
+  width?: number;
+  height?: number;
+  pixel_count?: number;
+  area_frac?: number;
+  bbox_norm?: [number, number, number, number] | null;
+  center_norm?: [number, number] | null;
+  overlay_data_url?: string | null;
+  error?: string;
+}
+
+export interface Molmo3Element {
+  grounding_id?: number | null;
+  type:
+    | "points"
+    | "points_3d"
+    | "points_normal"
+    | "segmentation"
+    | "bounding_boxes_3d"
+    | "camera_intrinsics"
+    | "video_points"
+    | "video_tracks"
+    | string;
+  label?: string | null;
+  confidence?: number | null;
+  coordinates?: Molmo3Coordinate[];
+  masks?: Molmo3MaskInfo[];
+}
+
+export interface Molmo3RuntimeInfo {
+  device: string;
+  device_type: string;
+  precision: string;
+  native_bf16?: boolean;
+  total_vram_mb?: number;
+  max_crops: number;
+  vram_policy: string;
+}
+
+export interface Molmo3VideoBufferStats {
+  buffered_frames: number;
+  span_s: number;
+  latest_frame_id?: number | null;
+  width?: number;
+  height?: number;
+  ingest_fps?: number;
+  max_duration_s?: number;
+}
+
+export interface Molmo3Status {
+  loaded: boolean;
+  session_running?: boolean;
+  repo_id: string;
+  loaded_from?: string | null;
+  runtime?: Molmo3RuntimeInfo;
+  configured_max_crops?: number;
+  configured_vram_policy?: string;
+  load_time_ms?: number;
+  last_latency_ms?: number;
+  last_error?: string | null;
+  queries_count?: number;
+  vram?: {
+    allocated_mb: number;
+    reserved_mb: number;
+    peak_mb: number;
+    total_mb: number;
+  };
+  video_buffer?: Molmo3VideoBufferStats;
+  readiness?: {
+    ready: boolean;
+    weights_ready: boolean;
+    deps_ready: boolean;
+    path: string;
+    repo_id: string;
+    video_backend: string;
+    fix_hint?: string;
+    items?: AutonomyReadinessItem[];
+  };
+}
+
+export interface Molmo3QueryRequest {
+  mode: "image" | "video";
+  prompt: string;
+  fps?: number;
+  duration_s?: number;
+  max_frames?: number;
+  max_crops?: number;
+  max_new_tokens?: number;
+  vram_policy?: "auto" | "coexist" | "offload";
+}
+
+export interface Molmo3QueryResponse {
+  ok: boolean;
+  mode: "image" | "video";
+  prompt: string;
+  text: string;
+  elements: Molmo3Element[];
+  frame_id?: number | null;
+  width: number;
+  height: number;
+  max_crops?: number;
+  frame_count?: number;
+  requested_fps?: number;
+  effective_fps?: number;
+  duration_s?: number;
+  timestamps?: number[];
+  latency_ms: number;
+  vram?: {
+    allocated_mb: number;
+    reserved_mb: number;
+    peak_mb: number;
+    total_mb: number;
+  };
+  video_buffer?: Molmo3VideoBufferStats;
+}
+
+export interface Molmo3OverlayData {
+  mode: "image" | "video" | "text";
+  frame_id?: number | null;
+  width?: number;
+  height?: number;
+  prompt: string;
+  elements: Molmo3Element[];
 }
 
 export interface PreflightItem {

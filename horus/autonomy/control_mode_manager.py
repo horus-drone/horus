@@ -19,6 +19,7 @@ from horus.autonomy.grounding_service import (
     GeminiRoboticsGroundingProvider,
     GroundingProvider,
     LocalOpenAIGroundingProvider,
+    Molmo3GroundingProvider,
     MoondreamCloudGroundingProvider,
 )
 from horus.autonomy.key_manager import (
@@ -30,8 +31,14 @@ from horus.autonomy.key_manager import (
 from horus.autonomy.local_models import discover_local_vlm_models
 from horus.autonomy.local_vlm_server import LocalVlmServerManager
 from horus.autonomy.models import check_autonomy_readiness, cuda_vram_mb, normalize_sam2_size
+from horus.autonomy.molmo3_engine import LiveVideoBuffer, Molmo3Engine
 from horus.autonomy.skills import AutonomySkills
-from horus.autonomy.vision_engine import VisionEngine, VisionSnapshot, render_target_snapshot_jpeg
+from horus.autonomy.vision_engine import (
+    VisionEngine,
+    VisionSnapshot,
+    render_target_snapshot_jpeg,
+    sample_point_depth,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,8 +80,8 @@ class ControlModeManager:
         raw_gp = (
             initial_grounding_provider or os.environ.get("HORUS_GROUNDING_PROVIDER", "agent") or "agent"
         ).strip().lower()
-        self._grounding_provider_name: Literal["agent", "moondream", "gemini", "local"] = (
-            raw_gp if raw_gp in {"agent", "moondream", "gemini", "local"} else "agent"
+        self._grounding_provider_name: Literal["agent", "moondream", "gemini", "local", "molmo3"] = (
+            raw_gp if raw_gp in {"agent", "moondream", "gemini", "local", "molmo3"} else "agent"
         )  # type: ignore[assignment]
         self._sam2_size: str = normalize_sam2_size(initial_sam2_size or os.environ.get("HORUS_SAM2_SIZE"))
         self._local_mode = (
@@ -123,6 +130,15 @@ class ControlModeManager:
         self._skills: AutonomySkills | None = None
         self._last_error: str | None = None
         self._callback_attached = False
+        self._video_buffer = LiveVideoBuffer()
+        self._molmo3 = Molmo3Engine(
+            before_load_hook=self._on_molmo3_before_load,
+            after_unload_hook=self._on_molmo3_after_unload,
+        )
+
+        if self.perception is not None and hasattr(self.perception, "set_raw_frame_callback"):
+            self.perception.set_raw_frame_callback(self._on_raw_camera_frame)
+            self._callback_attached = True
 
         if self._control_system == "autonomy":
             res = self.switch_mode("autonomy")
@@ -140,7 +156,7 @@ class ControlModeManager:
             return self._environment_mode
 
     @property
-    def grounding_provider_name(self) -> Literal["agent", "moondream", "gemini", "local"]:
+    def grounding_provider_name(self) -> Literal["agent", "moondream", "gemini", "local", "molmo3"]:
         with self._lock:
             return self._grounding_provider_name
 
@@ -211,17 +227,43 @@ class ControlModeManager:
     def _on_vision_event(self, kind: str, summary: str, data: dict[str, Any]) -> None:
         self._emit(kind, summary, data)
 
+    def _on_raw_camera_frame(
+        self,
+        frame_id: int,
+        capture_monotonic: float,
+        bgr_frame: Any,
+        game_frame: int | None = None,
+    ) -> None:
+        try:
+            self._video_buffer.push_frame(int(frame_id), float(capture_monotonic), bgr_frame)
+        except Exception:
+            pass
+        vision = self._vision
+        if self._control_system == "autonomy" and vision is not None:
+            if game_frame is None:
+                vision.push_frame(frame_id, capture_monotonic, bgr_frame)
+            else:
+                vision.push_frame(frame_id, capture_monotonic, bgr_frame, game_frame)
+
+    def _on_molmo3_before_load(self, policy: str) -> None:
+        if policy == "offload" and self._vision is not None and hasattr(self._vision, "suspend_gpu_models"):
+            self._vision.suspend_gpu_models()
+
+    def _on_molmo3_after_unload(self, policy: str) -> None:
+        if (
+            policy == "offload"
+            and self._control_system == "autonomy"
+            and self._vision is not None
+            and hasattr(self._vision, "resume_gpu_models")
+        ):
+            self._vision.resume_gpu_models()
+
     def _attach_camera_hook(self, active: bool) -> None:
         if self.perception is None:
             return
         if hasattr(self.perception, "set_raw_frame_callback"):
-            if active and self._vision is not None:
-                vision = self._vision
-                self.perception.set_raw_frame_callback(vision.push_frame)
-                self._callback_attached = True
-            else:
-                self.perception.set_raw_frame_callback(None)
-                self._callback_attached = False
+            self.perception.set_raw_frame_callback(self._on_raw_camera_frame)
+            self._callback_attached = True
         if hasattr(self.perception, "set_mode"):
             try:
                 self.perception.set_mode("paused" if active else "active")
@@ -295,6 +337,8 @@ class ControlModeManager:
             )
 
         self._local_server.stop()
+        if self._grounding_provider_name == "molmo3":
+            return Molmo3GroundingProvider(self._molmo3, event_callback=self._emit)
         if self._grounding_provider_name == "agent":
             return AgentGroundingProvider()
         if self._grounding_provider_name == "gemini":
@@ -311,10 +355,10 @@ class ControlModeManager:
             event_callback=self._emit,
         )
 
-    def set_grounding_provider(self, provider: str) -> Literal["agent", "moondream", "gemini", "local"]:
+    def set_grounding_provider(self, provider: str) -> Literal["agent", "moondream", "gemini", "local", "molmo3"]:
         norm = str(provider or "").strip().lower()
-        target: Literal["agent", "moondream", "gemini", "local"] = (
-            norm if norm in {"agent", "moondream", "gemini", "local"} else "agent"  # type: ignore[assignment]
+        target: Literal["agent", "moondream", "gemini", "local", "molmo3"] = (
+            norm if norm in {"agent", "moondream", "gemini", "local", "molmo3"} else "agent"  # type: ignore[assignment]
         )
         with self._lock:
             changed = target != self._grounding_provider_name
@@ -557,6 +601,7 @@ class ControlModeManager:
                         event_callback=self._on_vision_event,
                         attitude_provider=self._sample_capture_attitude,
                         pose_provider=self._sample_capture_pose,
+                        video_buffer=self._video_buffer,
                         **tracker_kwargs,
                     )
                 try:
@@ -844,9 +889,244 @@ class ControlModeManager:
                 },
                 "moondream_key": get_moondream_key_status(self.settings_store),
                 "gemini_key": get_gemini_key_status(self.settings_store),
+                "molmo3": {
+                    **self._molmo3.status(),
+                    "video_buffer": self._video_buffer.stats(),
+                },
                 "autopilot_preflight": preflight,
             }
 
+    def configure_molmo3(
+        self,
+        *,
+        max_crops: int | None = None,
+        vram_policy: str | None = None,
+        precision: str | None = None,
+    ) -> dict[str, Any]:
+        return self._molmo3.configure(
+            max_crops=max_crops,
+            vram_policy=vram_policy,
+            precision=precision,
+        )
+
+    def molmo3_status(self) -> dict[str, Any]:
+        st = self._molmo3.status()
+        st["video_buffer"] = self._video_buffer.stats()
+        return st
+
+    def molmo3_lifecycle(self, action: str) -> dict[str, Any]:
+        act = str(action or "").strip().lower()
+        if act == "load":
+            st = self._molmo3.load()
+        elif act == "unload":
+            st = self._molmo3.unload()
+        else:
+            raise ValueError(f"Unsupported Molmo3 lifecycle action: {action!r} (expected 'load' or 'unload')")
+        st["video_buffer"] = self._video_buffer.stats()
+        return st
+
+    def _grab_latest_clean_frame(self) -> tuple[Any, int | None]:
+        vision = self._vision
+        if vision is not None:
+            live_getter = getattr(vision, "latest_live_frame", None)
+            live = live_getter() if callable(live_getter) else None
+            if live is not None:
+                return live.bgr_frame, int(live.frame_id)
+            snap = vision.latest_snapshot()
+            if snap is not None:
+                return snap.bgr_frame, int(snap.frame_id)
+        if self.perception is not None and hasattr(self.perception, "get_frame"):
+            frm = self.perception.get_frame(None)
+            if frm is not None:
+                return frm.image, int(frm.frame_id)
+        buf_latest = self._video_buffer.latest_frame()
+        if buf_latest is not None:
+            return buf_latest.bgr_frame, int(buf_latest.frame_id)
+        raise RuntimeError("No camera frame is available yet. Start a flight session or push frames first.")
+
+    def _enrich_molmo3_depths(self, res: dict[str, Any]) -> dict[str, Any]:
+        """Fill unmeasurable (`None`) Molmo3 depths using live Depth Anything V2 map when active."""
+        vision = self._vision
+        if vision is None:
+            return res
+        snap = vision.latest_snapshot()
+        depth_map = getattr(snap, "depth_map_m", None) if snap is not None else None
+        if depth_map is None:
+            return res
+        for el in res.get("elements") or []:
+            el_type = str(el.get("type") or "")
+            if el_type not in {"points", "points_3d", "points_normal", "bounding_boxes_3d"}:
+                continue
+            for coord in el.get("coordinates") or []:
+                if coord.get("depth") is not None:
+                    continue
+                xn, yn = coord.get("x_norm"), coord.get("y_norm")
+                if isinstance(xn, (int, float)) and isinstance(yn, (int, float)):
+                    sampled = sample_point_depth(depth_map, (float(xn), float(yn)))
+                    if sampled is not None:
+                        coord["depth"] = round(float(sampled["median_m"]), 2)
+                        coord["depth_source"] = "depth_anything_v2"
+        return res
+
+    def _prepare_molmo3_vram(self) -> bool:
+        """Suspend VisionEngine GPU models before Molmo3 inference when offload policy is active."""
+        runtime = getattr(self._molmo3, "_runtime", {}) or {}
+        policy = str(runtime.get("vram_policy") or "auto").strip().lower()
+        if policy == "offload" and self._vision is not None and hasattr(self._vision, "suspend_gpu_models"):
+            suspended = self._vision.suspend_gpu_models()
+            return suspended is not None or bool(getattr(self._vision, "_suspended_for_offload", False))
+        return False
+
+    def _restore_molmo3_vram(self, should_resume: bool) -> None:
+        if (
+            should_resume
+            and self._control_system == "autonomy"
+            and self._vision is not None
+            and hasattr(self._vision, "resume_gpu_models")
+        ):
+            self._vision.resume_gpu_models()
+
+    def molmo3_query(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            raise ValueError("Molmo3 query prompt must be non-empty.")
+        mode = str(payload.get("mode") or "image").strip().lower()
+        max_new_tokens = int(payload.get("max_new_tokens") or 512)
+
+        if "max_crops" in payload or "vram_policy" in payload or "precision" in payload:
+            self._molmo3.configure(
+                max_crops=int(payload["max_crops"]) if payload.get("max_crops") is not None else None,
+                vram_policy=str(payload["vram_policy"]) if payload.get("vram_policy") is not None else None,
+                precision=str(payload["precision"]) if payload.get("precision") is not None else None,
+            )
+
+        should_resume = self._prepare_molmo3_vram()
+        try:
+            if mode == "video":
+                fps = float(payload.get("fps") or 2.0)
+                duration_s = float(payload.get("duration_s") or 6.0)
+                max_frames = int(payload.get("max_frames") or 8)
+                clip = self._video_buffer.sample_clip(
+                    fps=fps,
+                    duration_s=duration_s,
+                    max_frames=max_frames,
+                )
+                res = self._molmo3.query_video(
+                    clip,
+                    prompt,
+                    fps=fps,
+                    max_frames=max_frames,
+                    max_new_tokens=max_new_tokens,
+                )
+                res["video_buffer"] = self._video_buffer.stats()
+                return res
+
+            if mode != "image":
+                raise ValueError(f"Unsupported Molmo3 query mode {mode!r} (expected 'image' or 'video').")
+
+            bgr_frame, frame_id = self._grab_latest_clean_frame()
+            max_crops = int(payload["max_crops"]) if payload.get("max_crops") is not None else None
+            input_points = payload.get("input_points")
+            res = self._molmo3.query_image(
+                bgr_frame,
+                prompt,
+                max_new_tokens=max_new_tokens,
+                max_crops=max_crops,
+                input_points=input_points if isinstance(input_points, list) else None,
+                frame_id=frame_id,
+            )
+            self._enrich_molmo3_depths(res)
+            res["video_buffer"] = self._video_buffer.stats()
+            return res
+        finally:
+            self._restore_molmo3_vram(should_resume)
+
+    def molmo3_chat(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Run an agentic Mission chat turn on Molmo3 with live drone video or frame context."""
+        import base64
+
+        messages = payload.get("messages")
+        if not isinstance(messages, list):
+            raise ValueError("Molmo3 chat requires a `messages` list.")
+        system_prompt = str(payload.get("system_prompt") or "")
+        vision_mode = str(payload.get("vision_mode") or "video").strip().lower()
+        max_new_tokens = int(payload.get("max_new_tokens") or 512)
+        max_crops = int(payload["max_crops"]) if payload.get("max_crops") is not None else None
+
+        if "max_crops" in payload or "vram_policy" in payload or "precision" in payload:
+            self._molmo3.configure(
+                max_crops=max_crops,
+                vram_policy=str(payload["vram_policy"]) if payload.get("vram_policy") is not None else None,
+                precision=str(payload["precision"]) if payload.get("precision") is not None else None,
+            )
+
+        extra_images: list[bytes] = []
+        raw_b64_list = payload.get("images_base64")
+        if isinstance(raw_b64_list, list):
+            for item in raw_b64_list[:4]:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                b64 = item.split(",", 1)[-1] if item.startswith("data:") else item
+                try:
+                    extra_images.append(base64.b64decode(b64))
+                except Exception:
+                    continue
+
+        images_arg: list[Any] | None = None
+        video_arg: dict[str, Any] | None = None
+        frame_id: int | None = None
+
+        if extra_images:
+            images_arg = extra_images
+            try:
+                _, frame_id = self._grab_latest_clean_frame()
+            except Exception:
+                frame_id = None
+        elif vision_mode == "video":
+            buf_stats = self._video_buffer.stats()
+            if int(buf_stats.get("buffered_frames") or 0) >= 2:
+                fps = float(payload.get("fps") or 2.0)
+                duration_s = float(payload.get("duration_s") or 6.0)
+                max_frames = int(payload.get("max_frames") or 8)
+                video_arg = self._video_buffer.sample_clip(
+                    fps=fps,
+                    duration_s=duration_s,
+                    max_frames=max_frames,
+                )
+                fids = video_arg.get("frame_ids") or []
+                if fids:
+                    frame_id = int(fids[-1])
+            else:
+                try:
+                    bgr, frame_id = self._grab_latest_clean_frame()
+                    images_arg = [bgr]
+                except Exception:
+                    pass
+        elif vision_mode == "image":
+            try:
+                bgr, frame_id = self._grab_latest_clean_frame()
+                images_arg = [bgr]
+            except Exception:
+                pass
+
+        should_resume = self._prepare_molmo3_vram()
+        try:
+            res = self._molmo3.chat_turn(
+                messages,
+                system_prompt=system_prompt,
+                images=images_arg,
+                video=video_arg,
+                max_new_tokens=max_new_tokens,
+                max_crops=max_crops,
+                frame_id=frame_id,
+            )
+            self._enrich_molmo3_depths(res)
+            res["video_buffer"] = self._video_buffer.stats()
+            return res
+        finally:
+            self._restore_molmo3_vram(should_resume)
+
     def close(self) -> None:
         self._local_server.stop()
+        self._molmo3.unload()
         self.switch_mode("classic")

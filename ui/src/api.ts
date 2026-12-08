@@ -19,6 +19,9 @@ import type {
   MapIndex,
   MapTileData,
   McpConfigsResponse,
+  Molmo3QueryRequest,
+  Molmo3QueryResponse,
+  Molmo3Status,
   OracleRayTraceStatus,
   OracleRayTraceUpdate,
   PhoneStatus,
@@ -193,6 +196,18 @@ export const horusApi = {
     }),
   getAutonomyStatus: (token: string) =>
     apiJson<AutonomyStatus>("/api/studio/autonomy/status", token),
+  getMolmo3Status: (token: string) =>
+    apiJson<Molmo3Status>("/api/studio/molmo3/status", token),
+  queryMolmo3: (token: string, payload: Molmo3QueryRequest) =>
+    apiJson<Molmo3QueryResponse>("/api/studio/molmo3/query", token, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  molmo3Lifecycle: (token: string, action: "load" | "unload") =>
+    apiJson<Molmo3Status>("/api/studio/molmo3/lifecycle", token, {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    }),
   setAutonomyMode: (
     token: string,
     payload: { control_system?: ControlSystemMode; environment_mode?: EnvironmentMode },

@@ -9,6 +9,8 @@ from typing import Any, Literal
 from horus.paths import default_assets_dir, detect_project_root
 
 DEFAULT_SAM2_SIZE = "sam2.1-hiera-small"
+MOLMO3_DEFAULT_REPO_ID = "Imaginare/Molmo3-4B-bnb-4bit"
+MOLMO3_FOLDER_NAME = "Molmo3-4B-bnb-4bit"
 SAM2_MODEL_SPECS: dict[str, dict[str, str]] = {
     "sam2.1-hiera-tiny": {
         "repo_id": "facebook/sam2.1-hiera-tiny",
@@ -111,6 +113,133 @@ def resolve_depth_model_path(
         and p.suffix.lower() in {".safetensors", ".bin", ".pt"}
     )
     return files[0] if files else None
+
+
+def resolve_molmo3_model_path(models_dir: Path | str | None = None) -> Path:
+    """Resolve local `./models/Molmo3-4B-bnb-4bit/` directory (or `HORUS_MOLMO3_MODEL` override)."""
+    env_override = os.environ.get("HORUS_MOLMO3_MODEL", "").strip()
+    if env_override:
+        candidate = Path(env_override).expanduser()
+        if candidate.is_absolute():
+            return candidate
+        base = resolve_autonomy_models_dir(models_dir)
+        return (base / candidate).resolve() if (base / candidate).exists() else candidate.resolve()
+    return resolve_autonomy_models_dir(models_dir) / MOLMO3_FOLDER_NAME
+
+
+def _parse_version_tuple(version_str: str | None) -> tuple[int, ...]:
+    if not version_str:
+        return ()
+    parts: list[int] = []
+    for token in str(version_str).split("+", 1)[0].split("."):
+        digits = "".join(ch for ch in token if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def check_molmo3_dependencies() -> dict[str, Any]:
+    """Check Python runtime packages required by `Imaginare/Molmo3-4B-bnb-4bit`."""
+    import importlib
+
+    versions: dict[str, str | None] = {}
+    missing: list[str] = []
+    warnings: list[str] = []
+
+    for pkg in ("torch", "transformers", "bitsandbytes", "accelerate"):
+        try:
+            mod = importlib.import_module(pkg)
+            versions[pkg] = str(getattr(mod, "__version__", "unknown"))
+        except Exception:
+            versions[pkg] = None
+            missing.append(pkg)
+
+    tf_ver = _parse_version_tuple(versions.get("transformers"))
+    if versions.get("transformers") is not None and tf_ver and tf_ver < (5, 2):
+        warnings.append(f"transformers {versions['transformers']} < 5.2 (Molmo3 requires >= 5.2)")
+    bnb_ver = _parse_version_tuple(versions.get("bitsandbytes"))
+    if versions.get("bitsandbytes") is not None and bnb_ver and bnb_ver < (0, 50):
+        warnings.append(f"bitsandbytes {versions['bitsandbytes']} < 0.50 (Molmo3 4-bit requires >= 0.50)")
+    torch_ver = _parse_version_tuple(versions.get("torch"))
+    if versions.get("torch") is not None and torch_ver and torch_ver < (2, 10):
+        warnings.append(f"torch {versions['torch']} < 2.10 (upstream Molmo3 card recommends >= 2.10)")
+
+    video_backend = "frames_only"
+    for vpkg in ("torchcodec", "av"):
+        try:
+            vmod = importlib.import_module(vpkg)
+            versions[vpkg] = str(getattr(vmod, "__version__", "installed"))
+            if video_backend == "frames_only":
+                video_backend = vpkg
+        except Exception:
+            versions[vpkg] = None
+
+    ok = len(missing) == 0 and not any("< 5.2" in w or "< 0.50" in w for w in warnings)
+    detail_parts = []
+    if versions.get("transformers"):
+        detail_parts.append(f"transformers {versions['transformers']}")
+    if versions.get("bitsandbytes"):
+        detail_parts.append(f"bitsandbytes {versions['bitsandbytes']}")
+    if versions.get("torch"):
+        detail_parts.append(f"torch {versions['torch']}")
+    detail_parts.append(f"video={video_backend}")
+    if missing:
+        detail_parts.append(f"missing: {', '.join(missing)}")
+    if warnings:
+        detail_parts.extend(warnings)
+
+    return {
+        "ok": ok,
+        "video_backend": video_backend,
+        "missing": missing,
+        "warnings": warnings,
+        "versions": versions,
+        "detail": "; ".join(detail_parts),
+    }
+
+
+def molmo3_readiness(models_dir: Path | str | None = None) -> dict[str, Any]:
+    """Check local Molmo3-4B-bnb-4bit weights and Python dependencies."""
+    model_path = resolve_molmo3_model_path(models_dir)
+    has_cfg = (model_path / "config.json").is_file()
+    has_weights = (model_path / "model.safetensors").is_file() or any(model_path.glob("model-*.safetensors"))
+    has_proc = (model_path / "processing_molmo3.py").is_file()
+    weights_ready = bool(has_cfg and has_weights and has_proc)
+    deps = check_molmo3_dependencies()
+    deps_ready = bool(deps["ok"])
+
+    items = [
+        {
+            "id": "molmo3_weights",
+            "label": "Molmo3-4B (4-bit) weights",
+            "ok": weights_ready,
+            "detail": (
+                f"{model_path.name} ({model_path})"
+                if weights_ready
+                else f"Missing checkpoint files in {model_path}"
+            ),
+            "fix_hint": "Run `horus setup --molmo3` to download Imaginare/Molmo3-4B-bnb-4bit.",
+        },
+        {
+            "id": "molmo3_deps",
+            "label": "Molmo3 runtime (bitsandbytes / video)",
+            "ok": deps_ready,
+            "detail": deps["detail"],
+            "fix_hint": "Install `transformers>=5.2`, `bitsandbytes>=0.50`, `accelerate`, and `av` or `torchcodec`.",
+        },
+    ]
+    return {
+        "ready": weights_ready and deps_ready,
+        "weights_ready": weights_ready,
+        "deps_ready": deps_ready,
+        "path": str(model_path),
+        "repo_id": MOLMO3_DEFAULT_REPO_ID,
+        "video_backend": deps["video_backend"],
+        "dependencies": deps,
+        "items": items,
+        "fix_hint": items[0]["fix_hint"] if not weights_ready else (items[1]["fix_hint"] if not deps_ready else ""),
+    }
 
 
 def check_sam2_available() -> tuple[bool, str]:
@@ -330,6 +459,9 @@ def check_autonomy_readiness(
                 "detail": str(llama_bin) if llama_bin is not None else "Missing in ./models/bin/ or PATH",
                 "fix_hint": "Run `horus setup --local-vlm qwen3.5-4b` or install llama.cpp.",
             })
+    elif str(grounding_provider or "").strip().lower() == "molmo3":
+        m3 = molmo3_readiness(base)
+        items.extend(m3["items"])
 
     return {
         "ready": all(item["ok"] for item in items),

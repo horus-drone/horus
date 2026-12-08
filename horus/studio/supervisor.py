@@ -718,6 +718,17 @@ class StudioSupervisor:
             "autonomy_sam2_size": payload.get(
                 "autonomy_sam2_size", current.autonomy_sam2_size
             ),
+            "molmo3_repo_id": payload.get("molmo3_repo_id", current.molmo3_repo_id),
+            "molmo3_vision_mode": payload.get("molmo3_vision_mode", current.molmo3_vision_mode),
+            "molmo3_max_crops": payload.get("molmo3_max_crops", current.molmo3_max_crops),
+            "molmo3_vram_policy": payload.get("molmo3_vram_policy", current.molmo3_vram_policy),
+            "molmo3_video_fps": payload.get("molmo3_video_fps", current.molmo3_video_fps),
+            "molmo3_video_duration_s": payload.get(
+                "molmo3_video_duration_s", current.molmo3_video_duration_s
+            ),
+            "molmo3_video_max_frames": payload.get(
+                "molmo3_video_max_frames", current.molmo3_video_max_frames
+            ),
             "autonomy_local_mode": payload.get(
                 "autonomy_local_mode", current.autonomy_local_mode
             ),
@@ -835,6 +846,8 @@ class StudioSupervisor:
                 ),
                 "grounding_provider": st.autonomy_grounding_provider,
                 "sam2_size": st.autonomy_sam2_size,
+                "molmo3_max_crops": st.molmo3_max_crops,
+                "molmo3_vram_policy": st.molmo3_vram_policy,
                 "max_calls_per_skill": st.autonomy_max_calls_per_skill,
                 "max_calls_per_mission": st.autonomy_max_calls_per_mission,
                 "reanchor_cooldown_s": st.autonomy_reanchor_cooldown_s,
@@ -871,15 +884,25 @@ class StudioSupervisor:
                 cur_cs = getattr(self.commander, "settings", None)
                 cur_key = getattr(self.commander, "api_key", None)
                 if cur_cs != new_cs or cur_key != new_api_key:
-                    await self.commander.rebind(
-                        internal_url,
-                        self._active_mcp_token,
-                        new_cs,
-                        api_key=new_api_key,
-                    )
-                    self._emit_status()
-                    if isinstance(result_payload, dict):
-                        result_payload["commander_rebound"] = True
+                    if (
+                        cur_cs is not None
+                        and cur_cs.provider == "molmo3"
+                        and new_cs.provider == "molmo3"
+                        and getattr(self.commander, "backend", None) is not None
+                    ):
+                        self.commander.settings = new_cs
+                        self.commander.backend.settings = new_cs
+                        self._emit_status()
+                    else:
+                        await self.commander.rebind(
+                            internal_url,
+                            self._active_mcp_token,
+                            new_cs,
+                            api_key=new_api_key,
+                        )
+                        self._emit_status()
+                        if isinstance(result_payload, dict):
+                            result_payload["commander_rebound"] = True
             except Exception as exc:
                 logger.warning("Failed to rebind commander on live settings update: %s", exc)
 
@@ -1234,6 +1257,94 @@ class StudioSupervisor:
 
     async def autonomy_stop_hover(self) -> dict[str, Any]:
         return await self._board_settings_action({"_action": "stop_and_hover"})
+
+    async def molmo3_status(self) -> dict[str, Any]:
+        """Read Molmo3 status from the active Drone board, or local readiness when idle."""
+        internal_url = self._internal_mcp_url()
+        token = self._active_mcp_token
+        if self._state.lifecycle == "running" and internal_url and token:
+            base = internal_url.rstrip("/")
+            url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/molmo3"
+            try:
+                resp = await self._http_client.get(url, headers={"Authorization": f"Bearer {token}"}, timeout=3.0)
+                if resp.status_code == 200:
+                    return resp.json()
+            except Exception:
+                pass
+        from horus.autonomy.models import molmo3_readiness
+        from horus.autonomy.molmo3_engine import recommend_runtime_config
+
+        st = self.settings_store.load_settings()
+        readiness = await asyncio.to_thread(molmo3_readiness)
+        runtime = await asyncio.to_thread(
+            recommend_runtime_config,
+            max_crops=st.molmo3_max_crops,
+            vram_policy=st.molmo3_vram_policy,
+        )
+        return {
+            "loaded": False,
+            "session_running": self._state.lifecycle == "running",
+            "repo_id": st.molmo3_repo_id,
+            "runtime": runtime,
+            "readiness": readiness,
+            "video_buffer": {"buffered_frames": 0, "span_s": 0.0},
+        }
+
+    async def molmo3_query(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Run a Molmo3 image or live-video query against the running Drone board."""
+        internal_url = self._internal_mcp_url()
+        token = self._active_mcp_token
+        if self._state.lifecycle != "running" or not internal_url or not token:
+            raise ValueError("Start a flight session first so Molmo3 has a live camera feed.")
+        base = internal_url.rstrip("/")
+        url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/molmo3"
+        resp = await self._http_client.post(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            json=dict(payload),
+            timeout=180.0,
+        )
+        if resp.status_code == 400:
+            try:
+                detail = resp.json().get("error") or resp.text
+            except Exception:
+                detail = resp.text
+            raise ValueError(str(detail))
+        if resp.status_code == 200:
+            return resp.json()
+        try:
+            detail = resp.json().get("error") or resp.text
+        except Exception:
+            detail = resp.text
+        raise RuntimeError(str(detail) or f"Drone board returned HTTP {resp.status_code} for /horus/molmo3")
+
+    async def molmo3_lifecycle(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Load or unload Molmo3 on the running Drone board."""
+        internal_url = self._internal_mcp_url()
+        token = self._active_mcp_token
+        if self._state.lifecycle != "running" or not internal_url or not token:
+            raise ValueError("Start a flight session before loading Molmo3 onto the Drone board.")
+        base = internal_url.rstrip("/")
+        url = (base[:-4] if base.endswith("/mcp") else base) + "/horus/molmo3"
+        resp = await self._http_client.post(
+            url,
+            headers={"Authorization": f"Bearer {token}"},
+            json={"action": str(payload.get("action") or "")},
+            timeout=180.0,
+        )
+        if resp.status_code == 400:
+            try:
+                detail = resp.json().get("error") or resp.text
+            except Exception:
+                detail = resp.text
+            raise ValueError(str(detail))
+        if resp.status_code == 200:
+            return resp.json()
+        try:
+            detail = resp.json().get("error") or resp.text
+        except Exception:
+            detail = resp.text
+        raise RuntimeError(str(detail) or f"Drone board returned HTTP {resp.status_code} for /horus/molmo3")
 
     async def test_ai(self) -> dict[str, Any]:
         return await asyncio.to_thread(test_ai_connection, self.settings_store)

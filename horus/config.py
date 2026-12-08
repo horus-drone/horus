@@ -437,13 +437,20 @@ class CommanderSettings:
     extra_headers: Mapping[str, str] = field(default_factory=dict)
     crew: CrewSettings = field(default_factory=CrewSettings)
     evidence_log: bool = False
+    # Molmo3 local vision-language pilot runtime options.
+    molmo3_vision_mode: str = "video"
+    molmo3_video_fps: float = 2.0
+    molmo3_video_duration_s: float = 6.0
+    molmo3_video_max_frames: int = 8
+    molmo3_max_crops: int = 0
+    molmo3_vram_policy: str = "auto"
 
     def __post_init__(self) -> None:
         if not isinstance(self.evidence_log, bool):
             raise ValueError("commander.evidence_log must be a boolean")
-        if self.provider not in {"claude-code", "anthropic", "openai", "omp"}:
+        if self.provider not in {"claude-code", "anthropic", "openai", "omp", "molmo3"}:
             raise ValueError(
-                "commander provider must be 'claude-code', 'anthropic', 'openai', or 'omp'"
+                "commander provider must be 'claude-code', 'anthropic', 'openai', 'omp', or 'molmo3'"
             )
         if (
             isinstance(self.timeout_s, bool)

@@ -1247,6 +1247,7 @@ class VisionEngine:
         event_callback: Callable[[str, str, dict[str, Any]], None] | None = None,
         attitude_provider: Callable[[], tuple[float | None, float | None, float | None]] | None = None,
         pose_provider: Callable[[], tuple[float, float, float] | None] | None = None,
+        video_buffer: Any | None = None,
     ) -> None:
         self._models_dir = resolve_autonomy_models_dir(models_dir)
         self._sam2_size = normalize_sam2_size(sam2_size)
@@ -1281,6 +1282,8 @@ class VisionEngine:
         self._event_callback = event_callback
         self._attitude_provider = attitude_provider
         self._pose_provider = pose_provider
+        self._video_buffer = video_buffer
+        self._suspended_for_offload = False
         self._depth_calibrator = DepthScaleCalibrator()
 
         self._lock = threading.RLock()
@@ -1518,6 +1521,23 @@ class VisionEngine:
             "vram_before_mb": before["allocated_mb"],
             "vram_after_mb": after["allocated_mb"],
         }
+
+    def suspend_gpu_models(self) -> dict[str, float] | None:
+        """Unload GPU models temporarily for cooperative VRAM sharing (e.g. Molmo3 offload)."""
+        if self.uses_oracle and not self._load_depth_enabled:
+            return None
+        if not self._models_loaded and self._worker is None:
+            return None
+        self._suspended_for_offload = True
+        return self.unload()
+
+    def resume_gpu_models(self) -> bool:
+        """Reload GPU models after a cooperative VRAM offload if previously suspended."""
+        if not self._suspended_for_offload:
+            return False
+        self._suspended_for_offload = False
+        self.start()
+        return True
 
     def set_sam2_size(self, sam2_size: str) -> str:
         """Switch SAM 2.1 tracker size (hot-swaps tracker cleanly if models are loaded)."""
@@ -2230,6 +2250,11 @@ class VisionEngine:
         cap_att = self._sample_capture_attitude()
         cap_pose = self._sample_capture_pose()
         frame = bgr_frame.copy()
+        if self._video_buffer is not None:
+            try:
+                self._video_buffer.push_frame(int(frame_id), float(capture_monotonic), frame)
+            except Exception:
+                pass
         self._publish_live_frame(int(frame_id), frame, cap_att, cap_pose)
         with self._frame_lock:
             self._pending_frame = (int(frame_id), float(capture_monotonic), frame, game_frame, cap_att, cap_pose)
