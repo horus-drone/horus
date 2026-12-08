@@ -19,7 +19,7 @@ from horus.bootstrap import (
 )
 from horus.studio.settings import StudioSettings
 from horus.world.scenes import DRONE_CAMERA_HFOV_DEG, SCENE_NAMES, SCENE_SPECS
-from horus.world.sitl import compose_sitl_parms, resolve_default_parm
+from horus.world.sitl import compose_sitl_parms, resolve_default_parm, sitl_serial_args
 from horus.worlds.base import (
     WorldAdapter,
     WorldCapabilities,
@@ -201,10 +201,7 @@ class BuiltinMuJoCoAdapter(WorldAdapter):
             "0",
             "--defaults",
             f"{default_parm},{overrides_parm}",
-            "--serial0",
-            f"tcp:{mavlink_port}:wait",
-            "--serial2",
-            f"tcp:{range_port}",
+            *sitl_serial_args(mavlink_port, range_port),
         ]
         sitl_log = ctx.run_dir / "sitl.log"
         sitl_proc = ctx.procs.spawn("sitl", sitl_cmd, cwd=str(sitl_dir), log_path=str(sitl_log))

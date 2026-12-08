@@ -449,8 +449,10 @@ Phase 12 breaks cleanly into three sub-phases (**12A**, **12B**, **12C**):
      ```text
      arducopter -S -I0 --home <lat>,<lon>,<alt>,<hdg> --model JSON:127.0.0.1
        --speedup 1 --slave 0 --defaults <copter-default.parm>,<sitl-overrides.parm>
-       --serial0 tcp:127.0.0.1:<mavlink_port>:wait --serial2 tcp:127.0.0.1:<range_port>
+       --serial0 none:serial0 --serial1 tcp:<mavlink_port>:wait --serial2 tcp:<range_port>
      ```
+   - The Drone board connects to SERIAL1, never SERIAL0: Cygwin SITL (Windows) exits when a TCP
+     client on SERIAL0 disconnects, so a board reconnect would end SITL (#53, fixed 2026-12-08).
    - Composes `sitl-overrides.parm` in Python from `config/ardupilot/common.parm` (packaged inside
      `horus` package data so pip installs outside a git checkout have all `.parm` fragments and
      default profiles!) plus `indoor.parm` or `outdoor.parm`, `FRAME_CLASS 1`, `FRAME_TYPE 1`,

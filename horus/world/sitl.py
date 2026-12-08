@@ -130,12 +130,30 @@ def _windows_tcp_listeners() -> set[tuple[int, int]]:
     return listeners
 
 
+def sitl_serial_args(mavlink_port: int, range_port: int) -> list[str]:
+    """SITL serial ports: the Drone board on SERIAL1, the range bridge on SERIAL2, SERIAL0 off.
+
+    Cygwin ArduCopter SITL (Windows) calls ``exit(0)`` when a TCP client on SERIAL0 disconnects
+    (ArduPilot ``AP_HAL_SITL/UARTDriver.cpp``), so a Drone board reconnect would end SITL (#53).
+    Other ports have no such exit. SERIAL1 defaults to MAVLink2; it is only taken over when
+    ``SIM_ADSB_COUNT`` is 0 or more (default -1), which HORUS never sets.
+    """
+    return [
+        "--serial0",
+        "none:serial0",
+        "--serial1",
+        f"tcp:{int(mavlink_port)}:wait",
+        "--serial2",
+        f"tcp:{int(range_port)}",
+    ]
+
+
 def sitl_serial_ready(host: str, port: int, pid: int | None, timeout_s: float = 0.25) -> tuple[bool, str | None]:
     """Whether SITL process ``pid`` accepts connections on its ``--serialN tcp:<port>:wait`` port.
 
-    Cygwin ArduCopter SITL (Windows) exits as soon as its first SERIAL0 client disconnects (#48),
-    so on Windows this reads the TCP listener table and never connects. Elsewhere it is one
-    connect probe.
+    On Windows this reads the TCP listener table and never connects: Cygwin SITL exits when a
+    SERIAL0 client disconnects (#48, #53), and the check should not depend on which port the
+    Drone board uses. Elsewhere it is one connect probe.
     """
     if os.name != "nt":
         return probe_tcp_port(host, port, timeout_s=timeout_s)
@@ -226,10 +244,7 @@ class SitlProcess:
             "0",
             "--defaults",
             f"{default_parm},{overrides}",
-            "--serial0",
-            f"tcp:{self.mavlink_port}:wait",
-            "--serial2",
-            f"tcp:{self.range_port}",
+            *sitl_serial_args(self.mavlink_port, self.range_port),
         ])
         return argv, self.sitl_dir
 
@@ -251,11 +266,11 @@ class SitlProcess:
             **popen_kwargs,  # type: ignore[arg-type]
         )
         if wait_ready:
-            self._wait_for_serial0(self._process, timeout_s)
+            self._wait_for_mavlink_port(self._process, timeout_s)
         return self._process
 
-    def _wait_for_serial0(self, process: subprocess.Popen[bytes], timeout_s: float) -> None:
-        """Wait until SITL listens on SERIAL0 (without connecting on Windows); fail fast if it exits."""
+    def _wait_for_mavlink_port(self, process: subprocess.Popen[bytes], timeout_s: float) -> None:
+        """Wait until SITL listens on the Drone board's MAVLink port (without connecting on Windows); fail fast if it exits."""
         deadline = time.monotonic() + timeout_s
         while True:
             code = process.poll()

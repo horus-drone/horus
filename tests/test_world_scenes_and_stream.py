@@ -14,7 +14,7 @@ from horus.perception.gta_stream import parse_frame_stream_uri
 from horus.world.camera_server import MAX_SPECTATOR_VIEWS, WorldCameraServer
 from horus.world.physics import MuJoCoQuadWorld, SpectatorPose, SpectatorView
 from horus.world.scenes import SCENE_NAMES, build_scene_bundle
-from horus.world.sitl import SitlProcess, compose_sitl_parms
+from horus.world.sitl import SitlProcess, compose_sitl_parms, sitl_serial_args
 
 
 def test_all_built_in_3d_scenes_compile_and_build_maps(tmp_path: Path) -> None:
@@ -115,10 +115,20 @@ def test_sitl_process_composes_parms_and_direct_command(tmp_path: Path) -> None:
     assert "--model" in argv and "JSON:127.0.0.1" in argv
     assert "--sim-port-out" in argv and "19002" in argv
     assert "--sim-port-in" in argv and "19003" in argv
-    assert "--serial0" in argv and "tcp:15760:wait" in argv
-    assert "--serial2" in argv and "tcp:15763" in argv
+    serial = argv[argv.index("--serial0"):]
+    assert serial == sitl_serial_args(15760, 15763)
     assert cwd == tmp_path / "run" / "sitl"
     assert (cwd / "copter-default.parm").is_file()
+
+
+def test_sitl_serial_args_keep_the_drone_board_off_serial0() -> None:
+    # Cygwin SITL (Windows) calls exit(0) when a TCP client on SERIAL0 disconnects (#53), so
+    # SERIAL0 is switched off and the Drone board connects to SERIAL1; SERIAL2 is the range bridge.
+    assert sitl_serial_args(15760, 15763) == [
+        "--serial0", "none:serial0",
+        "--serial1", "tcp:15760:wait",
+        "--serial2", "tcp:15763",
+    ]
 
 
 def test_world_camera_server_updates_live_mjpeg_view_in_place(tmp_path: Path) -> None:
