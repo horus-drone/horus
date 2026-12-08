@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import threading
@@ -15,10 +16,20 @@ _SOM_CACHE_LOCK = threading.Lock()
 _SOM_CACHE: dict[int, tuple[tuple[Any, ...], Any]] = {}
 
 
+# Cap on base64 picture bytes attached to one ai_frame_viewed event; beyond it the
+# commander falls back to fetching the frame by id.
+_MAX_VIEWED_IMAGES_B64 = 4_000_000
+
+
 def _publish_ai_frame_viewed(
-    ctx: ToolContext, tool: str, frame_id: int, width: int, height: int
+    ctx: ToolContext, tool: str, frame_id: int, width: int, height: int,
+    images: list[tuple[str, bytes]] | None = None,
 ) -> None:
-    """Notify connected control apps that an AI caller inspected a frame (without waking commander)."""
+    """Notify connected control apps that an AI caller inspected a frame (without waking commander).
+
+    ``images`` carries the exact picture bytes the caller received, so the control app feed
+    shows the same picture (panorama, crop or annotated frame) instead of a re-fetch.
+    """
     if ctx.event_bus is None:
         return
     role = caller_role(ctx.mcp) if hasattr(ctx.mcp, "get_context") else None
@@ -29,6 +40,20 @@ def _publish_ai_frame_viewed(
         path = agent_path(role)
         if path is not None:
             extra["agent"] = path
+    if images:
+        encoded: list[dict[str, str]] = []
+        total = 0
+        for mime_type, data in images:
+            if not data:
+                continue
+            b64 = base64.b64encode(bytes(data)).decode("ascii")
+            total += len(b64)
+            if total > _MAX_VIEWED_IMAGES_B64:
+                encoded = []
+                break
+            encoded.append({"mime_type": mime_type or "image/jpeg", "data": b64})
+        if encoded:
+            extra["images"] = encoded
     ctx.event_bus.publish(
         "ai_frame_viewed",
         f"{tool} frame {frame_id}",
@@ -56,7 +81,8 @@ def _frame_tool_content(
             jpeg, meta = rendered
             if publish:
                 _publish_ai_frame_viewed(
-                    ctx, tool_name, int(meta.get("frame_id", 0)), int(meta.get("width", 0)), int(meta.get("height", 0))
+                    ctx, tool_name, int(meta.get("frame_id", 0)), int(meta.get("width", 0)), int(meta.get("height", 0)),
+                    images=[("image/jpeg", jpeg)],
                 )
             return [
                 Image(data=jpeg, format="jpeg"),
@@ -92,7 +118,10 @@ def _frame_tool_content(
         except Exception:
             _LOG.warning("Optional set-of-mark image publishing failed", exc_info=True)
     if publish:
-        _publish_ai_frame_viewed(ctx, tool_name, payload.frame_id, payload.width, payload.height)
+        _publish_ai_frame_viewed(
+            ctx, tool_name, payload.frame_id, payload.width, payload.height,
+            images=[("image/jpeg", payload.image_jpeg)],
+        )
     timestamp, age = observation_age(frame)
     result = {
         "frame_id": payload.frame_id,
@@ -150,7 +179,10 @@ def get_raw_frame(ctx: ToolContext, frame_id: int | None = None, passive: bool =
     image_jpeg = render_raw_jpeg(frame)
     height, width = (int(size) for size in frame.image.shape[:2])
     if not passive:
-        _publish_ai_frame_viewed(ctx, "get_raw_frame", frame.frame_id, width, height)
+        _publish_ai_frame_viewed(
+            ctx, "get_raw_frame", frame.frame_id, width, height,
+            images=[("image/jpeg", image_jpeg)],
+        )
     timestamp, age = observation_age(frame)
     result = {
         "frame_id": frame.frame_id,

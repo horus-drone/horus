@@ -3,16 +3,27 @@ import {
   ArrowDown,
   ArrowUp,
   Bot,
-  Eye,
   Loader2,
   Sparkles,
   Square,
-  Wrench,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { crewMember, eventText, shortTool } from "../feed";
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type TouchEvent,
+  type WheelEvent,
+} from "react";
+import { crewMember, eventText } from "../feed";
+import { buildMissionGallery, buildToolCalls, isToolEventKind, type ToolCall } from "../lib/toolViz";
 import type { AIStatus, McpClientsStatus, SettingsTab, TimelineEvent } from "../types";
+import { MediaLightbox } from "./common/MediaLightbox";
 import { OracleRayTraceCard } from "./OracleRayTraceCard";
+import { loadAiViewUrl, ToolCallCard } from "./ToolCallCard";
 
 interface Props {
   token?: string;
@@ -30,7 +41,6 @@ interface Props {
   prompts: string[];
   aiStatus?: AIStatus;
   onOpenSettings: (tab?: SettingsTab) => void;
-  onOpenAiViews: () => void;
 }
 
 type ChatItem =
@@ -44,13 +54,7 @@ type ChatItem =
       time?: string;
     }
   | { kind: "thinking"; id: number; text: string; member: string }
-  | {
-      kind: "tools";
-      id: number;
-      member: string;
-      steps: Array<{ id: number; label: string; isError: boolean; raw: TimelineEvent }>;
-    }
-  | { kind: "aiview"; id: number; tool: string; member: string }
+  | { kind: "toolcall"; id: number; call: ToolCall }
   | {
       kind: "status";
       id: number;
@@ -60,6 +64,7 @@ type ChatItem =
     };
 
 const HIDDEN_KINDS = new Set([
+  "view_captured",
   "studio_status",
   "bootstrap_progress",
   "link_shaper_updated",
@@ -120,7 +125,13 @@ function isTurnInFlight(events: TimelineEvent[]): boolean {
 function buildChatItems(events: TimelineEvent[]): ChatItem[] {
   const items: ChatItem[] = [];
   let lastAssistantTextByMember = new Map<string, string>();
-
+  // Tool calls are pre-paired (start + result + pictures) and inserted once, at
+  // the position of their first event; their later events are skipped below.
+  const toolCallByFirstEvent = new Map<number, ToolCall>();
+  const allCalls = buildToolCalls(events);
+  for (const call of allCalls) {
+    toolCallByFirstEvent.set(call.firstEventId, call);
+  }
   for (const ev of events) {
     if (HIDDEN_KINDS.has(ev.kind)) continue;
     const member = crewMember(ev);
@@ -191,43 +202,9 @@ function buildChatItems(events: TimelineEvent[]): ChatItem[] {
       continue;
     }
 
-    if (
-      ev.kind === "tool_use" ||
-      ev.kind === "tool_result" ||
-      ev.kind === "mcp_tool_start" ||
-      ev.kind === "mcp_tool_result"
-    ) {
-      const data = (ev.data || {}) as Record<string, unknown>;
-      const isExt = ev.kind === "mcp_tool_start" || ev.kind === "mcp_tool_result";
-      const isStart = ev.kind === "tool_use" || ev.kind === "mcp_tool_start";
-      const toolName = String(isExt ? data.tool || "" : ev.tool || "");
-      const extClient = isExt ? String(data.client || "external-mcp") : "";
-      const stepMember = isExt ? `External MCP (${extClient})` : member;
-      const latSuffix =
-        isExt && !isStart && typeof data.latency_ms === "number"
-          ? ` (${Math.round(data.latency_ms)} ms)`
-          : "";
-      const label = isStart
-        ? shortTool(toolName) || "tool"
-        : `${String(ev.summary || shortTool(toolName) || "result")}${latSuffix}`;
-      const isError = Boolean(isExt ? data.is_error : ev.is_error);
-      const step = { id: ev.id, label, isError, raw: ev };
-      const prev = items[items.length - 1];
-      if (prev && prev.kind === "tools" && prev.member === stepMember) {
-        prev.steps.push(step);
-      } else {
-        items.push({ kind: "tools", id: ev.id, member: stepMember, steps: [step] });
-      }
-      continue;
-    }
-
-    if (ev.kind === "ai_view") {
-      items.push({
-        kind: "aiview",
-        id: ev.id,
-        tool: shortTool(ev.tool) || "get_frame",
-        member,
-      });
+    if (isToolEventKind(ev.kind)) {
+      const call = toolCallByFirstEvent.get(ev.id);
+      if (call) items.push({ kind: "toolcall", id: ev.id, call });
       continue;
     }
 
@@ -271,47 +248,129 @@ export function MissionChatPanel({
   prompts,
   aiStatus,
   onOpenSettings,
-  onOpenAiViews,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const anchorRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const formRef = useRef<HTMLFormElement | null>(null);
   const inputId = useId();
-  const [atBottom, setAtBottom] = useState(true);
+  // Auto-scroll ("follow the latest entry") starts on and is released only by
+  // the user's own scrolling (wheel up, touch drag towards older entries, or
+  // dragging the scrollbar away from the bottom); our own programmatic jumps
+  // to the bottom never release it. followRef mirrors the state for handlers
+  // and observers that must not re-subscribe when it changes.
+  const [following, setFollowingState] = useState(true);
+  const followRef = useRef(true);
+  const lastProgrammaticScrollRef = useRef(0);
+  const touchLastYRef = useRef<number | null>(null);
+  const setFollowing = (value: boolean) => {
+    followRef.current = value;
+    setFollowingState(value);
+  };
+  const scrollToBottom = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    lastProgrammaticScrollRef.current = performance.now();
+    el.scrollTop = el.scrollHeight;
+  };
   const [showSuggestions, setShowSuggestions] = useState(false);
 
   const chatItems = useMemo(() => buildChatItems(events.slice(-160)), [events]);
   const turnActive = useMemo(() => isTurnInFlight(events.slice(-160)), [events]);
+
+  // Mission-wide picture gallery (UVDB MediaLightbox): every returned picture in
+  // chat order, titled by its caption, browsable from any picture click.
+  const galleryCalls = useMemo(
+    () => chatItems.flatMap((item) => (item.kind === "toolcall" ? [item.call] : [])),
+    [chatItems],
+  );
+  const galleryViewIdsKey = galleryCalls.flatMap((c) => c.views.map((v) => v.viewId)).join(",");
+  const [galleryUrls, setGalleryUrls] = useState<Record<string, string>>({});
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  useEffect(() => {
+    if (!token || !galleryViewIdsKey) return;
+    let active = true;
+    for (const viewId of galleryViewIdsKey.split(",")) {
+      loadAiViewUrl(token, viewId)
+        .then((url) => {
+          if (active) setGalleryUrls((prev) => (prev[viewId] === url ? prev : { ...prev, [viewId]: url }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [token, galleryViewIdsKey]);
+  const galleryItems = useMemo(() => buildMissionGallery(galleryCalls, galleryUrls), [galleryCalls, galleryUrls]);
+  const openGalleryAt = (viewId: string) => {
+    const idx = galleryItems.findIndex((item) => item.viewId === viewId);
+    if (idx >= 0) setLightboxIndex(idx);
+  };
   const canStop = Boolean(onStopMission && (turnActive || sendingMission || Boolean(activeAutonomySkill)));
   const lastItem = chatItems[chatItems.length - 1];
   const isStreamingBubble = Boolean(lastItem && lastItem.kind === "assistant" && lastItem.streaming);
-  const lastSignature = `${chatItems.length}:${lastItem?.id ?? 0}:${
-    lastItem && "text" in lastItem ? lastItem.text.length : 0
-  }:${turnActive ? 1 : 0}`;
+  // Follow on every chat change while pinned to the bottom. The ResizeObserver
+  // covers height changes that arrive without an event change (pictures
+  // loading into cards, expanded cards/details, fonts settling), which a
+  // signature over the last item alone misses. Instant jumps (not smooth
+  // scrollIntoView) so a follow can never be interrupted mid-animation by the
+  // next entry or read as the user scrolling away.
+  useEffect(() => {
+    if (followRef.current) scrollToBottom();
+  }, [chatItems, turnActive]);
 
   useEffect(() => {
-    if (typeof CSS === "undefined" || !CSS.supports("scroll-initial-target", "nearest")) {
-      anchorRef.current?.scrollIntoView({ behavior: "instant", block: "end" });
-    }
+    scrollToBottom();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    if (!atBottom) return;
-    anchorRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [lastSignature, atBottom]);
+    const content = contentRef.current;
+    if (!content) return;
+    const observer = new ResizeObserver(() => {
+      if (followRef.current) scrollToBottom();
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setAtBottom(distance < 48);
+    if (distance < 48) {
+      if (!followRef.current) setFollowing(true);
+      return;
+    }
+    // Away from the bottom: release the follow, unless this burst of scroll
+    // events belongs to our own programmatic jump just now.
+    if (followRef.current && performance.now() - lastProgrammaticScrollRef.current > 250) {
+      setFollowing(false);
+    }
+  };
+
+  const handleWheel = (e: WheelEvent) => {
+    if (e.deltaY < 0) setFollowing(false);
+  };
+
+  const handleTouchStart = (e: TouchEvent) => {
+    touchLastYRef.current = e.touches[0]?.clientY ?? null;
+  };
+
+  const handleTouchMove = (e: TouchEvent) => {
+    const lastY = touchLastYRef.current;
+    const currentY = e.touches[0]?.clientY;
+    if (lastY == null || currentY == null) return;
+    // Finger moving down drags the content towards older entries.
+    if (currentY > lastY) setFollowing(false);
+    touchLastYRef.current = currentY;
   };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = missionText.trim();
     if (!trimmed || !running || sendingMission) return;
-    setAtBottom(true);
+    setFollowing(true);
     setShowSuggestions(false);
     void onSendMission(trimmed);
   };
@@ -371,8 +430,12 @@ export function MissionChatPanel({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-4"
+        onWheel={handleWheel}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        className="min-h-0 flex-1 overflow-y-auto"
       >
+        <div ref={contentRef} className="flex min-h-full flex-col gap-3 px-4 py-4">
         {chatItems.length === 0 ? (
           <div className="my-auto flex flex-col items-center gap-4 px-3 py-6 text-center">
             <div className="flex h-10 w-10 items-center justify-center rounded-full border border-border bg-canvas text-primary shadow-xs">
@@ -449,69 +512,14 @@ export function MissionChatPanel({
               );
             }
 
-            if (item.kind === "tools") {
-              const toolNames = Array.from(
-                new Set(
-                  item.steps
-                    .filter((s) => s.raw.kind === "tool_use" || s.raw.kind === "mcp_tool_start")
-                    .map((s) => {
-                      const d = (s.raw.data || {}) as Record<string, unknown>;
-                      return shortTool(String(s.raw.kind === "mcp_tool_start" ? d.tool || "" : s.raw.tool || ""));
-                    })
-                    .filter(Boolean),
-                ),
-              );
-              const hasError = item.steps.some((s) => s.isError);
-              const summaryLabel =
-                toolNames.length > 0
-                  ? toolNames.slice(0, 3).join(", ") + (toolNames.length > 3 ? ` +${toolNames.length - 3}` : "")
-                  : `${item.steps.length} tool event${item.steps.length === 1 ? "" : "s"}`;
+            if (item.kind === "toolcall") {
               return (
-                <div key={item.id} className="pl-8.5 pr-6">
-                  <details className="horus-accordion rounded-[10px] border border-border bg-canvas text-[12.5px]">
-                    <summary className="px-3 py-1.5 text-secondary">
-                      <Wrench size={12} className={hasError ? "text-danger" : "text-muted"} />
-                      <span className="truncate font-mono text-[12px]">
-                        {item.member ? `${item.member}: ` : ""}
-                        {summaryLabel}
-                      </span>
-                      <span className="ml-auto font-mono text-[11px] text-muted">{item.steps.length}</span>
-                    </summary>
-                    <div className="divide-y divide-border border-t border-border">
-                      {item.steps.map((step) => (
-                        <details key={step.id} className="px-3 py-1.5">
-                          <summary className="cursor-pointer font-mono text-[11.5px] text-secondary">
-                            <span className={step.isError ? "text-danger" : ""}>
-                              {step.raw.kind === "tool_use" || step.raw.kind === "mcp_tool_start"
-                                ? `→ ${step.label}`
-                                : `← ${step.label}`}
-                            </span>
-                          </summary>
-                          <pre className="mt-1.5 overflow-x-auto rounded-[6px] bg-surface p-2 font-mono text-[11px] text-muted">
-                            {JSON.stringify(step.raw, null, 2)}
-                          </pre>
-                        </details>
-                      ))}
-                    </div>
-                  </details>
-                </div>
-              );
-            }
-
-            if (item.kind === "aiview") {
-              return (
-                <div key={item.id} className="pl-8.5">
-                  <button
-                    type="button"
-                    onClick={onOpenAiViews}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-border bg-canvas px-2.5 py-1 text-[11.5px] text-secondary transition-colors hover:border-border-strong hover:text-primary cursor-pointer"
-                  >
-                    <Eye size={12} className="text-muted" />
-                    <span>
-                      {item.member ? `${item.member} ` : "AI "}viewed camera ({item.tool})
-                    </span>
-                  </button>
-                </div>
+                <ToolCallCard
+                  key={item.id}
+                  token={token}
+                  call={item.call}
+                  onOpenGallery={openGalleryAt}
+                />
               );
             }
 
@@ -580,17 +588,17 @@ export function MissionChatPanel({
           </div>
         )}
 
-        <div ref={anchorRef} className="chat-bottom-anchor h-px w-full shrink-0" />
+        </div>
       </div>
 
       {/* Scroll-to-latest floating pill when user scrolled up */}
-      {!atBottom && chatItems.length > 0 && (
+      {!following && chatItems.length > 0 && (
         <div className="pointer-events-none absolute inset-x-0 bottom-[136px] flex justify-center">
           <button
             type="button"
             onClick={() => {
-              setAtBottom(true);
-              anchorRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+              setFollowing(true);
+              scrollToBottom();
             }}
             className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-border bg-canvas px-3 py-1 text-[12px] font-medium text-primary shadow-md hover:bg-hover cursor-pointer"
           >
@@ -620,12 +628,6 @@ export function MissionChatPanel({
           </div>
         )}
 
-        {mcpClients?.external_active && (
-          <div className="mb-2 rounded-[8px] border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-300">
-            External MCP ({mcpClients.active_client || "external-mcp"}) is executing{" "}
-            <code className="font-mono">{mcpClients.active_tool}</code>. Sending a prompt will take control.
-          </div>
-        )}
         <form
           ref={formRef}
           onSubmit={handleSubmit}
@@ -695,6 +697,12 @@ export function MissionChatPanel({
           </div>
         </form>
       </div>
+      <MediaLightbox
+        items={galleryItems}
+        activeIndex={lightboxIndex}
+        onIndexChange={setLightboxIndex}
+        fallbackTitle="Camera pictures"
+      />
     </div>
   );
 }

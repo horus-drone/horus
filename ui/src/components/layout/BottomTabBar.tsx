@@ -74,6 +74,9 @@ export function BottomTabBar({
             const isActive = !moreOpen && nav === item.id;
             const showAiWarn = item.id === "settings" && !aiConfigured;
             const showLiveDot = item.id === "worlds" && running;
+            const showFlightDot = item.id === "flight" && (isActive || running);
+            const flightDotClass =
+              statusDotKind === "ok" ? "bg-success" : statusDotKind === "danger" ? "bg-danger" : "bg-warning";
             return (
               <button
                 key={item.id}
@@ -95,6 +98,9 @@ export function BottomTabBar({
                   )}
                   {showAiWarn && (
                     <span className="absolute -top-0.5 -right-1 h-2 w-2 rounded-full bg-warning" />
+                  )}
+                  {showFlightDot && (
+                    <span className={clsx("absolute -top-0.5 -right-1 h-2 w-2 rounded-full", flightDotClass)} />
                   )}
                 </span>
                 <span>{item.label}</span>

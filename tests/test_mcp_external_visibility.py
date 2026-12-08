@@ -71,6 +71,76 @@ def test_client_header_classification_and_external_tool_events() -> None:
         ex.close()
 
 
+def test_external_picture_tool_publishes_ai_frame_viewed_but_internal_does_not() -> None:
+    internal = _client_label_from_headers(
+        {b"x-horus-client": b"horus-commander", b"mcp-session-id": b"sess-1"},
+        {"client": ("127.0.0.1", 50000)},
+    )
+    external = _client_label_from_headers(
+        {b"user-agent": b"claude-code/1.2.3", b"mcp-session-id": b"sess-2"},
+        {"client": ("127.0.0.1", 50001)},
+    )
+    picture_result = [
+        SimpleNamespace(type="image", data=b"hellohorushoruspicturebytes", mimeType="image/jpeg"),
+        SimpleNamespace(
+            type="text",
+            text=json.dumps({"status": "success", "frame_id": 101, "image_size": [640, 480]}),
+        ),
+    ]
+
+    bus = EventBus()
+    flight = FakeFlight()
+    ex = HorusExecutor(flight, ExecutorSettings(), None, event_bus=bus)
+    try:
+        ctx = ToolContext(
+            mcp=SimpleNamespace(),
+            config=HorusConfig(),
+            executor=ex,
+            flight=flight,
+            perception=None,
+            perception_unavailable_reason="test",
+            event_log=None,
+            image_publisher=None,
+            event_bus=bus,
+        )
+
+        cursor = 0
+
+        def drain() -> list[dict]:
+            nonlocal cursor
+            events = asyncio.run(bus.wait(cursor, 0.1))
+            if events:
+                cursor = max(e["id"] for e in events)
+            return events
+
+        # Internal pilot call: the backend records the picture itself, no board event.
+        with ctx._supervised("capture_snapshot", (), {}, None, client_info=internal) as out:
+            out["result"] = picture_result
+        assert "ai_frame_viewed" not in [e["kind"] for e in drain()]
+
+        # External call: the board publishes the viewed frame for the commander mirror.
+        with ctx._supervised("capture_snapshot", (), {}, None, client_info=external) as out:
+            out["result"] = picture_result
+        viewed = [e for e in drain() if e["kind"] == "ai_frame_viewed"]
+        assert len(viewed) == 1
+        assert viewed[0]["data"]["tool"] == "capture_snapshot"
+        assert viewed[0]["data"]["frame_id"] == 101
+        # The exact picture bytes ride along so the feed shows what the caller received.
+        import base64 as _b64
+
+        images = viewed[0]["data"]["images"]
+        assert len(images) == 1
+        assert _b64.b64decode(images[0]["data"]) == b"hellohorushoruspicturebytes"
+        assert images[0]["mime_type"] == "image/jpeg"
+
+        # A picture tool result without an image block publishes nothing.
+        with ctx._supervised("measure_distance", (), {}, None, client_info=external) as out:
+            out["result"] = [SimpleNamespace(type="text", text=json.dumps({"status": "success", "frame_id": 5}))]
+        assert "ai_frame_viewed" not in [e["kind"] for e in drain()]
+    finally:
+        ex.close()
+
+
 def test_commander_mirrors_external_mcp_and_yields_on_conflict() -> None:
     mirrored: list[dict] = []
     interrupted: list[bool] = []

@@ -49,7 +49,7 @@ import type {
   TimelineEvent,
 } from "./types";
 
-type StageTab = "camera" | "depth" | "3d" | "map" | "aiviews";
+type StageTab = "camera" | "depth" | "3d" | "map";
 type FlightPanelTab = "mission" | "manual" | "preflight" | "settings";
 type ThemeMode = "system" | "dark" | "light";
 
@@ -282,11 +282,13 @@ export function App() {
     };
   }, [token, sseState, studioStatus?.lifecycle, isPhone, loadPreflight]);
 
-  // Keep the Pre-Flight checklist live while its tab is open. Polling is cheap
-  // (the endpoint only reads the in-memory display snapshot) and pauses when the
-  // browser tab is hidden, so the operator never has to press Refresh.
+  // Keep the Pre-Flight checklist live while the Flight Deck page is open, on
+  // whichever sub-tab: the Status tab's dot must clear on its own when checks
+  // start passing (for example after warm-up), without the operator entering
+  // the tab. Polling is cheap (the endpoint only reads the in-memory display
+  // snapshot) and pauses when the browser tab is hidden.
   useEffect(() => {
-    if (flightPanelTab !== "preflight") return;
+    if (nav !== "flight") return;
     if (!token || sseState !== "live" || studioStatus?.lifecycle !== "running") return;
     const tick = () => {
       if (document.visibilityState === "visible") void loadPreflight({ silent: true });
@@ -298,7 +300,7 @@ export function App() {
       window.clearInterval(timerId);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [flightPanelTab, token, sseState, studioStatus?.lifecycle, loadPreflight]);
+  }, [nav, token, sseState, studioStatus?.lifecycle, loadPreflight]);
 
   if (!token || sseState === "unauthorized") {
     return (
@@ -525,7 +527,6 @@ export function App() {
       studioStatus?.lifecycle === "starting" ||
       studioStatus?.lifecycle === "stopping");
   const lockDesktopViewport = nav === "flight" && hasActiveSession;
-  const aiViewsCount = events.filter((e) => e.kind === "ai_view" && typeof e.view_id === "string").length;
   const coreCaps = caps.filter((c) => c.tier !== "optional");
   const readyCoreCapsCount = coreCaps.filter((c) => c.ready).length;
   const builtinCap = caps.find((c) => c.id === "builtin_3d");
@@ -616,7 +617,9 @@ export function App() {
               {group.items.map((item) => {
                 const active = nav === item.id;
                 const badgeNode =
-                  !sidebarCollapsed && item.id === "worlds" && running ? (
+                  !sidebarCollapsed && item.id === "flight" && (active || hasActiveSession) ? (
+                    <StatusDot status={statusDotKind === "idle" ? "warn" : statusDotKind} />
+                  ) : !sidebarCollapsed && item.id === "worlds" && running ? (
                     <StatusDot status="ok" />
                   ) : !sidebarCollapsed && item.id === "settings" ? (
                     <StatusDot status={studioStatus?.ai_status.configured ? "ok" : "warn"} />
@@ -948,7 +951,6 @@ export function App() {
                           { id: "depth", label: "Depth" },
                           { id: "3d", label: "3D View" },
                           { id: "map", label: "Map" },
-                          { id: "aiviews", label: `AI Views (${aiViewsCount})` },
                         ] as const
                       ).map((t) => (
                         <button
@@ -1108,7 +1110,6 @@ export function App() {
                       }
                       aiStatus={studioStatus?.ai_status}
                       onOpenSettings={openSettings}
-                      onOpenAiViews={() => setStageTab("aiviews")}
                     />
                   )}
 

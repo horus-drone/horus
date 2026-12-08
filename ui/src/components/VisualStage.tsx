@@ -1,15 +1,16 @@
 import { Eye } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
-import { horusApi } from "../api";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { bindSpectatorControls } from "../lib/spectatorControls";
+import { latestCameraEffect } from "../lib/toolViz";
 import { type MjpegMeta, streamMjpeg } from "../mjpeg";
 import type { CameraFrame, SpectatorPreset, StudioStatus, TimelineEvent } from "../types";
 import { Button } from "./common/Button";
 import { Select } from "./common/Surface";
+import { CameraToolEffect, type ImageRectPct } from "./CameraToolEffect";
 
 interface Props {
   token: string;
-  mode: "camera" | "depth" | "3d" | "aiviews";
+  mode: "camera" | "depth" | "3d";
   studioStatus: StudioStatus | null;
   frame: CameraFrame | null;
   events: TimelineEvent[];
@@ -30,30 +31,55 @@ export function VisualStage({
 }: Props) {
   const [preset, setPreset] = useState<SpectatorPreset>("follow");
   const [showTof, setShowTof] = useState(!bench);
-  const [aiThumbUrls, setAiThumbUrls] = useState<Record<string, string>>({});
-  const [selectedAiViewId, setSelectedAiViewId] = useState<string | null>(null);
   const [hasCanvasFrame, setHasCanvasFrame] = useState(false);
   const [streamFps, setStreamFps] = useState<number | null>(null);
+  const [stageSize, setStageSize] = useState<{ w: number; h: number } | null>(null);
+  const [bitmapSize, setBitmapSize] = useState<{ w: number; h: number } | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const bitmapSizeRef = useRef<{ w: number; h: number } | null>(null);
   const spectatorControls = useRef<ReturnType<typeof bindSpectatorControls> | null>(null);
   const isRunning = studioStatus?.lifecycle === "running";
   const spectatorUrl = bench ? null : studioStatus?.spectator_url;
   const runId = bench ? null : studioStatus?.run_id;
   const has3d = Boolean(bench || spectatorUrl);
-  const aiViews = events
-    .filter((e) => e.kind === "ai_view" && typeof e.view_id === "string")
-    .slice(-10)
-    .reverse();
-  const latestAiViewId = aiViews[0]?.view_id ? String(aiViews[0].view_id) : "";
-  const activeAiViewId =
-    selectedAiViewId && aiViews.some((ev) => String(ev.view_id) === selectedAiViewId)
-      ? selectedAiViewId
-      : latestAiViewId;
+  const cameraEffect = useMemo(() => latestCameraEffect(events), [events]);
+
+  // The canvas letterboxes its bitmap (object-contain), so tool overlays need
+  // the drawn picture's rect inside the stage, not the whole stage box.
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      setStageSize({ w: el.clientWidth, h: el.clientHeight });
+    });
+    ro.observe(el);
+    setStageSize({ w: el.clientWidth, h: el.clientHeight });
+    return () => ro.disconnect();
+  }, []);
+
+  const imageRect: ImageRectPct | undefined = useMemo(() => {
+    if (!stageSize || !bitmapSize || stageSize.w === 0 || stageSize.h === 0) return undefined;
+    const pad = 16; // the stage has p-2 around the canvas
+    const availW = Math.max(0, stageSize.w - pad);
+    const availH = Math.max(0, stageSize.h - pad);
+    const scale = Math.min(availW / bitmapSize.w, availH / bitmapSize.h);
+    const drawnW = bitmapSize.w * scale;
+    const drawnH = bitmapSize.h * scale;
+    return {
+      x: ((stageSize.w - drawnW) / 2 / stageSize.w) * 100,
+      y: ((stageSize.h - drawnH) / 2 / stageSize.h) * 100,
+      width: (drawnW / stageSize.w) * 100,
+      height: (drawnH / stageSize.h) * 100,
+    };
+  }, [stageSize, bitmapSize]);
 
   useEffect(() => {
     setHasCanvasFrame(false);
     setStreamFps(null);
+    bitmapSizeRef.current = null;
+    setBitmapSize(null);
     if (!token) return;
     if (!bench && !isRunning) return;
 
@@ -90,6 +116,11 @@ export function VisualStage({
       if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
         canvas.width = bitmap.width;
         canvas.height = bitmap.height;
+        const prev = bitmapSizeRef.current;
+        if (!prev || prev.w !== bitmap.width || prev.h !== bitmap.height) {
+          bitmapSizeRef.current = { w: bitmap.width, h: bitmap.height };
+          setBitmapSize(bitmapSizeRef.current);
+        }
       }
       const ctx = canvas.getContext("2d", { alpha: false });
       if (ctx) {
@@ -129,32 +160,12 @@ export function VisualStage({
     };
   }, [mode, isRunning, has3d, spectatorUrl, runId, token, bench, onSpectatorHeading]);
 
-  useEffect(() => {
-    setSelectedAiViewId(null);
-  }, [latestAiViewId]);
-
-  useEffect(() => {
-    if (mode !== "aiviews" || !token) return;
-    let active = true;
-    for (const ev of aiViews) {
-      const id = String(ev.view_id);
-      if (aiThumbUrls[id]) continue;
-      void horusApi
-        .getAiViewBlobUrl(token, id)
-        .then((url) => {
-          if (active) setAiThumbUrls((prev) => ({ ...prev, [id]: url }));
-          else URL.revokeObjectURL(url);
-        })
-        .catch(() => {});
-    }
-    return () => {
-      active = false;
-    };
-  }, [mode, token, latestAiViewId, aiViews.length]);
-
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="relative flex min-h-[320px] flex-1 items-center justify-center overflow-hidden bg-canvas p-2 lg:min-h-0">
+      <div
+        ref={stageRef}
+        className="relative flex min-h-[320px] flex-1 items-center justify-center overflow-hidden bg-canvas p-2 lg:min-h-0"
+      >
         {(mode === "camera" || mode === "depth" || (mode === "3d" && has3d)) && (
           <canvas
             ref={canvasRef}
@@ -198,16 +209,9 @@ export function VisualStage({
           </span>
         )}
 
-        {mode === "aiviews" &&
-          (aiViews.length > 0 && activeAiViewId && aiThumbUrls[activeAiViewId] ? (
-            <img
-              src={aiThumbUrls[activeAiViewId]}
-              alt="Camera frame viewed by AI"
-              className="h-full w-full rounded-[6px] object-contain"
-            />
-          ) : (
-            <span className="text-[14px] text-muted">No camera frame has been sent to the AI model yet.</span>
-          ))}
+        {mode === "camera" && (
+          <CameraToolEffect effect={cameraEffect} rect={imageRect} token={token} />
+        )}
 
         {(mode === "camera" || mode === "depth" || mode === "3d") && streamFps !== null && hasCanvasFrame && (
           <div className="pointer-events-none absolute bottom-3 left-3 font-mono text-[12px] font-bold text-green-400 tabular-nums drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
@@ -240,31 +244,6 @@ export function VisualStage({
           </div>
         )}
       </div>
-
-      {mode === "aiviews" && aiViews.length > 1 && (
-        <div className="flex shrink-0 flex-wrap gap-2 border-t border-border bg-surface px-4 py-2.5">
-          {aiViews.slice(0, 6).map((ev) => {
-            const id = String(ev.view_id);
-            const selected = id === activeAiViewId;
-            return aiThumbUrls[id] ? (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setSelectedAiViewId(id)}
-                className={`overflow-hidden rounded-[6px] border transition-colors cursor-pointer ${
-                  selected ? "border-accent ring-1 ring-accent" : "border-border hover:border-border-strong"
-                }`}
-              >
-                <img
-                  src={aiThumbUrls[id]}
-                  alt={String(ev.tool || "ai view")}
-                  className="h-14 w-[76px] object-cover"
-                />
-              </button>
-            ) : null;
-          })}
-        </div>
-      )}
     </div>
   );
 }

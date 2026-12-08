@@ -30,6 +30,7 @@ BOARD_EVENT_KINDS = frozenset({"camera_lease", "mcp_tool_start", "mcp_tool_resul
 # Autonomous Vision System 1 & System 2 structured telemetry events.
 AUTONOMY_EVENT_KINDS = frozenset({
     "skill_started",
+    "view_captured",
     "candidates_found",
     "target_locked",
     "reid_switch",

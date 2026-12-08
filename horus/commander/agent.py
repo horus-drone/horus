@@ -626,8 +626,6 @@ class HorusCommander:
 
     async def _mirror_external_ai_view(self, session: Any, event: Mapping[str, Any]) -> None:
         """Mirror an external MCP client's frame read into `ai_views` and the SSE feed."""
-        if session is None:
-            return
         data = event.get("data")
         if not isinstance(data, Mapping):
             return
@@ -638,6 +636,38 @@ class HorusCommander:
             seen_at = self._recent_backend_views.get((tool, frame_id))
             if seen_at is not None and now - seen_at <= 5.0:
                 return
+        # The board attaches the exact picture bytes for external calls (the classic
+        # frame tools and the Autonomous Vision picture tools), so the feed shows
+        # precisely what the caller received, panorama tiles and zoom crops included.
+        payload_images = data.get("images")
+        if isinstance(payload_images, list) and payload_images:
+            role = data.get("role") if isinstance(data.get("role"), str) else None
+            agent = data.get("agent") if isinstance(data.get("agent"), str) else None
+            kept_any = False
+            for entry in payload_images:
+                if not isinstance(entry, Mapping):
+                    continue
+                image_bytes = decode_image(entry.get("data"))
+                if image_bytes is None:
+                    continue
+                kept = self._keep_ai_view(
+                    {
+                        "source": "mcp-event",
+                        "tool": tool,
+                        "frame_id": frame_id if type(frame_id) is int else None,
+                        "mime_type": str(entry.get("mime_type") or "image/jpeg"),
+                        "image": image_bytes,
+                    },
+                    role=role,
+                    agent=agent,
+                )
+                if kept is not None:
+                    self._append_event(kept)
+                    kept_any = True
+            if kept_any:
+                return
+        if session is None:
+            return
         fetch_tool = "get_raw_frame" if tool == "get_raw_frame" else "get_frame"
         try:
             args: dict[str, Any] = {"passive": True}

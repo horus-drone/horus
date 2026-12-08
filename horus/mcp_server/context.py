@@ -38,6 +38,16 @@ from horus.own_map import Marks
 _LOG = logging.getLogger(__name__)
 CLIENT_SCOPE_KEY = "horus.client_info"
 _SILENT_MCP_TOOLS = frozenset({"wait_events", "wait_for_event", "get_state", "get_drone_state"})
+# Autonomous Vision tools whose results carry camera pictures. For an external MCP caller the
+# board publishes an ai_frame_viewed event (like the classic frame tools) so the commander can
+# mirror the picture into the control app feed; internal pilot calls already record the picture
+# from their tool results, so they never publish here.
+_AUTONOMY_PICTURE_TOOLS = frozenset({
+    "capture_snapshot", "zoom_frame", "measure_distance", "lock_target", "locate_and_lock",
+    "approach_target", "follow_target", "orbit_target", "look_around", "scan_candidates",
+    "yaw_and_scan",
+})
+_MAX_VIEWED_IMAGES_B64 = 4_000_000
 # A blocking wait never ties up a tool call longer than this (tasks.wait_for_task shares the cap).
 _TASK_WAIT_MAX_S = 60.0
 
@@ -463,6 +473,12 @@ class ToolContext:
         else:
             self._log_tool_event(name, args, kwargs, started_at, started, outcome["result"], None, role)
         finally:
+            if (
+                err_obj is None
+                and not bool(info.get("internal", True))
+                and name in _AUTONOMY_PICTURE_TOOLS
+            ):
+                self._publish_external_frame_viewed(name, outcome.get("result"), role)
             if track_ext:
                 self.mcp_clients.note_tool_end(info, name)
                 if self.event_bus is not None:
@@ -479,6 +495,65 @@ class ToolContext:
                     )
             if contact:
                 self.executor.note_supervisor_contact()
+
+    def _publish_external_frame_viewed(self, name: str, result: Any, role: str | None) -> None:
+        """Tell connected control apps that an external MCP caller saw a picture.
+
+        The classic frame tools publish this themselves; Autonomous Vision picture tools return
+        their images as content blocks, so the frame id is read from the JSON text block and the
+        commander mirrors the picture for the feed (see ``ai_frame_viewed`` handling in the
+        commander). Internal pilot calls never reach here: their backends already record the
+        very same pictures from the tool result.
+        """
+        if self.event_bus is None or not isinstance(result, (list, tuple)):
+            return
+        if not any(_block_type(block) == "image" for block in result):
+            return
+        frame_id: int | None = None
+        encoded: list[dict[str, str]] = []
+        total_b64 = 0
+        for block in result:
+            kind = _block_type(block)
+            if kind == "text" and frame_id is None:
+                text = block.get("text") if isinstance(block, Mapping) else getattr(block, "text", "")
+                try:
+                    payload = json.loads(str(text))
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(payload, Mapping) and type(payload.get("frame_id")) is int:
+                    frame_id = payload["frame_id"]
+            elif kind == "image":
+                data = block.get("data") if isinstance(block, Mapping) else getattr(block, "data", None)
+                mime = block.get("mimeType") if isinstance(block, Mapping) else getattr(block, "mimeType", None)
+                if isinstance(data, (bytes, bytearray)):
+                    b64 = base64.b64encode(bytes(data)).decode("ascii")
+                elif isinstance(data, str) and len(data) > 64:
+                    b64 = data
+                else:
+                    continue
+                total_b64 += len(b64)
+                if total_b64 > _MAX_VIEWED_IMAGES_B64:
+                    encoded = []
+                    break
+                encoded.append({"mime_type": str(mime or "image/jpeg"), "data": b64})
+        extra: dict[str, Any] = {}
+        member = crew_role(role)
+        if member is not None:
+            extra["role"] = member
+            path = agent_path(role)
+            if path is not None:
+                extra["agent"] = path
+        if encoded:
+            extra["images"] = encoded
+        self.event_bus.publish(
+            "ai_frame_viewed",
+            f"{name} frame {frame_id if frame_id is not None else '?'}",
+            tool=name,
+            frame_id=frame_id,
+            width=0,
+            height=0,
+            **extra,
+        )
 
     def log_refused_call(self, role: str | None, name: str, arguments: Any, error: Exception) -> None:
         """Record a call its role may not make (``RoleGatedMCP.on_refused``). It reached no tool

@@ -49,6 +49,8 @@ class AIView:
         }
         if self.tool_use_id:
             meta["tool_use_id"] = self.tool_use_id
+        if self.frame_id is not None:
+            meta["frame_id"] = self.frame_id
         if self.role:
             meta["role"] = self.role
         if self.agent:

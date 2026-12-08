@@ -888,6 +888,27 @@ def _draw_offscreen_pointer(
     cv2.polylines(canvas, [pts], True, (15, 23, 42), 2, cv2.LINE_AA)
 
 
+def _locked_status_text(target: TrackedTarget, norm_phase: str, note: str = "") -> str:
+    """Status line for a visible locked target: phase, track, distance, confidence.
+
+    The HUD note is appended only when it adds information: several callers set
+    the note to the target description itself, which is already in the line, so
+    appending it again would print the description twice.
+    """
+    desc = target.description.strip()
+    desc_short = desc[:17] + "..." if len(desc) > 20 else desc
+    parts = [norm_phase.upper() if norm_phase != "idle" else "LOCKED"]
+    parts.append(f"#{target.track_id} {desc_short}".strip())
+    if target.distance_m is not None:
+        parts.append(f"{target.distance_m:.1f}m")
+    parts.append(f"{int(round(max(0.0, min(1.0, target.tracking_score)) * 100))}%")
+    status = "  ".join(parts)
+    note_text = (note or "").strip()
+    if note_text and note_text.casefold() not in {desc.casefold(), desc_short.casefold()}:
+        status += f"  · {note_text[:24]}"
+    return status
+
+
 def render_hud_frame(
     bgr_frame: np.ndarray,
     target: TrackedTarget | None = None,
@@ -948,17 +969,7 @@ def render_hud_frame(
         )
 
         if show_status:
-            desc_short = target.description.strip()
-            if len(desc_short) > 20:
-                desc_short = desc_short[:17] + "..."
-            parts = [norm_phase.upper() if norm_phase != "idle" else "LOCKED"]
-            parts.append(f"#{target.track_id} {desc_short}".strip())
-            if target.distance_m is not None:
-                parts.append(f"{target.distance_m:.1f}m")
-            parts.append(f"{int(round(max(0.0, min(1.0, target.tracking_score)) * 100))}%")
-            status = "  ".join(parts)
-            if note:
-                status += f"  · {note[:24]}"
+            status = _locked_status_text(target, norm_phase, note)
             _draw_status_line(
                 canvas,
                 status,

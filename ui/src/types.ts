@@ -514,6 +514,9 @@ export interface TimelineEvent {
   action?: string;
   status?: string;
   view_id?: string;
+  frame_id?: number;
+  tool_use_id?: string;
+  mime_type?: string;
   bytes?: number;
   [key: string]: unknown;
 }

@@ -997,6 +997,30 @@ def test_look_around_reports_end_heading_and_drift(monkeypatch) -> None:
         ctrl.close()
 
 
+def test_look_around_emits_view_captured_at_each_snapshot(monkeypatch) -> None:
+    """Each view in the sweep announces its actual capture moment, so the
+    control app can play the capture animation in sync instead of guessing."""
+    vision = _FakeVision()
+    flight = FakeFlight(Pose(0.0, 0.0, 2.0), armed=True, mode="GUIDED")
+    ctrl = AutonomyFlightController(flight, environment_mode="indoor")
+    emitted: list[tuple[str, str, dict]] = []
+    skills = AutonomySkills(
+        vision,
+        AgentGroundingProvider(),
+        ctrl,
+        event_callback=lambda kind, summary, data: emitted.append((kind, summary, dict(data))),
+    )  # type: ignore[arg-type]
+    try:
+        monkeypatch.setattr(skills, "_yaw_step", lambda cancel, step: None)
+        res = skills.look_around(num_views=4, pitch_deg=-20.0)
+        assert res["status"] == "success"
+        captured = [data for kind, _summary, data in emitted if kind == "view_captured"]
+        assert [d["view_index"] for d in captured] == [1, 2, 3, 4]
+        assert all(d["num_views"] == 4 and d["frame_id"] == 7 and d["tool"] == "look_around" for d in captured)
+    finally:
+        ctrl.close()
+
+
 def test_yaw_step_turns_closed_loop_on_heading() -> None:
     """_yaw_step must steer on measured heading, not timed open-loop rate: with a
     vehicle that only achieves 75% of the commanded yaw rate, the closed loop still

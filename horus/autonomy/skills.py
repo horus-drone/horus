@@ -1300,6 +1300,11 @@ class AutonomySkills:
                 # Keep each tile's source frame so an agent can zoom that view later without
                 # turning the drone back; the stitched panorama itself is not a camera frame.
                 self.vision.pin_frame(snap.frame_id)
+                self._emit(
+                    "view_captured",
+                    f"Captured view {i + 1}/{n}",
+                    {"view_index": i + 1, "num_views": n, "frame_id": int(snap.frame_id), "tool": "look_around"},
+                )
                 views.append((hdg, rel, int(snap.frame_id), snap.bgr_frame.copy(), snap.clearance_m))
                 if i + 1 < n:
                     err = self._yaw_step(cancel, step_deg)
@@ -3436,6 +3441,11 @@ class AutonomySkills:
             if snap is None:
                 return _result("error", "No camera frames available from VisionEngine.")
             self.vision.pin_frame(snap.frame_id)
+            self._emit(
+                "view_captured",
+                "Captured view 1/1",
+                {"view_index": 1, "num_views": 1, "frame_id": int(snap.frame_id), "tool": "yaw_and_scan"},
+            )
             clr = None if snap.clearance_m is None else round(snap.clearance_m, 2)
             h_f, w_f = snap.bgr_frame.shape[:2]
             use_guide = self._use_agent_coord_guide()

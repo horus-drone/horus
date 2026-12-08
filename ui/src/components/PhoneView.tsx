@@ -1,8 +1,11 @@
 import { Camera, Gamepad2, Map as MapIcon, MessageSquare, Send } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { horusApi } from "../api";
+import { buildMissionGallery, buildToolCalls, isToolEventKind, type ToolCall } from "../lib/toolViz";
 import type { CameraFrame, DroneState, LiveMap, TimelineEvent } from "../types";
-import { crewMember, eventHeading, eventText, shortTool } from "../feed";
+import { crewMember, eventHeading, eventText } from "../feed";
+import { MediaLightbox } from "./common/MediaLightbox";
+import { loadAiViewUrl, ToolCallCard } from "./ToolCallCard";
 import { getAltitudeM } from "../telemetry";
 import { TacticalMap } from "./TacticalMap";
 import { Button } from "./common/Button";
@@ -47,6 +50,36 @@ export function PhoneView({
 
   const aiViews = events.filter((e) => e.kind === "ai_view" && typeof e.view_id === "string");
   const latestAi = aiViews[aiViews.length - 1];
+  const toolCalls = useMemo(() => buildToolCalls(events), [events]);
+  const toolCallByFirstEvent = useMemo(() => {
+    const map = new Map<number, ToolCall>();
+    for (const call of toolCalls) map.set(call.firstEventId, call);
+    return map;
+  }, [toolCalls]);
+
+  // Mission-wide picture gallery, same as the desktop chat.
+  const galleryViewIdsKey = toolCalls.flatMap((c) => c.views.map((v) => v.viewId)).join(",");
+  const [galleryUrls, setGalleryUrls] = useState<Record<string, string>>({});
+  const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
+  useEffect(() => {
+    if (!token || !galleryViewIdsKey) return;
+    let active = true;
+    for (const viewId of galleryViewIdsKey.split(",")) {
+      loadAiViewUrl(token, viewId)
+        .then((url) => {
+          if (active) setGalleryUrls((prev) => (prev[viewId] === url ? prev : { ...prev, [viewId]: url }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      active = false;
+    };
+  }, [token, galleryViewIdsKey]);
+  const galleryItems = useMemo(() => buildMissionGallery(toolCalls, galleryUrls), [toolCalls, galleryUrls]);
+  const openGalleryAt = (viewId: string) => {
+    const idx = galleryItems.findIndex((item) => item.viewId === viewId);
+    if (idx >= 0) setLightboxIndex(idx);
+  };
 
   useEffect(() => {
     if (!latestAi?.view_id || !token) return;
@@ -148,18 +181,13 @@ export function PhoneView({
                 .slice(-40)
                 .reverse()
                 .map((ev) => {
-                  if (ev.kind === "tool_use" || ev.kind === "tool_result") {
+                  if (isToolEventKind(ev.kind)) {
+                    const call = toolCallByFirstEvent.get(ev.id);
+                    if (!call) return null;
                     return (
-                      <details key={ev.id} className="px-4 py-3 text-[13.5px]">
-                        <summary
-                          className={`cursor-pointer font-medium ${crewMember(ev) ? "text-crew" : "text-secondary"}`}
-                        >
-                          {crewMember(ev) ? `${crewMember(ev)} · ` : ""}Tool: {shortTool(ev.tool) || ev.kind}
-                        </summary>
-                        <pre className="mt-2 overflow-x-auto font-mono text-[12px] text-muted">
-                          {JSON.stringify(ev, null, 2)}
-                        </pre>
-                      </details>
+                      <div key={ev.id} className="px-4 py-2.5">
+                        <ToolCallCard token={token} call={call} className="" onOpenGallery={openGalleryAt} />
+                      </div>
                     );
                   }
                   return (
@@ -268,6 +296,12 @@ export function PhoneView({
           </button>
         ))}
       </nav>
+      <MediaLightbox
+        items={galleryItems}
+        activeIndex={lightboxIndex}
+        onIndexChange={setLightboxIndex}
+        fallbackTitle="Camera pictures"
+      />
     </div>
   );
 }

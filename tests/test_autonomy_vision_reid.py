@@ -16,6 +16,7 @@ from horus.autonomy.dam4sam_tracker import (
 from horus.autonomy.models import check_autonomy_readiness
 from horus.autonomy.vision_engine import (
     DepthScaleCalibrator,
+    _locked_status_text,
     TrackedTarget,
     VisionEngine,
     build_compass_panorama,
@@ -511,6 +512,33 @@ def test_agent_snapshot_marks_stay_outside_the_subject() -> None:
     assert np.array_equal(snap[100:140, 140:180], raw[100:140, 140:180])
     # Thin corner marks are still drawn outside the body.
     assert not np.array_equal(snap, raw)
+
+
+def test_locked_status_text_does_not_repeat_the_description_as_note() -> None:
+    """A HUD note equal to the target description must not print it twice."""
+    target = TrackedTarget(
+        track_id=1,
+        description="person wearing yellow",
+        bbox_norm=(0.4, 0.3, 0.5, 0.8),
+        bbox_xyxy=(128.0, 72.0, 160.0, 192.0),
+        center_norm=(0.45, 0.55),
+        area_frac=0.05,
+        tracking_score=1.0,
+        distance_m=3.6,
+        bearing_deg=0.0,
+        mask=None,
+        lock_anim_frame=8,
+    )
+    status = _locked_status_text(target, "locked", note="person wearing yellow")
+    assert status == "LOCKED  #1 person wearing ye...  3.6m  100%"
+    assert status.count("person wearing") == 1
+
+    # A note carrying other information (for example a checkpoint) still shows.
+    with_note = _locked_status_text(target, "locked", note="Checkpoint 12.0m")
+    assert with_note.endswith("  · Checkpoint 12.0m")
+
+    # No note at all keeps the plain line.
+    assert _locked_status_text(target, "locked") == status
 
 
 def test_modern_hud_tracking_out_of_view_coord_grid_and_panorama() -> None:

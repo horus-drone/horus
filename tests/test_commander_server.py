@@ -1238,6 +1238,16 @@ async def _post(app, path, headers):
         return await client.post(path, headers=headers)
 
 
+def test_ai_view_metadata_names_the_frame_it_came_from():
+    from horus.commander.ai_views import AIViewStore
+
+    store = AIViewStore()
+    view = store.add(b"picture", "image/jpeg", "capture_snapshot", frame_id=42)
+    assert view.metadata()["frame_id"] == 42
+    plain = store.add(b"picture2", "image/jpeg", "get_frame")
+    assert "frame_id" not in plain.metadata()
+
+
 def test_ai_view_store_keeps_the_newest_views_by_count_and_bytes_and_evicted_ids_answer_404():
     from horus.commander.ai_views import AIViewStore
 
@@ -1454,6 +1464,41 @@ def test_external_mcp_frame_reads_populate_ai_views_and_deduplicate_builtin_view
     asyncio.run(exercise())
     ai_view_events = [ev for ev in published if ev.get("kind") == "ai_view"]
     assert len(ai_view_events) == 3
+
+
+def test_external_mirror_keeps_exact_picture_bytes_without_fetching():
+    import base64
+
+    published: list[dict] = []
+    commander = HorusCommander(
+        "http://127.0.0.1:8000/mcp",
+        _TOKEN,
+        CommanderSettings(),
+        event_callback=published.append,
+    )
+    first = _PICTURE
+    second = _PICTURE[:-1] + b"Z"
+    payload = [
+        {"mime_type": "image/jpeg", "data": base64.b64encode(first).decode("ascii")},
+        {"mime_type": "image/jpeg", "data": base64.b64encode(second).decode("ascii")},
+    ]
+    # No session: the exact bytes in the event are stored as-is (panorama + tile).
+    asyncio.run(
+        commander._mirror_external_ai_view(
+            None,
+            {
+                "kind": "ai_frame_viewed",
+                "data": {"tool": "look_around", "frame_id": None, "images": payload},
+            },
+        )
+    )
+    assert len(commander.ai_views) == 2
+    kept = [ev for ev in published if ev.get("kind") == "ai_view"]
+    assert [ev["tool"] for ev in kept] == ["look_around", "look_around"]
+    assert commander.ai_views.get(kept[0]["view_id"]).data == first
+    assert commander.ai_views.get(kept[1]["view_id"]).data == second
+    # The feed events carry ids only, never the picture bytes.
+    assert "image" not in kept[0]
 
 
 def test_passive_get_frame_and_get_raw_frame_do_not_publish_ai_frame_viewed():
