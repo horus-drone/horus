@@ -166,7 +166,7 @@ When installing into a specialized environment (a lean **AI pilot** host, a head
 | `perception` | `numpy`, `onnxruntime` | CPU-only YOLOv8n + OSNet inference without Torch |
 | `model-tools` | `onnx` | One-time ONNX batch-axis export (`scripts/fetch_models.sh`) |
 | `opencv-headless` | `opencv-contrib-python-headless` | Local image/video CSRT tracking (no GStreamer) |
-| `grounder` | `torch==2.5.1`, `torchvision`, `transformers`, `scipy`, `Pillow` | Optional `horus-grounder` open-vocabulary service |
+| `grounder` | `torch`, `torchvision`, `transformers>=4.56`, `scipy`, `Pillow` | Optional `horus-grounder` open-vocabulary service |
 | `test` | `pytest`, `commander`, `numpy` | Running the unit test suite |
 
 :::caution[OpenCV in Gazebo containers]

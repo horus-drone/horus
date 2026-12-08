@@ -183,6 +183,85 @@ def test_cloud_vlm_grounder_requires_api_key(monkeypatch) -> None:
         backend.load()
 
 
+def test_grounding_dino_box_threshold_keyword_matches_transformers_version() -> None:
+    from horus.grounder.backends import _box_threshold_kwargs
+
+    class Transformers5Processor:
+        def post_process_grounded_object_detection(
+            self, outputs, input_ids=None, threshold=0.25, text_threshold=0.25, target_sizes=None
+        ):
+            return None
+
+    class Transformers446Processor:
+        def post_process_grounded_object_detection(
+            self, outputs, input_ids, box_threshold=0.25, text_threshold=0.25, target_sizes=None
+        ):
+            return None
+
+    new = Transformers5Processor().post_process_grounded_object_detection
+    old = Transformers446Processor().post_process_grounded_object_detection
+    assert _box_threshold_kwargs(new, 0.35) == {"threshold": 0.35}
+    assert _box_threshold_kwargs(old, 0.35) == {"box_threshold": 0.35}
+
+
+def test_owlv2_detect_post_processes_with_the_image_processor(monkeypatch) -> None:
+    # transformers 5 removed post_process_object_detection from Owlv2Processor; the image
+    # processor keeps it (and has it in 4.46 too).
+    import contextlib
+    from types import SimpleNamespace
+
+    from horus.grounder import backends
+
+    calls = {}
+
+    class FakeTensor:
+        def __init__(self, values):
+            self.values = values
+
+        def tolist(self):
+            return self.values
+
+    class FakeInputs(dict):
+        def to(self, device):
+            return self
+
+    class FakeImageProcessor:
+        def post_process_object_detection(self, *, outputs, threshold, target_sizes):
+            calls["threshold"] = threshold
+            calls["target_sizes"] = target_sizes
+            return [
+                {
+                    "boxes": FakeTensor([[1.0, 2.0, 30.0, 40.0]]),
+                    "scores": FakeTensor([0.8]),
+                    "labels": FakeTensor([1]),
+                }
+            ]
+
+    class FakeOwlv2Processor:
+        image_processor = FakeImageProcessor()
+
+        def __call__(self, *, images, text, return_tensors):
+            return FakeInputs(pixel_values=None)
+
+    fake_torch = SimpleNamespace(float32="float32", inference_mode=contextlib.nullcontext)
+    monkeypatch.setattr(backends, "autocast_context", lambda device, dtype: contextlib.nullcontext())
+    backend = create_backend("owlv2")
+    backend._processor = FakeOwlv2Processor()
+    backend._model = lambda **inputs: "outputs"
+    backend._torch = fake_torch
+    backend._dtype = "float32"
+
+    boxes = backend.detect(
+        np.zeros((48, 64, 3), dtype=np.uint8),
+        ["person", "red car"],
+        box_threshold=0.3,
+        text_threshold=0.25,
+    )
+
+    assert calls == {"threshold": 0.3, "target_sizes": [(48, 64)]}
+    assert boxes == [GroundingBox((1.0, 2.0, 30.0, 40.0), 0.8, "red car")]
+
+
 def test_create_backend_supports_aliases() -> None:
     assert create_backend("grounding-dino").model == "grounding-dino-tiny"
     assert create_backend("owlv2").model == "owlv2-base-patch16-ensemble"

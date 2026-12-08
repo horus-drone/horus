@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import os
 import re
@@ -320,10 +321,11 @@ class TransformersGrounder:
                     inputs["pixel_values"] = inputs["pixel_values"].to(dtype=self._dtype)
                 with torch.inference_mode(), autocast_context(self._device, self._dtype):
                     outputs = self._model(**inputs)
-                results = self._processor.post_process_grounded_object_detection(
+                post_process = self._processor.post_process_grounded_object_detection
+                results = post_process(
                     outputs,
                     inputs.input_ids.cpu(),
-                    box_threshold=box_threshold,
+                    **_box_threshold_kwargs(post_process, box_threshold),
                     text_threshold=text_threshold,
                     target_sizes=[(height, width)],
                 )[0]
@@ -339,7 +341,9 @@ class TransformersGrounder:
                     inputs["pixel_values"] = inputs["pixel_values"].to(dtype=self._dtype)
                 with torch.inference_mode(), autocast_context(self._device, self._dtype):
                     outputs = self._model(**inputs)
-                results = self._processor.post_process_object_detection(
+                # The image processor has this method in transformers 4.46 and 5; the
+                # OWLv2 processor itself lost it in 5.
+                results = self._processor.image_processor.post_process_object_detection(
                     outputs=outputs,
                     threshold=box_threshold,
                     target_sizes=[(height, width)],
@@ -365,6 +369,16 @@ class TransformersGrounder:
             )
             for bbox, score, label in zip(boxes, scores, labels)
         ]
+
+
+def _box_threshold_kwargs(post_process: Any, box_threshold: float) -> dict[str, float]:
+    """Name the Grounding DINO box threshold the way this transformers version expects.
+
+    transformers 5 calls it ``threshold``; 4.46 (still in older grounder venvs) ``box_threshold``.
+    """
+    if "threshold" in inspect.signature(post_process).parameters:
+        return {"threshold": box_threshold}
+    return {"box_threshold": box_threshold}
 
 
 def create_backend(
