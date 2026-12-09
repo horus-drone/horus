@@ -125,6 +125,75 @@ def test_nvidia_smi_info_parses_name_driver_and_cuda(monkeypatch: pytest.MonkeyP
     )
 
 
+def test_nvidia_smi_info_reads_cuda_umd_version_despite_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Newer drivers print "CUDA UMD Version" and can exit 255 after a complete header.
+    monkeypatch.setattr(accelerator.shutil, "which", lambda name: "C:/Windows/System32/nvidia-smi.exe")
+
+    def fake_capture(argv: list[str], *, timeout_s: float = 2.0):
+        del timeout_s
+        if any(arg.startswith("--query-gpu") for arg in argv):
+            return SimpleNamespace(
+                returncode=0,
+                stdout="NVIDIA GeForce RTX 3060 Laptop GPU, 621.01\n",
+                stderr="",
+            )
+        return SimpleNamespace(
+            returncode=255,
+            stdout="| NVIDIA-SMI 621.01    KMD Version: 621.01    CUDA UMD Version: 13.5 |\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(accelerator, "_run_capture", fake_capture)
+    info = accelerator.nvidia_smi_info()
+    assert info == accelerator.GpuInfo(True, "NVIDIA GeForce RTX 3060 Laptop GPU", "621.01", "13.5")
+
+
+def test_torch_install_command_reinstalls_torch_with_its_companions() -> None:
+    index = "https://download.pytorch.org/whl/cu128"
+    uv_cmd = accelerator.torch_install_command(index, installer="uv", companions=["torchvision"])
+    assert uv_cmd[uv_cmd.index("--index-url") + 1] == index
+    # Same-version CPU wheels (2.15.0+cpu) satisfy a plain requirement, so force the swap.
+    for name in ("torch", "torchvision"):
+        assert uv_cmd[uv_cmd.index(name) - 1] == "--reinstall-package"
+    assert uv_cmd[-2:] == ["torch", "torchvision"]
+
+    pip_cmd = accelerator.torch_install_command(index, installer="pip", companions=["torchvision"])
+    assert pip_cmd[pip_cmd.index("--index-url") + 1] == index
+    assert pip_cmd[-2:] == ["torch", "torchvision"]
+
+    alone = accelerator.torch_install_command(index, installer="pip")
+    assert alone[-1] == "torch" and "torchvision" not in alone
+
+
+def test_ensure_cuda_torch_installs_companions_from_the_same_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HORUS_TORCH_INDEX_URL", raising=False)
+    monkeypatch.delenv("HORUS_SKIP_TORCH_INSTALL", raising=False)
+    monkeypatch.setattr(
+        accelerator,
+        "nvidia_smi_info",
+        lambda: accelerator.GpuInfo(True, "NVIDIA GeForce RTX 3060 Laptop GPU", "621.01", "13.5"),
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(accelerator, "_torch_cuda_version", lambda: None)
+    monkeypatch.setattr(accelerator, "installed_torch_companions", lambda: ["torchvision"])
+    commands: list[list[str]] = []
+
+    def runner(command: list[str], *, check: bool = False):
+        del check
+        commands.append(command)
+        return SimpleNamespace(returncode=0)
+
+    result = accelerator.ensure_cuda_torch(runner=runner, installer="pip")
+    assert result["action"] == "installed"
+    assert len(commands) == 1
+    assert "https://download.pytorch.org/whl/cu128" in commands[0]
+    assert commands[0][-2:] == ["torch", "torchvision"]
+
+
 def test_torch_index_tracks_the_driver_cuda_version(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HORUS_TORCH_INDEX_URL", raising=False)
     assert accelerator.torch_index_for_driver("12.8").endswith("/cu128")

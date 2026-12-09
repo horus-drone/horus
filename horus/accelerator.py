@@ -91,7 +91,9 @@ def nvidia_smi_info() -> GpuInfo:
         name = first.split(":", 1)[-1].strip() or None
     header = _run_capture(["nvidia-smi"])
     cuda_version: str | None = None
-    if header is not None and header.returncode == 0:
+    # Newer drivers can exit non-zero (for example 255) after printing a complete header,
+    # so read the CUDA version from whatever was printed instead of trusting the exit code.
+    if header is not None:
         text = (header.stdout or "") + "\n" + (header.stderr or "")
         match = re.search(r"CUDA(?:\s+UMD)?\s+Version:\s*([0-9]+(?:\.[0-9]+)?)", text, re.IGNORECASE)
         if match:
@@ -398,12 +400,49 @@ def torch_index_for_driver(cuda_version: str | None) -> str | None:
     return None
 
 
-def torch_install_command(index_url: str, *, installer: str | None = None) -> list[str]:
-    """Build a uv or pip command that installs a CUDA-enabled torch wheel."""
+TORCH_COMPANION_PACKAGES: tuple[str, ...] = ("torchvision", "torchaudio")
+
+
+def installed_torch_companions() -> list[str]:
+    """The torch companion packages (torchvision, torchaudio) installed in this environment.
+
+    Each is built against one torch build, so a CUDA torch install must replace them from
+    the same wheel index: a CPU torch next to a CUDA torchvision (or the reverse) breaks
+    ``torchvision`` operators, and with them SAM 2.1 and other vision models.
+    """
+    from importlib import metadata
+
+    found: list[str] = []
+    for name in TORCH_COMPANION_PACKAGES:
+        try:
+            metadata.version(name)
+        except metadata.PackageNotFoundError:
+            continue
+        found.append(name)
+    return found
+
+
+def torch_install_command(
+    index_url: str,
+    *,
+    installer: str | None = None,
+    companions: list[str] | tuple[str, ...] = (),
+) -> list[str]:
+    """Build a uv or pip command that installs a CUDA-enabled torch wheel.
+
+    ``companions`` (for example ``torchvision``) are installed from the same index in the
+    same command so every package matches the new torch build. The packages are
+    reinstalled even when the same version is present, because a CPU wheel
+    (``2.15.0+cpu``) already satisfies a plain ``torch`` requirement.
+    """
+    packages = ["torch", *[name for name in companions if name != "torch"]]
     if installer is None:
         installer = "uv" if shutil.which("uv") else "pip"
     if installer == "uv":
         uv = shutil.which("uv") or "uv"
+        reinstall: list[str] = []
+        for name in packages:
+            reinstall += ["--reinstall-package", name]
         return [
             uv,
             "pip",
@@ -413,7 +452,8 @@ def torch_install_command(index_url: str, *, installer: str | None = None) -> li
             "--index-url",
             index_url,
             "--upgrade",
-            "torch",
+            *reinstall,
+            *packages,
         ]
     return [
         sys.executable,
@@ -423,7 +463,7 @@ def torch_install_command(index_url: str, *, installer: str | None = None) -> li
         "--index-url",
         index_url,
         "--upgrade",
-        "torch",
+        *packages,
     ]
 
 
@@ -479,7 +519,11 @@ def ensure_cuda_torch(
                 "for a prebuilt PyTorch CUDA wheel. Update the driver."
             ),
         }
-    command = torch_install_command(index_url, installer=installer)
+    command = torch_install_command(
+        index_url,
+        installer=installer,
+        companions=installed_torch_companions(),
+    )
     if progress_cb is not None:
         progress_cb(f"[torch] Installing CUDA-enabled PyTorch from {index_url}...")
     log = progress_cb or (lambda message: logger.info("%s", message))

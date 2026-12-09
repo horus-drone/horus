@@ -211,6 +211,9 @@ def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Pat
             data = json.loads(wrong.content[0].text)
             assert data["status"] == "error"
             assert data["error_kind"] == "wrong_mode"
+            assert "Classic Agent Mode is running" in data["message"]
+            assert "ask the operator" in data["message"]
+            assert "take_off" in data["message"]
 
             # Switch to Autonomous Vision Mode
             sw = mgr.switch_mode("autonomy")
@@ -235,6 +238,64 @@ def test_mode_switching_mcp_tool_visibility_and_look_around(serve, tmp_path: Pat
             restored = {t.name for t in (await session.list_tools()).tools}
             assert "goto" in restored
             assert "approach_target" not in restored
+
+    asyncio.run(_check())
+
+
+def test_vision_tools_explain_missing_prerequisites_instead_of_wrong_mode(
+    serve, tmp_path: Path, monkeypatch
+) -> None:
+    # Autonomous Vision Mode is selected but cannot start (no CUDA GPU, SAM 2.1 missing).
+    # The camera tools must say so, not claim Classic Agent Mode is running.
+    monkeypatch.setattr(
+        ControlModeManager,
+        "readiness",
+        lambda self: {
+            "ready": False,
+            "items": [
+                {"id": "cuda", "label": "CUDA GPU", "ok": False},
+                {"id": "sam2", "label": "DAM4SAM (SAM 2.1)", "ok": False},
+                {"id": "depth_indoor", "label": "Indoor depth model", "ok": True},
+            ],
+        },
+    )
+    flight = FakeFlight(mode="GUIDED", armed=True)
+    bus = EventBus()
+    mgr = ControlModeManager(
+        flight,
+        executor=_DummyExecutor(),
+        event_bus=bus,
+        settings_store=StudioSettingsStore(tmp_path),
+        initial_mode="autonomy",
+        grounding_provider=MockGroundingProvider(available=True),
+        vision_factory=lambda **kw: _FakeVision(**kw),
+    )
+    assert mgr.control_system == "autonomy"
+    assert mgr.skills is None
+    assert mgr.last_error == "Autonomous Vision Mode prerequisites missing: CUDA GPU, DAM4SAM (SAM 2.1)"
+
+    mcp = create_mcp(HorusConfig(), _DummyExecutor(), flight, None, event_bus=bus, control_mode_manager=mgr)
+    monkeypatch.delenv("HORUS_MCP_PILOT_TOKEN", raising=False)
+    monkeypatch.delenv("HORUS_MCP_PLANNER_TOKEN", raising=False)
+    board = serve(create_application(mcp, token="main-tok"))
+
+    async def _check():
+        async with open_session(board.url, "main-tok") as session:
+            for tool, args in (
+                ("capture_snapshot", {}),
+                ("look_around", {"num_views": 4}),
+                ("set_environment_mode", {"mode": "indoor"}),
+            ):
+                result = await session.call_tool(tool, args)
+                data = json.loads(result.content[-1].text)
+                assert data["status"] == "error", tool
+                assert data["error_kind"] == "vision_unavailable", tool
+                message = data["message"]
+                assert "Classic Agent Mode" not in message, tool
+                assert "could not start" in message
+                assert "CUDA GPU, DAM4SAM (SAM 2.1)" in message
+                assert "take_off" in message
+                assert "Settings -> Flight Control Engine" in message
 
     asyncio.run(_check())
     mgr.close()

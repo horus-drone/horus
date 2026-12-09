@@ -10,23 +10,56 @@ from horus.autonomy.skills import COORD_GUIDE_TEXT
 from horus.autonomy.vision_engine import render_target_snapshot_jpeg, wrap_angle_deg
 
 
-def _wrong_mode_response() -> list[Any]:
+_FLIGHT_TOOLS_STILL_WORK = "Flight tools such as take_off, goto, move, turn, hold and land still work."
+
+
+def _vision_unavailable(ctx: ToolContext) -> dict[str, Any]:
+    """Why the camera vision tools are off, and what to do next."""
+    mgr = getattr(ctx, "control_mode_manager", None)
+    if mgr is None:
+        return {
+            "status": "error",
+            "error_kind": "vision_unavailable",
+            "message": (
+                "This drone board has no Autonomous Vision Mode, so the camera vision tools are off. "
+                f"{_FLIGHT_TOOLS_STILL_WORK} Tell the operator."
+            ),
+        }
+    error = getattr(mgr, "last_error", None)
+    if error:
+        return {
+            "status": "error",
+            "error_kind": "vision_unavailable",
+            "message": (
+                f"Autonomous Vision Mode could not start: {error}. "
+                "The camera vision tools stay off until this is fixed, and calling them again will not help. "
+                f"{_FLIGHT_TOOLS_STILL_WORK} "
+                "Tell the operator what is missing: HORUS Studio Settings -> Flight Control Engine "
+                "lists each missing item and how to fix it."
+            ),
+        }
+    if mgr.control_system == "autonomy":
+        return {
+            "status": "error",
+            "error_kind": "vision_unavailable",
+            "message": "Autonomous Vision Mode is still starting. Wait a few seconds, then call the tool again.",
+        }
+    return {
+        "status": "error",
+        "error_kind": "wrong_mode",
+        "message": (
+            "Classic Agent Mode is running, so the camera vision tools are off. "
+            f"{_FLIGHT_TOOLS_STILL_WORK} "
+            "To use them, ask the operator to switch to Autonomous Vision Mode in "
+            "HORUS Studio Settings -> Flight Control Engine."
+        ),
+    }
+
+
+def _wrong_mode_response(ctx: ToolContext) -> list[Any]:
     from mcp.types import TextContent
 
-    return [
-        TextContent(
-            type="text",
-            text=to_json({
-                "status": "error",
-                "error_kind": "wrong_mode",
-                "message": (
-                    "Autonomous Vision Mode is inactive (Classic Agent Mode is running). "
-                    "Switch Flight Control Engine to Autonomous Vision Mode in HORUS Studio "
-                    "Settings -> Flight Control Engine."
-                ),
-            }),
-        )
-    ]
+    return [TextContent(type="text", text=to_json(_vision_unavailable(ctx)))]
 
 
 def _format_skill_result(result: dict[str, Any]) -> list[Any]:
@@ -60,11 +93,7 @@ async def set_environment_mode(ctx: ToolContext, mode: Literal["indoor", "outdoo
     """Switch the depth and safety profile: indoor (slow, tight) or outdoor (faster, wider)."""
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return to_json({
-            "status": "error",
-            "error_kind": "wrong_mode",
-            "message": "Switch Flight Control Engine to Autonomous Vision Mode in Settings -> Flight Control Engine.",
-        })
+        return to_json(_vision_unavailable(ctx))
     target = await asyncio.to_thread(mgr.set_environment_mode, mode)
     return to_json({
         "status": "success",
@@ -95,7 +124,7 @@ async def look_around(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.look_around,
         num_views,
@@ -143,7 +172,7 @@ async def lock_target(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.lock_target,
         point,
@@ -172,7 +201,7 @@ async def locate_and_lock(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.locate_and_lock,
         description,
@@ -213,7 +242,7 @@ async def approach_target(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.approach_target,
         description,
@@ -253,7 +282,7 @@ async def follow_target(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.follow_target,
         description,
@@ -292,7 +321,7 @@ async def orbit_target(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.orbit_target,
         description,
@@ -320,7 +349,7 @@ async def scan_candidates(
     """Capture the current frame with visible candidates, depth clearances, and any active target lock."""
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.scan_candidates,
         classes,
@@ -344,7 +373,7 @@ async def yaw_and_scan(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     desc = ", ".join(classes) if isinstance(classes, list) else str(classes or "")
     res = await asyncio.to_thread(
         mgr.skills.yaw_and_scan,
@@ -407,7 +436,7 @@ async def measure_distance(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.measure_distance,
         point,
@@ -445,7 +474,7 @@ async def zoom_frame(
     """
     mgr = _require_autonomy(ctx)
     if mgr is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     res = await asyncio.to_thread(
         mgr.skills.zoom_frame,
         point,
@@ -482,7 +511,7 @@ def capture_snapshot(
 
     mgr = _require_autonomy(ctx)
     if mgr is None or mgr.vision is None:
-        return _wrong_mode_response()
+        return _wrong_mode_response(ctx)
     snap = mgr.vision.latest_snapshot()
     if snap is None:
         return [TextContent(type="text", text=to_json({"status": "error", "message": "Waiting for camera frame."}))]

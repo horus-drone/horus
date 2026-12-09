@@ -135,6 +135,12 @@ class ControlModeManager:
             return self._control_system
 
     @property
+    def last_error(self) -> str | None:
+        """Why the last switch to Autonomous Vision Mode failed, or None."""
+        with self._lock:
+            return self._last_error
+
+    @property
     def environment_mode(self) -> Literal["indoor", "outdoor"]:
         with self._lock:
             return self._environment_mode
