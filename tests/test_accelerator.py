@@ -190,7 +190,7 @@ def test_ensure_cuda_torch_installs_companions_from_the_same_index(
     result = accelerator.ensure_cuda_torch(runner=runner, installer="pip")
     assert result["action"] == "installed"
     assert len(commands) == 1
-    assert "https://download.pytorch.org/whl/cu128" in commands[0]
+    assert "https://download.pytorch.org/whl/cu132" in commands[0]
     assert commands[0][-2:] == ["torch", "torchvision"]
 
 
@@ -199,11 +199,29 @@ def test_torch_index_tracks_the_driver_cuda_version(monkeypatch: pytest.MonkeyPa
     assert accelerator.torch_index_for_driver("12.8").endswith("/cu128")
     assert accelerator.torch_index_for_driver("12.9").endswith("/cu128")
     assert accelerator.torch_index_for_driver("13.0").endswith("/cu128")
+    assert accelerator.torch_index_for_driver("13.2").endswith("/cu132")
+    assert accelerator.torch_index_for_driver("13.5").endswith("/cu132")
     assert accelerator.torch_index_for_driver("12.0") is None
     assert accelerator.torch_index_for_driver(None).endswith("/cu128")
 
     monkeypatch.setenv("HORUS_TORCH_INDEX_URL", "cu126")
     assert accelerator.torch_index_for_driver("12.8").endswith("/cu126")
+
+
+def test_pyproject_pins_windows_torch_to_the_newest_setup_index() -> None:
+    # PyPI's Windows torch is CPU-only: without a uv source every `uv run horus` swapped a
+    # CUDA torch back to the CPU build. Windows torch and torchvision must come from the
+    # same index `horus setup` picks for a current driver.
+    tomllib = pytest.importorskip("tomllib")
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text("utf-8"))
+    uv = pyproject["tool"]["uv"]
+    index_urls = {entry["name"]: entry["url"] for entry in uv["index"]}
+    newest = f"{accelerator.TORCH_INDEX_BASE}/{accelerator._TORCH_CUDA_INDEXES[0][1]}"
+    for package in ("torch", "torchvision"):
+        sources = uv["sources"][package]
+        windows = [source for source in sources if source.get("marker") == "sys_platform == 'win32'"]
+        assert len(windows) == 1, package
+        assert index_urls[windows[0]["index"]] == newest, package
 
 
 def test_ensure_cuda_torch_installs_when_torch_is_cpu_only(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -25,9 +25,11 @@ logger = logging.getLogger(__name__)
 TORCH_INDEX_BASE = "https://download.pytorch.org/whl"
 DEFAULT_TORCH_CUDA_INDEX = "cu128"
 # Highest first. A driver reports the newest CUDA runtime it can run, so pick the
-# newest stable PyTorch wheel that is not newer than the driver. cu128 matches the
-# project's uv.lock and runs on newer drivers through CUDA backward compatibility.
+# newest PyTorch wheel index that is not newer than the driver. cu132 is the Windows
+# torch source in pyproject.toml ([tool.uv.sources]) and the only index with the newest
+# torch; older drivers get cu128, which carries older torch releases.
 _TORCH_CUDA_INDEXES: tuple[tuple[tuple[int, int], str], ...] = (
+    ((13, 2), "cu132"),
     ((12, 8), "cu128"),
     ((12, 6), "cu126"),
     ((12, 4), "cu124"),

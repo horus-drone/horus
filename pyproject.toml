@@ -83,6 +83,19 @@ dev = [
   "pytest>=8,<9",
 ]
 
+# PyPI's Windows torch wheels are CPU-only, so without this every `uv sync` / `uv run`
+# replaced a CUDA torch with the CPU build. Linux PyPI wheels already ship CUDA, and
+# macOS uses MPS, so only Windows reads the PyTorch CUDA index. cu132 is the only index
+# with the locked torch 2.15 and needs a driver that reports CUDA 13.2 or newer.
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu132", marker = "sys_platform == 'win32'" }]
+torchvision = [{ index = "pytorch-cu132", marker = "sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
+explicit = true
+
 [project.scripts]
 horus = "horus.cli:main"
 horus-mcp = "horus.mcp_server.server:main"
